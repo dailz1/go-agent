@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -387,8 +388,12 @@ func TestPersistedRecoveryRestartsFromSearchOnly(t *testing.T) {
 	}
 	source2.MustRegister(filled)
 	exposed2 := tool.NewRegistry()
-	if _, err := Connect(ctx, source2, exposed2); err != nil {
+	s2, err := Connect(ctx, source2, exposed2)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if summary := refreshOK(t, s2); !reflect.DeepEqual(summary, &RefreshSummary{}) || len(exposed2.List()) != 1 {
+		t.Fatalf("fresh Refresh restored loaded tools: %+v, %v", summary, names(exposed2.List()))
 	}
 	provider2 := &recordingProvider{chunks: [][]llm.Chunk{
 		// stale name from history: fresh instance has not loaded it yet
@@ -652,24 +657,54 @@ func TestInterruptedRunLeavesUnknownOutcome(t *testing.T) {
 		t.Fatal("cancelled run completed normally, want interruption")
 	}
 
+	source2 := tool.NewRegistry()
+	source2.MustRegister(newStub("slow", "slow tool"))
+	source2.MustRegister(newStub("pdf_fill", "Fill PDF forms"))
+	exposed2 := tool.NewRegistry()
+	s2, err := Connect(ctx, source2, exposed2, WithLogger(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary := refreshOK(t, s2); !reflect.DeepEqual(summary, &RefreshSummary{}) || len(exposed2.List()) != 1 {
+		t.Fatalf("new Search Refresh restored loaded tools: %+v", summary)
+	}
 	provider2 := &recordingProvider{chunks: [][]llm.Chunk{
-		textChunks("gave up"),
+		businessCallChunks("old-slow", "slow"),
+		searchCallChunks("search-again", "slow"),
+		businessCallChunks("new-slow", "slow"),
+		textChunks("recovered"),
 	}}
-	a2 := agent.New(provider2, exposed, agent.WithStore(store1), agent.WithDynamicTools())
+	a2 := agent.New(provider2, exposed2, agent.WithStore(store1), agent.WithDynamicTools(), agent.WithMaxIter(8))
 	out2, err := a2.ResumeThread(ctx, "t-unknown")
 	if err != nil {
 		t.Fatalf("ResumeThread: %v", err)
 	}
-	unknown := false
+	unknown, notFound, reloaded := false, false, false
 	for _, msg := range out2.History {
 		for _, block := range msg.Content {
 			if tb, ok := block.(*llm.ToolResultBlock); ok && strings.Contains(tb.Content, "outcome unknown") {
 				unknown = true
 			}
+			if tb, ok := block.(*llm.ToolResultBlock); ok {
+				if tb.ToolUseID == "old-slow" && tb.IsError && tb.Content == `tool "slow" not found` {
+					notFound = true
+				}
+				if tb.ToolUseID == "new-slow" && !tb.IsError && tb.Content == "ran slow" {
+					reloaded = true
+				}
+			}
 		}
 	}
 	if !unknown {
 		t.Fatal("interrupted tool call did not report outcome unknown after resume")
+	}
+	if !notFound || !reloaded || !equalStrings(names(provider2.calls[0].tools), []string{DefaultToolName}) ||
+		!equalStrings(names(provider2.calls[2].tools), []string{"slow", DefaultToolName}) {
+		t.Fatalf("R0 recovery notFound=%v reloaded=%v", notFound, reloaded)
+	}
+	prior := provider1.calls[1].messages
+	if len(out2.History) < len(prior) || !reflect.DeepEqual(out2.History[:len(prior)], prior) {
+		t.Fatal("new Search or Refresh rewrote persisted history")
 	}
 }
 

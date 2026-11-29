@@ -32,6 +32,9 @@ var toolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // seams; production leaves it nil.
 var muWaitHook func()
 
+// applyHook is shared by search and Refresh; tests may count or fail a batch.
+var applyHook = (*tool.Registry).Apply
+
 const (
 	defaultLimit        = 5
 	defaultMaxLoaded    = 256
