@@ -104,6 +104,47 @@ func TestFirstRoundOnlySearchNextRoundAdvertisesLoaded(t *testing.T) {
 	}
 }
 
+func TestParameterSearchAdvertisesNextRound(t *testing.T) {
+	parameters := tool.NewParameterSchema()
+	parameters.Properties["projectId"] = tool.Param("string", "Project identifier")
+	parameters.Required = []string{"projectId"}
+	source := tool.NewRegistry()
+	source.MustRegister(&stubTool{info: tool.ToolInfo{Name: "board_export", Description: "Export records", Parameters: parameters}})
+	exposed := tool.NewRegistry()
+	s, err := Connect(context.Background(), source, exposed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	provider := &recordingProvider{chunks: [][]llm.Chunk{
+		searchCallChunks("call-1", "project id"),
+		textChunks("done"),
+	}}
+	a := agent.New(provider, exposed, agent.WithDynamicTools())
+	if _, err := a.Run(context.Background(), "export the board"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(provider.calls) != 2 {
+		t.Fatalf("provider calls = %d, want 2", len(provider.calls))
+	}
+	if first := provider.calls[0].tools; len(first) != 1 || first[0].Name != s.Name() {
+		t.Fatalf("first round advertised %v, want only the search tool", names(first))
+	}
+	second := provider.calls[1].tools
+	if len(second) != 2 || second[0].Name != "board_export" || second[1].Name != s.Name() {
+		t.Fatalf("second round advertised %v, want loaded wrapper plus search", names(second))
+	}
+	advertised := second[0].Parameters
+	projectID, ok := advertised.Properties["projectId"]
+	if len(advertised.Properties) != 1 || !ok || projectID.Type != "string" || projectID.Description != "Project identifier" ||
+		len(projectID.Properties) != 0 || projectID.Items != nil || len(projectID.Enum) != 0 {
+		t.Fatalf("advertised schema = %+v, want the single projectId property with its type and description", advertised)
+	}
+	if !equalStrings(advertised.Required, []string{"projectId"}) {
+		t.Fatalf("advertised required = %q, want [projectId]", advertised.Required)
+	}
+}
+
 func TestTruncatedSearchResultKeepsLoadedSet(t *testing.T) {
 	source := tool.NewRegistry()
 	longDescription := strings.Repeat("form filler paragraph ", 30)

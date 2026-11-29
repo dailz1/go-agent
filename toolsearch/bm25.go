@@ -23,18 +23,23 @@ func isCJK(r rune) bool {
 		unicode.Is(unicode.Hangul, r)
 }
 
-// tokenize splits text into BM25 tokens. Latin runs are lowercased and split
-// on whitespace only (punctuation, underscores and camelCase stay attached);
-// contiguous CJK characters become adjacent-character bigrams, split at the
-// boundary to non-CJK text; a lone CJK character yields no token.
+// tokenize splits text into BM25 tokens in one pass over the runes. ASCII
+// camelCase boundaries end the current word before any lowercasing; Unicode
+// letters and digits form words lowercased rune by rune, a combining mark
+// only extends a started non-CJK word, everything else separates. Each word
+// passes through foldToken. Contiguous CJK characters become adjacent-
+// character bigrams, split at the boundary to non-CJK text; a lone CJK
+// character yields no token. Queries and documents share this function.
 func tokenize(text string) []string {
-	var tokens []string
+	tokens := []string{}
+	cjk := []rune{}
 	var word strings.Builder
-	var cjk []rune
+	var prev rune
 	flushWord := func() {
-		if word.Len() > 0 {
-			tokens = append(tokens, word.String())
-			word.Reset()
+		w := word.String()
+		word.Reset()
+		if folded, ok := foldToken(w); ok {
+			tokens = append(tokens, folded)
 		}
 	}
 	flushCJK := func() {
@@ -43,14 +48,20 @@ func tokenize(text string) []string {
 		}
 		cjk = cjk[:0]
 	}
-	for _, r := range text {
+	for i, r := range text {
+		if isCamelBoundary(text, i, r, prev) {
+			flushWord()
+		}
+		prev = r
 		if isCJK(r) {
 			flushWord()
 			cjk = append(cjk, r)
 			continue
 		}
 		flushCJK()
-		if unicode.IsSpace(r) {
+		wordRune := unicode.IsLetter(r) || unicode.IsNumber(r)
+		combiningMark := unicode.IsMark(r) && word.Len() > 0
+		if !wordRune && !combiningMark {
 			flushWord()
 			continue
 		}
@@ -61,6 +72,68 @@ func tokenize(text string) []string {
 	return tokens
 }
 
+// isCamelBoundary reports whether the ASCII uppercase letter r at byte index
+// i starts a new word: the previous rune is an ASCII lowercase letter or
+// digit, or an ASCII uppercase letter whose successor is an ASCII lowercase
+// letter. Only ASCII letters take part, so other scripts get no camelCase
+// split, and acronyms with a plural s (IDs, PDFs) split exactly like pi's
+// regexes.
+func isCamelBoundary(text string, i int, r, prev rune) bool {
+	if r < 'A' || r > 'Z' {
+		return false
+	}
+	prevLower := prev >= 'a' && prev <= 'z'
+	prevDigit := prev >= '0' && prev <= '9'
+	prevUpper := prev >= 'A' && prev <= 'Z'
+	nextLower := i+1 < len(text) && text[i+1] >= 'a' && text[i+1] <= 'z'
+	return prevLower || prevDigit || (prevUpper && nextLower)
+}
+
+// foldToken drops an English stopword (ok=false) and otherwise returns w
+// with the plural rules applied when w is lowercase ASCII letters or digits
+// only. The rules mirror pi's naive stem in this order: ies becomes y past
+// length 4, ches/shes/sses/xes/zes lose es past length 4, then a trailing s
+// that is not ss is dropped past length 3.
+func foldToken(w string) (string, bool) {
+	switch w {
+	case "", "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+		"in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "with":
+		return "", false
+	}
+	if !isASCIIWord(w) {
+		return w, true
+	}
+	pluralS := strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss")
+	switch {
+	case len(w) > 4 && strings.HasSuffix(w, "ies"):
+		return w[:len(w)-3] + "y", true
+	case len(w) > 4 && hasPluralESSuffix(w):
+		return w[:len(w)-2], true
+	case len(w) > 3 && pluralS:
+		return w[:len(w)-1], true
+	}
+	return w, true
+}
+
+func hasPluralESSuffix(w string) bool {
+	for _, suffix := range []string{"ches", "shes", "sses", "xes", "zes"} {
+		if strings.HasSuffix(w, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIWord(w string) bool {
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
 // rankedTool is one positive-score candidate: the frozen identity for
 // publication plus the display description for the search result.
 type rankedTool struct {
@@ -68,6 +141,34 @@ type rankedTool struct {
 	name        string
 	description string
 	score       float64
+}
+
+// toolCorpus is the retrieval text of one tool: its name and description,
+// the root parameter description when non-empty, and every top-level
+// property name and description in ascending name order, one field per
+// line. Nested properties, items, variants and constraints stay out; the
+// catalog budget counts exactly these fields (see catalogRunes).
+func toolCorpus(info tool.ToolInfo) string {
+	var b strings.Builder
+	add := func(text string) {
+		b.WriteString(text)
+		b.WriteByte('\n')
+	}
+	add(info.Name)
+	add(info.Description)
+	if info.Parameters.Description != "" {
+		add(info.Parameters.Description)
+	}
+	keys := make([]string, 0, len(info.Parameters.Properties))
+	for name := range info.Parameters.Properties {
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	for _, name := range keys {
+		add(name)
+		add(info.Parameters.Properties[name].Description)
+	}
+	return b.String()
 }
 
 // rankTools scores the source catalog against the query tokens with BM25
@@ -95,7 +196,7 @@ func rankTools(infos []tool.ToolInfo, query []string) []rankedTool {
 	total := 0
 	df := make(map[string]int, len(unique))
 	for i, info := range infos {
-		docs[i] = tokenize(info.Name + "\n" + info.Description)
+		docs[i] = tokenize(toolCorpus(info))
 		total += len(docs[i])
 		m := make(map[string]int, len(docs[i]))
 		for _, tok := range docs[i] {
@@ -127,9 +228,9 @@ func rankTools(infos []tool.ToolInfo, query []string) []rankedTool {
 			idf := math.Log(1 + (float64(len(infos))-float64(df[q])+0.5)/(float64(df[q])+0.5))
 			score += idf * tf * (bm25K1 + 1) / (tf + bm25K1*(1-bm25B+bm25B*dl/avgdl))
 		}
-		// Under this IDF variant a term present in more than half the
-		// catalog scores negative and can only drag a document down;
-		// skipping non-positive scores keeps matches positive-only.
+		// Every IDF is positive under this variant, so the score is zero
+		// exactly when no query token matched; dropping non-positive
+		// scores leaves positive matches only.
 		if score <= 0 {
 			continue
 		}

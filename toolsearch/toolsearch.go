@@ -35,7 +35,7 @@ var muWaitHook func()
 const (
 	defaultLimit        = 5
 	defaultMaxLoaded    = 256
-	defaultCatalogLimit = 65536
+	defaultCatalogLimit = 262144
 	maxLimitCap         = 100
 	maxQueryRunes       = 1024
 	maxDescriptionRunes = 160
@@ -82,9 +82,10 @@ func WithMaxLoaded(n int) Option {
 	return func(c *config) { c.maxLoaded = n }
 }
 
-// WithCatalogLimit caps the retrieved catalog (source names plus
-// descriptions plus two separator runes each) in runes. Exceeding it makes
-// searches fail loudly instead of silently dropping tools.
+// WithCatalogLimit caps the retrieved catalog in runes: every source tool's
+// name and description, its root parameter description when non-empty, and
+// each top-level property name and description, one newline per field. Exceeding
+// it makes searches fail loudly instead of silently dropping tools.
 func WithCatalogLimit(runes int) Option {
 	return func(c *config) { c.catalogLimit = runes }
 }
@@ -155,7 +156,7 @@ func Connect(ctx context.Context, source, exposed *tool.Registry,
 		}
 	}
 	if runes := catalogRunes(infos, int64(cfg.catalogLimit)); runes > int64(cfg.catalogLimit) {
-		return nil, fmt.Errorf("toolsearch catalog uses %d runes over the %d limit; shrink the deferred pool or raise WithCatalogLimit", runes, cfg.catalogLimit)
+		return nil, fmt.Errorf("toolsearch catalog uses at least %d runes, exceeding the %d limit; shrink the deferred pool or raise WithCatalogLimit", runes, cfg.catalogLimit)
 	}
 
 	s := &Search{
@@ -175,16 +176,34 @@ func (s *Search) Name() string {
 	return s.cfg.toolName
 }
 
-// catalogRunes measures the retrieved catalog: every source tool's name,
-// its description, and two separator runes per entry. Counting stops early
-// once the configured budget is exceeded; int64 counting cannot overflow at
-// these magnitudes on any build.
+// catalogRunes counts exactly the fields toolCorpus emits, one rune per
+// character plus one newline per field. Counting stops at budget+1, so an
+// over-budget catalog reports the same lower bound whatever the map order;
+// an in-budget catalog reports its exact size. int64 counting cannot
+// overflow at these magnitudes on any build.
 func catalogRunes(infos []tool.ToolInfo, budget int64) int64 {
 	var total int64
+	add := func(text string) bool {
+		for range text {
+			total++
+			if total > budget {
+				return false
+			}
+		}
+		total++
+		return total <= budget
+	}
 	for _, info := range infos {
-		total += int64(len([]rune(info.Name)) + len([]rune(info.Description)) + 2)
-		if total > budget {
+		if !add(info.Name) || !add(info.Description) {
 			return total
+		}
+		if info.Parameters.Description != "" && !add(info.Parameters.Description) {
+			return total
+		}
+		for name, property := range info.Parameters.Properties {
+			if !add(name) || !add(property.Description) {
+				return total
+			}
 		}
 	}
 	return total

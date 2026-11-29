@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/dailz1/go-agent/tool"
 )
@@ -67,21 +68,24 @@ func decodeOutput(t *testing.T, result *tool.ToolResult) searchOutput {
 
 func TestTokenizeRules(t *testing.T) {
 	cases := []struct {
+		name string
 		in   string
 		want []string
 	}{
-		{"Fill PDF forms", []string{"fill", "pdf", "forms"}},
-		{"pdf_form,handler", []string{"pdf_form,handler"}},
-		{"中文搜索", []string{"中文", "文搜", "搜索"}},
-		{"pdf表单", []string{"pdf", "表单"}},
-		{"中", nil},
-		{"  spaced   out  ", []string{"spaced", "out"}},
-		{"mixed中文text", []string{"mixed", "中文", "text"}},
+		{"plural stem", "Fill PDF forms", []string{"fill", "pdf", "form"}},
+		{"separators split", "pdf_form,handler", []string{"pdf", "form", "handler"}},
+		{"cjk bigrams", "中文搜索", []string{"中文", "文搜", "搜索"}},
+		{"cjk latin boundary", "pdf表单", []string{"pdf", "表单"}},
+		{"single cjk rune", "中", nil},
+		{"whitespace collapse", "  spaced   out  ", []string{"spaced", "out"}},
+		{"mixed scripts", "mixed中文text", []string{"mixed", "中文", "text"}},
 	}
 	for _, tc := range cases {
-		if got := tokenize(tc.in); !equalStrings(got, tc.want) {
-			t.Errorf("tokenize(%q) = %v, want %v", tc.in, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tokenize(tc.in); !equalStrings(got, tc.want) {
+				t.Errorf("tokenize(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -654,5 +658,131 @@ func TestSearchPostPublishCancellationKeepsLoaded(t *testing.T) {
 	}
 	if len(exposed.List()) != 2 {
 		t.Fatalf("post-publish cancellation changed the loaded set: %v", exposed.List())
+	}
+}
+
+func TestCatalogRunesCorpusAgreement(t *testing.T) {
+	cases := []struct {
+		name string
+		info tool.ToolInfo
+	}{
+		{"no properties", tool.ToolInfo{Name: "n", Description: "d", Parameters: tool.NewParameterSchema()}},
+		{"nil properties and root description", tool.ToolInfo{Name: "n", Description: "d", Parameters: tool.ParameterSchema{Description: "root"}}},
+		{"empty descriptions", paramInfo("n", "", map[string]string{"a": "", "b": ""})},
+		{"multibyte", paramInfo("工具", "描述", map[string]string{"参数": "说明"})},
+		{"invalid utf8", paramInfo("n\xff", "d\xfe", map[string]string{"p\xff": "\xfd"})},
+		{"eight properties", benchmarkCatalog(1)[0]},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			total := int64(utf8.RuneCountInString(toolCorpus(tc.info)))
+			for budget := int64(0); budget <= total+1; budget++ {
+				want := total
+				if total > budget {
+					want = budget + 1
+				}
+				if got := catalogRunes([]tool.ToolInfo{tc.info}, budget); got != want {
+					t.Fatalf("catalogRunes(budget %d) = %d, want %d", budget, got, want)
+				}
+			}
+			if total == 0 {
+				return
+			}
+			for i := 0; i < 100; i++ {
+				if got := catalogRunes([]tool.ToolInfo{tc.info}, total-1); got != total {
+					t.Fatalf("over-budget count = %d, want %d regardless of map order", got, total)
+				}
+			}
+		})
+	}
+	if got := catalogRunes(nil, 10); got != 0 {
+		t.Errorf("catalogRunes(nil) = %d, want 0", got)
+	}
+	two := benchmarkCatalog(2)
+	want := int64(0)
+	for _, info := range two {
+		want += int64(utf8.RuneCountInString(toolCorpus(info)))
+	}
+	if got := catalogRunes(two, 1<<62); got != want {
+		t.Errorf("catalogRunes(2 tools) = %d, want %d", got, want)
+	}
+	for _, budget := range []int64{want - 1, want} {
+		if got := catalogRunes(two, budget); got != want {
+			t.Errorf("catalogRunes(2 tools, budget %d) = %d, want %d (saturated at budget+1 or exact)", budget, got, want)
+		}
+	}
+}
+
+func TestCatalogLimitSchemaBoundary(t *testing.T) {
+	first := paramInfo("tool", "d", map[string]string{"p": "desc"})
+	size := func(info tool.ToolInfo) int { return utf8.RuneCountInString(toolCorpus(info)) }
+	source := tool.NewRegistry()
+	source.MustRegister(&stubTool{info: first})
+	t.Run("connect", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			limit int
+			ok    bool
+		}{{"one rune under", size(first) - 1, false}, {"exact", size(first), true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				exposed := tool.NewRegistry()
+				_, err := Connect(context.Background(), source, exposed, WithCatalogLimit(tc.limit))
+				if tc.ok && err != nil {
+					t.Fatalf("limit %d rejected an in-budget catalog: %v", tc.limit, err)
+				}
+				if !tc.ok && (err == nil || len(exposed.List()) != 0) {
+					t.Fatalf("limit %d: err = %v, exposed = %v, want rejection with exposed unchanged", tc.limit, err, exposed.List())
+				}
+			})
+		}
+	})
+
+	t.Run("runtime schema-only overflow", func(t *testing.T) {
+		exposed := tool.NewRegistry()
+		s, err := Connect(context.Background(), source, exposed, WithCatalogLimit(size(first)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, _ := exposed.Get(s.Name())
+		if result := callSearch(t, st, `{"query":"desc"}`); result.IsError() || len(s.owned) != 1 {
+			t.Fatalf("initial load = %q, owned = %d", result.Content, len(s.owned))
+		}
+		if err := s.source.Replace(&stubTool{info: paramInfo("tool", "d", map[string]string{"p": "dsc2"})}); err != nil {
+			t.Fatal(err)
+		}
+		if result := callSearch(t, st, `{"query":"dsc2"}`); result.IsError() {
+			t.Fatalf("exact-budget search failed: %q", result.Content)
+		}
+		before := exposed.List()
+		if err := s.source.Replace(&stubTool{info: paramInfo("tool", "d", map[string]string{"p": "desc2"})}); err != nil {
+			t.Fatal(err)
+		}
+		result := callSearch(t, st, `{"query":"desc2"}`)
+		if !result.IsError() || !strings.Contains(result.Content, "at least") {
+			t.Fatalf("over-budget search = %q, want the lower-bound soft error", result.Content)
+		}
+		if !sameInfos(exposed.List(), before) || len(s.owned) != 1 {
+			t.Fatalf("over-budget search changed state: exposed = %v, owned = %d", exposed.List(), len(s.owned))
+		}
+	})
+}
+
+func TestCatalogDefaultWithSchema(t *testing.T) {
+	if defaultCatalogLimit != 262144 {
+		t.Fatalf("defaultCatalogLimit = %d, want 262144", defaultCatalogLimit)
+	}
+	infos := benchmarkCatalog(200)
+	if got := catalogRunes(infos, 1<<62); got != 160400 {
+		t.Fatalf("catalogRunes(200 tools) = %d, want 160400", got)
+	}
+	source := tool.NewRegistry()
+	for _, info := range infos {
+		source.MustRegister(&stubTool{info: info})
+	}
+	if _, err := Connect(context.Background(), source, tool.NewRegistry()); err != nil {
+		t.Fatalf("default limit rejected the 160400-rune catalog: %v", err)
+	}
+	if _, err := Connect(context.Background(), source, tool.NewRegistry(), WithCatalogLimit(65536)); err == nil {
+		t.Fatal("explicit 65536 limit accepted a 160400-rune catalog")
 	}
 }

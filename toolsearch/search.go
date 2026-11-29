@@ -148,11 +148,11 @@ func (t *searchTool) publish(ctx context.Context, query string, limit int) (*too
 	}
 	infos := s.source.List()
 	if runes := catalogRunes(infos, int64(s.cfg.catalogLimit)); runes > int64(s.cfg.catalogLimit) {
-		return tool.NewErrorResult("toolsearch catalog uses %d runes over the %d limit; shrink the deferred pool or raise WithCatalogLimit", runes, s.cfg.catalogLimit), nil, nil
+		return tool.NewErrorResult("toolsearch catalog uses at least %d runes, exceeding the %d limit; shrink the deferred pool or raise WithCatalogLimit", runes, s.cfg.catalogLimit), nil, nil
 	}
 	tokens := tokenize(query)
 	if len(tokens) == 0 {
-		return tool.NewErrorResult("query produced no search tokens; use English words or at least two adjacent CJK characters"), nil, nil
+		return tool.NewErrorResult("query produced no search tokens; use letters or numbers other than English stop words, or at least two adjacent CJK characters"), nil, nil
 	}
 	ranked := rankTools(infos, tokens)
 	if len(ranked) > limit {

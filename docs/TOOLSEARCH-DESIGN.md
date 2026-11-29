@@ -2,6 +2,8 @@
 
 冻结版本 v1（2026-11-26）。基线 adce356。范围裁决"可以"、设计默认收口"开始"均为 owner 2026-11-26 给出；设计简报经对抗评审（REVISE→修订→delta-1 APPROVE）后按本文实现，实现评审对照本文与源码。
 
+修订 v1.1（2026-11-29，issue #31）：tokenizer 改为在单次 rune 遍历中拆分 ASCII 标识符边界、过滤英文停用词并做复数还原，检索语料扩到根参数说明与顶层参数名和说明，目录预算改按完整检索字段计数并把默认值提到 262144。设计稿由子代理起草并经对抗评审一轮修订后 APPROVE，owner 2026-11-29 对三项决策（浅层语料、默认预算 262144、不保留粘连标识符）裁决"按推荐"；第 3、4、5、8 节的相关行按本次裁决更新，v1 的其余裁决与验收历史保持原文。
+
 ## 1. 这是什么、解决什么
 
 模型每轮请求携带全部工具 schema，工具越多定义账越大、选择准确率越低。toolsearch 把低频工具放进私有 source registry，模型初始只看到一个 `tool_search` 入口；搜索命中后，命中的工具以 wrapper 形式注册进 exposed registry，下一轮起以完整 schema 广告，按普通 tool calling 调用。接线与 codemode 同构（source 私有池、exposed 模型侧），两个卫星可共享同一个 exposed。
@@ -53,7 +55,7 @@ func Connect(ctx context.Context, source, exposed *tool.Registry,
 func WithToolName(name string) Option      // 默认 tool_search，须匹配 [A-Za-z0-9_-]{1,64}
 func WithLimit(n int) Option               // 默认与上限一体，1..100，默认 5
 func WithMaxLoaded(n int) Option           // 默认 256
-func WithCatalogLimit(runes int) Option    // 默认 65536
+func WithCatalogLimit(runes int) Option    // 默认 262144
 func WithLogger(logger *slog.Logger) Option // 默认 slog.Default；nil 视为丢弃输出
 func (s *Search) Name() string
 ```
@@ -83,18 +85,18 @@ type searchOutput struct {
 
 ## 4. 检索规格（BM25）
 
-- 文档 = `Name + "\n" + Description`，两字段同权；Parameters 不参与打分。
-- tokenizer：Latin 转小写后按空白切词（不拆标点/下划线/camelCase）；连续 CJK 字符（unicode Han、Hiragana、Katakana、Hangul）生成相邻字符 bigram，CJK 与其他字符交界切开，单独一个 CJK 字符不生成 token；query 同规则，无法生成 token 返回参数软错误。
+- 文档按顺序写入 Name、完整 Description、非空的 Parameters.Description，以及按参数名升序排列的顶层 Properties 名称和 Description，每个字段后写一个换行，空属性说明也保留换行。所有字段同权，完整 token 序列参与 tf、df、dl 和 avgdl；不递归 Properties、Items、AnyOf、OneOf、AllOf，不索引 Enum、Required、AdditionalPropertiesSchema、Ref、Keywords 或其他约束字段。
+- tokenizer：在单次 rune 遍历中判断 ASCII 标识符边界，当前字符为大写字母且前一字符为小写或数字时切开，前一字符为大写且后一字符为小写时也切开；判断使用转小写前的原始字符。以 Unicode 字母和数字连续段组词、逐字符转小写，组合标记仅允许跟随已开始的非 CJK 词，其余字符作为分隔符。过滤固定停用词 `a an and are as at be by for from in is it of on or that the this to with`，然后仅对纯 ASCII 字母数字词依次应用复数规则：长度 >4 且后缀 ies 换成 y；长度 >4 且后缀 ches/shes/sses/xes/zes 删除 es；其余长度 >3 且以 s 结尾、非 ss 结尾时删除 s。不做 NFC/NFKC，不保留拆分前的粘连 token，不为 IDs/PDFs 等缩写复数添加特例。连续 CJK 字符（unicode Han、Hiragana、Katakana、Hangul）共享 buffer，只输出相邻 bigram，在 CJK/非 CJK 边界和字段换行处切开，不同 CJK 脚本之间可以配对，单字不产生 token。query 与文档调用同一分词器，空 token 返回软错误，文本为 `query produced no search tokens; use letters or numbers other than English stop words, or at least two adjacent CJK characters`。
 - 打分：`k1=1.2`、`b=0.75`，query token 去重；`idf = ln(1 + (N - df + 0.5)/(df + 0.5))`，累计 `idf * tf*(k1+1)/(tf + k1*(1-b+b*dl/avgdl))`；空目录或全空文档直接零命中。
 - 排序：分数降序，同分按工具名升序；只返回正分候选。已加载工具参与排名但不补齐、不重复注册，`NewlyLoaded=false`。
-- 目录预算 CatalogLimit 计算整份 source 的名字、description 与每项两个分隔字符；超限 search 软失败零变化。返回结果中每项 description 折叠空白后最多 160 runes，超长省略号收尾；打分始终用完整 description。
+- 目录预算 CatalogLimit 默认 262144 runes，计算本节文档组成条目定义的全部检索字段及其换行，不做每工具截断。初始化超限时 Connect 返回 Go error，运行时超限时 search 软失败，exposed 和 owned 保持零变化；超限计数饱和为 CatalogLimit+1，并在错误中以 at least 声明下界。预算限制检索文本扫描、分词和打分的输入规模，不限制 source.List 对完整 schema 的深拷贝成本。返回结果中每项 description 折叠空白后最多 160 runes，超长省略号收尾；打分始终用完整入选字段。
 
 ## 5. 装载顺序与 wrapper
 
 一次 search 依序执行，发布成功后才报告已加载：
 
 1. 解析参数并检查 context；拒绝空 query（TrimSpace 后）、类型错误、不支持的 mode、越界 limit。
-2. 取加载锁后再查 context；读 `source.List()`，查目录预算，按名字与 description 建当次 BM25 数据。
+2. 取加载锁后再查 context；读 `source.List()`，按完整检索字段查目录预算，再按工具名、工具描述、根参数说明及排序后的顶层参数名和说明建立当次 BM25 数据。每次重新构建，不缓存检索索引。
 3. 按分数降序取前 limit 个（已加载工具参与排名，不补齐）。
 4. 检查候选在 exposed 中的所有权与新增数量（MaxLoaded），构造新 wrapper 或元数据刷新 wrapper。
 5. Apply 前最后检查 context；用一次 `exposed.Apply` 原子发布（removed 仅用于同名 wrapper 更新）。
@@ -123,9 +125,10 @@ pool、检索数据、loaded 集合不写入 Store；重建实例后从只含搜
 | 结果截断 | 真实 Agent + 小 context window + 长搜索结果：Content 中间出现 marker；exposed 仍保留全部命中，下一轮广告完整 schema；缩小 limit 重搜不重复注册 |
 | 取消时点 | 取锁后与构建完成后观察到取消则零变化；最后检查通过后取消，允许 Apply 完成且不回滚，owned 与已发布 wrapper 一致 |
 | 配置边界 | CatalogLimit/MaxLoaded 的 0、负数，Limit 非正数与 >100 均 Connect 报 Go error，exposed 零变化；省略选项才用默认值 |
-| 检索确定性 | Latin 空白切词、CJK bigram、同分按名字排序；只返回正分命中 |
+| 检索确定性 | query 与文档共享标识符拆分、停用词和复数规则；CJK 仅 bigram；顶层参数名排序后拼接，查询 token 按首次出现顺序去重后累计；同分按名字排序，只返回正分命中；相同目录内容和查询产生逐位相同的分数 |
 | 空结果与输入 | 空 pool、零匹配均成功空数组；非法 query、limit、mode 为软错误且无注册变化 |
 | 重复、预算与冲突 | 重搜不增计数；元数据更新保持名字；预算或冲突使整批零变化 |
+| schema 检索预算 | 根说明与顶层参数名和说明可独立命中；深层字段不参与检索；全量语料恰等于预算可搜索，多一个 rune 则 Connect 或 search 按各自错误通道拒绝且零变化 |
 | 审批 | RequiresApproval 保留，无 callback 不执行；权限变化先 stale，重搜后按新权限审批 |
 | source 生命周期 | 同元数据 Replace 转发新句柄；schema/description 变化拒绝旧调用；删除后软错误指引重搜 |
 | 调度与外部写入 | 并发 search 不重复注册；同轮未知业务调用不承诺成功；外部失去所有权后不覆盖 |
