@@ -3,6 +3,7 @@ package codemode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -426,5 +427,130 @@ func TestConcurrentCloseAndExecuteNoPanic(t *testing.T) {
 			m.Close()
 		}()
 		wg.Wait()
+	}
+}
+
+// ownerFaultExecutor is the smallest Executor that reproduces an
+// owner-side infrastructure fault: it admits one nested call, waits until
+// the host worker has actually started that tool (so the host slot is
+// held) and then fails Run without reserving anything.
+type ownerFaultExecutor struct {
+	started <-chan struct{}
+}
+
+func (ownerFaultExecutor) Profile() ExecutorProfile {
+	return ExecutorProfile{Backend: "fake", Language: "javascript"}
+}
+
+func (ownerFaultExecutor) RenderAPI([]ToolDescriptor) (APIDocument, error) {
+	return APIDocument{Instructions: "fake"}, nil
+}
+
+func (e ownerFaultExecutor) Run(_ context.Context, req RunRequest) (RunOutcome, error) {
+	if _, failure := req.Host.Submit("block", json.RawMessage(`{}`)); failure != nil {
+		return RunOutcome{}, errors.New("submit rejected: " + failure.Message)
+	}
+	<-e.started
+	return RunOutcome{}, errors.New("boom")
+}
+
+// signalBlockTool signals once it is executing, then blocks until released.
+type signalBlockTool struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (t *signalBlockTool) Info() tool.ToolInfo {
+	ps := tool.NewParameterSchema()
+	return tool.ToolInfo{Name: "block", Parameters: ps}
+}
+
+func (t *signalBlockTool) Execute(_ context.Context, _ json.RawMessage) (*tool.ToolResult, error) {
+	t.once.Do(func() { close(t.started) })
+	<-t.release
+	return tool.NewTextResult("block-ok"), nil
+}
+
+// Regression: an owner-side hard fault must not release a host slot the
+// owner never held. The blocking tool keeps one host call outstanding
+// while Execute returns the hard error, so the snapshot must still show
+// it; the old hardExit path decremented it to zero.
+func TestOwnerHardFaultKeepsHostAccounting(t *testing.T) {
+	block := &signalBlockTool{started: make(chan struct{}), release: make(chan struct{})}
+	source := tool.NewRegistry()
+	model := tool.NewRegistry()
+	if err := source.Register(block); err != nil {
+		t.Fatalf("register block: %v", err)
+	}
+	m, err := Connect(context.Background(), source, model,
+		Config{WallClock: 5 * time.Second, VMExitTimeout: 200 * time.Millisecond, HostDrainTimeout: 100 * time.Millisecond},
+		WithExecutor(ownerFaultExecutor{started: block.started}))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	// Cleanups run LIFO: the barrier must be released before Close waits
+	// for the still-running blocking tool.
+	t.Cleanup(m.Close)
+	t.Cleanup(func() { closeOnceRelease(block.release) })
+	current, _ := model.Get(m.name)
+	wrapper := current.(*runCodeTool)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	args, _ := json.Marshal(map[string]string{"code": `return 1;`, "catalog_version": wrapper.gen.version})
+	_, err = wrapper.Execute(ctx, args)
+	if err == nil {
+		t.Fatalf("owner fault must surface as a hard Go error")
+	}
+	if got := m.Snapshot().HostOutstanding; got != 1 {
+		t.Fatalf("host outstanding while the blocking tool runs = %d, want 1", got)
+	}
+}
+
+func closeOnceRelease(ch chan struct{}) {
+	select {
+	case <-ch:
+	default:
+		close(ch)
+	}
+}
+
+// Regression: an interrupted VM returns an empty outcome with a nil error.
+// That result must still be folded in, so the exit is recorded before the
+// response is assembled; the old content-based check skipped it and the
+// response reported cleanup incomplete forever.
+func TestInterruptedVMExitRecordedOnTimeout(t *testing.T) {
+	apply := &applyTagTool{}
+	source := tool.NewRegistry()
+	model := tool.NewRegistry()
+	if err := source.Register(&listIssuesTool{}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := source.Register(apply); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	m, err := Connect(context.Background(), source, model,
+		Config{WallClock: 100 * time.Millisecond, VMExitTimeout: 2 * time.Second, HostDrainTimeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(m.Close)
+	current, _ := model.Get(m.name)
+	wrapper := current.(*runCodeTool)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	args, _ := json.Marshal(map[string]string{"code": `while (true) {}`, "catalog_version": wrapper.gen.version})
+	res, err := wrapper.Execute(ctx, args)
+	if err != nil {
+		t.Fatalf("hard error: %v", err)
+	}
+	if !res.IsError() || !strings.Contains(res.Content, "timeout") {
+		t.Fatalf("expected timeout soft error, got: %s", res.Content)
+	}
+	if strings.Contains(res.Content, "vmExited=false") {
+		t.Fatalf("interrupted VM exit not recorded before response: %s", res.Content)
+	}
+	if got := m.Snapshot().VMsNotExited; got != 0 {
+		t.Fatalf("VMsNotExited after interrupt = %d, want 0", got)
 	}
 }

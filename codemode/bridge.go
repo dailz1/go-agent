@@ -396,26 +396,32 @@ func (e *execution) hardExit(err error, message string) {
 }
 
 // raiseHard registers a hard fault without touching host-slot accounting
-// (owner-side faults have no host slot). The cause is registered only if
-// none was; the fault is buffered for the supervisor and the run is
-// stopped either way.
+// (owner-side faults have no host slot). Cause registration, the pending
+// flag and the stop transition happen under one short lock so no
+// submission can be admitted between a registered fault and the closed
+// gates; the buffered hand-off to the supervisor happens after the unlock.
+// The cause is registered only if none was; the fault is buffered for the
+// supervisor and the run is stopped either way.
 func (e *execution) raiseHard(err error, message string) {
 	e.mu.Lock()
 	first := e.registerCauseLocked(FailureInternal, message)
-	e.mu.Unlock()
-	e.requestStop(FailureInternal, message)
 	if first {
-		// The pending flag is set before the buffered send so a scheduler
-		// pause between stop and send can never downgrade a registered hard
-		// fault to a soft response.
+		// The pending flag is set under the same lock as the cause and
+		// before the buffered send, so a scheduler pause between stop and
+		// send can never downgrade a registered hard fault to a soft
+		// response.
 		e.hardPending.Store(true)
+	}
+	e.stopLocked()
+	e.mu.Unlock()
+	if first {
 		select {
 		case e.hardErrCh <- hardFault{err: err, message: message}:
 		default:
 		}
-	} else {
-		e.observeLateMsg(message + " (after cause; diagnostics only)")
+		return
 	}
+	e.observeLateMsg(message + " (after cause; diagnostics only)")
 }
 
 // deliverResult bounds and converts one ToolResult, mints image tokens and
@@ -475,15 +481,20 @@ func (e *execution) deliverResult(job hostJob, res *tool.ToolResult) {
 		e.rejectJobAfterSlot(job, &Failure{Kind: FailureInternal, Message: "encode tool value"})
 		return
 	}
-	comp := completion{callID: job.callID, value: encoded}
+	comp := completion{callID: job.callID}
 	if res.IsError() {
 		// An errored tool result rejects the script-side promise
-		// with {kind, message, result} so catch can branch on it.
+		// with {kind, message, result} so catch can branch on it. The
+		// encoded ToolValue travels once, in the failure; a resolver reads
+		// Value only on the success branch, so filling both would double
+		// the per-reply memory for nothing.
 		comp.failure = &Failure{
 			Kind:    FailureToolError,
 			Message: truncateMessage(res.Content),
 			Value:   encoded,
 		}
+	} else {
+		comp.value = encoded
 	}
 	e.dropOrInbox(comp)
 	e.mu.Lock()
@@ -724,6 +735,17 @@ func (c *executionControl) StopRequested() bool {
 	return c.e.stopReq
 }
 
+// ExecutorFailed routes a backend-detected infrastructure fault into the
+// supervisor the moment it is found. It accepts only non-nil errors and
+// never reaps anything: stopping and cause selection are raiseHard's job,
+// delivery settlement stays with the proxy owner.
+func (c *executionControl) ExecutorFailed(err error) {
+	if err == nil {
+		return
+	}
+	c.e.raiseHard(err, truncateMessage("executor infrastructure fault: "+err.Error()))
+}
+
 // ScriptSettled closes further submissions unconditionally (after the
 // top-level continuation, terminal-value encoding can still run script
 // getters, and they must not admit new side effects); admitted calls
@@ -792,7 +814,10 @@ func copyRaw(raw json.RawMessage) json.RawMessage {
 // Content + Data bytes plus per-image payload, URL and MIME bytes and a
 // fixed 128-byte per-image accounting overhead.
 func resultPayloadBytes(res *tool.ToolResult) int {
-	n := len(res.Content) + len(res.Data)
+	// Status is encoded verbatim into the script-visible ToolValue, so a
+	// non-standard status string counts against the result budget like
+	// any other field.
+	n := len(res.Content) + len(res.Data) + len(res.Status)
 	for _, img := range res.Images {
 		n += len(img.Data) + len(img.URL) + len(img.MIMEType) + 128
 	}

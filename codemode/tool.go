@@ -201,7 +201,10 @@ func (e *execution) onRunReturned(res runResult) {
 	e.vmExited = true
 	e.mu.Unlock()
 	if res.err != nil {
-		e.hardExit(res.err, "executor infrastructure fault")
+		// The owner holds no host slot, so this must not go through
+		// hardExit (which releases one); raiseHard registers the fault and
+		// stops without touching host accounting.
+		e.raiseHard(res.err, "executor infrastructure fault")
 		return
 	}
 	e.mu.Lock()
@@ -215,7 +218,9 @@ func (e *execution) onRunReturned(res runResult) {
 	case FailureScript, FailureEncoding:
 		e.requestStop(f.Kind, f.Message)
 	default:
-		e.hardExit(nil, f.Message)
+		// The owner holds no host slot either way; raiseHard registers the
+		// fault without touching host accounting.
+		e.raiseHard(nil, f.Message)
 	}
 }
 
@@ -277,11 +282,12 @@ func (e *execution) awaitBoundedDrain() {
 	defer boundTimer.Stop()
 	vmWaiting, hostWaiting := true, true
 	var late runResult
+	hasLate := false
 	for vmWaiting || hostWaiting {
 		select {
 		case sig := <-vmDone:
 			if sig.hasRes {
-				late = sig.res
+				late, hasLate = sig.res, true
 			}
 			vmWaiting = false // its own expiry or delivery clears the flag
 		case <-hostDone:
@@ -291,7 +297,11 @@ func (e *execution) awaitBoundedDrain() {
 			return
 		}
 	}
-	if late.err != nil || late.outcome.Failure != nil || late.outcome.Value != nil || late.outcome.ValueOmitted {
+	// A received result is folded in whenever it arrived, including the
+	// empty outcome of an interrupted VM: the old content-based test
+	// skipped onRunReturned for it and left vmExited unset until nothing
+	// else set it.
+	if hasLate {
 		e.onRunReturned(late)
 	}
 }
@@ -333,6 +343,12 @@ func (e *execution) awaitRealCleanup() {
 // counter snapshot used for the response does not prove the pool exited.
 func (e *execution) awaitRealExit(reportCleanup bool) {
 	e.ownerWG.Wait()
+	// The owner goroutine has joined: the VM exit is now a fact even when
+	// no result was folded in earlier (bounded wait exhausted before the
+	// owner returned).
+	e.mu.Lock()
+	e.vmExited = true
+	e.mu.Unlock()
 	e.workersWG.Wait()
 	e.drainAbandonedJobs()
 	e.cancel() // release ctx resources on every exit path, success included

@@ -1,0 +1,67 @@
+name: codemode-isolation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'codemode/**'
+      - '.github/workflows/codemode-isolation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: delegate a cgroup v2 directory
+        run: |
+          set -eu
+          want="+cpu +memory +pids"
+          have="$(cat /sys/fs/cgroup/cgroup.subtree_control)"
+          need=0
+          for c in cpu memory pids; do
+            case " $have " in *" $c "*) ;; *) need=1 ;; esac
+          done
+          if [ "$need" = 1 ]; then
+            echo "$want" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+          fi
+          echo "root: $(cat /sys/fs/cgroup/cgroup.subtree_control)"
+      - name: build guest binaries
+        run: |
+          go build -o /tmp/codemode-child ./codemode/cmd/codemode-child
+          go build -o /tmp/testchild ./codemode/internal/testchild
+      - name: vet
+        run: go vet -tags integration ./codemode/...
+      - name: integration tests (real processes, real cgroups)
+        # CLONE_INTO_CGROUP needs the caller inside the delegated subtree. The
+        # transient .service (Delegate=yes) is owned by the runner; its shell
+        # moves itself into a process leaf so the service root holds no
+        # process (the no-internal-process rule), enables cpu/memory/pids for
+        # the root's children, then runs the tests from inside that leaf. The
+        # tests create their execution leaves as siblings of the process leaf.
+        # Missing capability fails, never skips. Explicit bash gives -o pipefail,
+        # so a failing go test cannot hide behind tee.
+        shell: bash
+        run: |
+          unit="codemode-it-$$"
+          root="/sys/fs/cgroup/system.slice/$unit.service"
+          sudo systemd-run --unit="$unit" --wait --collect             -p Delegate=yes -p User="$(id -un)" -p Group="$(id -gn)"             --working-directory="$PWD" --setenv="PATH=$PATH" --setenv="HOME=$HOME"             --setenv="CODEMODE_TEST_CGROUP_ROOT=$root"             bash -c '
+              set -euo pipefail
+              mkdir "$CODEMODE_TEST_CGROUP_ROOT/proc"
+              echo $$ > "$CODEMODE_TEST_CGROUP_ROOT/proc/cgroup.procs"
+              echo "+cpu +memory +pids" > "$CODEMODE_TEST_CGROUP_ROOT/cgroup.subtree_control"
+              go test -tags integration -count=1 -v -timeout 10m ./codemode/...
+            ' 2>&1 | tee integration.log
+      - name: report
+        if: always()
+        run: |
+          grep -E 'oom_kill|signal: killed|exit status' integration.log || true
+          left="$(ls -d /sys/fs/cgroup/system.slice/codemode-it-*.service/codemode-* 2>/dev/null | wc -l)"
+          echo "leftover leaves: $left"
+          test "$left" = 0

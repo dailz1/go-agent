@@ -1,14 +1,16 @@
 // Package codemode exposes a code-mode satellite: the model writes one
 // script (the run_code tool) instead of calling business tools one by one.
-// Scripts run in a replaceable in-process Executor (default: the pinned goja
-// interpreter) and reach business tools only through a controlled Host
-// bridge, so intermediate results stay inside the script and only the
-// script's final value (plus explicitly selected images) enters model
-// history.
+// Scripts run in a replaceable Executor — the default in-process pinned
+// goja interpreter, or the opt-in Linux subprocess backend that confines
+// each execution to its own cgroup — and reach business tools only
+// through a controlled Host bridge, so intermediate results stay inside
+// the script and only the script's final value (plus explicitly selected
+// images) enters model history.
 //
 // The package is a satellite: it never modifies the kernel closure
-// (agent/llm/store/tool) and its only third-party dependency is goja. The
-// design contract lives in docs/CODEMODE-DESIGN.md.
+// (agent/llm/store/tool) and its only third-party dependency is goja.
+// The design contracts live in docs/CODEMODE-DESIGN.md and
+// docs/CODEMODE-SUBPROCESS-DESIGN.md.
 package codemode
 
 import (
@@ -104,10 +106,12 @@ func (f *Failure) Error() string {
 }
 
 // Executor is the pluggable language backend behind run_code.
-// The satellite ships and maintains exactly one implementation (goja);
-// alternative engines must honor the common Host/lifecycle contract and
-// declare their true capabilities in Profile — the interface does not
-// force loops, JS catch, or hard wall-clock guest termination on anyone.
+// The satellite ships two implementations: the in-process goja backend
+// (Connect's default) and the Linux subprocess backend (SubprocessExecutor,
+// opt-in through WithExecutor). Alternative engines must honor the common
+// Host/lifecycle contract and declare their true capabilities in Profile —
+// the interface does not force loops, JS catch, or hard wall-clock guest
+// termination on anyone.
 //
 // RenderAPI renders the script-visible tool catalog that the outer run_code
 // Description embeds. The catalog must carry each tool's purpose beside its
@@ -187,11 +191,16 @@ type ExecutorProfile struct {
 //     supervisor; they are never delivered as catchable replies.
 //   - A completed call becomes a plain-data completion on the bridge side;
 //     queueing it grants no delivery rights.
-//   - Reserve applies the delivery gate under the same short lock as the
-//     stop transition: after the gate closes, queued completions are
+//   - Reserve applies the delivery gate under the same short lock as
+//     the stop transition: after the gate closes, queued completions are
 //     dropped without reservation and never reach the script. A reserved
 //     reply must be fed into its one resolver entry even if the gate closes
-//     afterwards.
+//     afterwards. The one exception is a guest process that exited before
+//     the delivery could be confirmed — whether the entry never ran or ran
+//     but its confirmation was lost: once the backend has proven the whole
+//     guest tree exited, the reservation is settled as aborted (completion
+//     unknown, never replayed; the tool's side effects stay with the host
+//     call that already started).
 type Host interface {
 	// Submit admits one nested tool call. args must already be a validated,
 	// bounded JSON object. On admission it returns the CallID; on immediate
@@ -273,9 +282,9 @@ type Limits struct {
 }
 
 // Control is the executor-facing control surface for one execution. All
-// methods are thread-safe; except RegisterInterrupt, the executor calls them
-// only from its VM owner goroutine. Control never executes tools or
-// approvals and never exposes the VM to the supervisor.
+// methods are thread-safe; except RegisterInterrupt and ExecutorFailed, the
+// executor calls them only from its VM owner goroutine. Control never
+// executes tools or approvals and never exposes the VM to the supervisor.
 type Control interface {
 	// RegisterInterrupt registers a non-blocking stop hook — for goja, the
 	// Runtime's interrupt function. The hook must not wait on user code. If
@@ -295,4 +304,12 @@ type Control interface {
 	// bytes accepted and whether the budget ran out (the caller stops
 	// saving and flags truncation).
 	PrintString(s string) (written int, exhausted bool)
+	// ExecutorFailed reports a non-nil infrastructure error from the
+	// backend (a broken pipe, a protocol fault, a guest that crashed or
+	// was OOM-killed) the moment it is detected, from any backend thread.
+	// It registers FailureInternal as the cause (first cause wins), closes
+	// both gates and requests the stop under one short lock; it never
+	// reaps processes and never touches delivery settlement. The in-process
+	// goja backend has no such faults and does not call it.
+	ExecutorFailed(err error)
 }

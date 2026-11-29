@@ -31,6 +31,7 @@ func (nopControl) RegisterInterrupt(func())       {}
 func (nopControl) StopRequested() bool            { return false }
 func (nopControl) ScriptSettled()                 {}
 func (nopControl) PrintString(string) (int, bool) { return 0, false }
+func (nopControl) ExecutorFailed(error)           {}
 
 func fakeLimits() Limits {
 	return Limits{
