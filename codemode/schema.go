@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // maxRefDepth bounds local $ref resolution: deeper ref chains or ref
@@ -41,12 +42,20 @@ type schemaError struct{ msg string }
 
 func (e *schemaError) Error() string { return e.msg }
 
-// renderToolDeclaration renders tools["name"](args: T): Promise<ToolValue>.
+// renderToolDeclaration renders one tool's declaration: a one-line "//"
+// purpose comment — the compacted description, or the JSON-quoted tool
+// name when the description normalizes to empty — above
+// tools["name"](args: T): Promise<ToolValue>.
 func renderToolDeclaration(desc ToolDescriptor) (string, []string, []string, error) {
+	purpose := compactToolDescription(desc.Description)
+	if purpose == "" {
+		purpose = quoteJSName(desc.Name)
+	}
+	purposeLine := "// " + purpose + "\n"
 	if len(desc.InputSchema) == 0 {
 		r := &declarationRenderer{tool: desc.Name}
 		r.note("schema absent; accepting any object", "#")
-		return fmt.Sprintf("tools[%s](args: any): Promise<ToolValue>", quoteJSName(desc.Name)),
+		return purposeLine + fmt.Sprintf("tools[%s](args: any): Promise<ToolValue>", quoteJSName(desc.Name)),
 			r.notes, r.diags, nil
 	}
 	var root any
@@ -61,8 +70,31 @@ func renderToolDeclaration(desc ToolDescriptor) (string, []string, []string, err
 		return "", nil, nil, err
 	}
 	t := r.render("#", root)
-	return fmt.Sprintf("tools[%s](args: %s): Promise<ToolValue>", quoteJSName(desc.Name), t),
+	return purposeLine + fmt.Sprintf("tools[%s](args: %s): Promise<ToolValue>", quoteJSName(desc.Name), t),
 		r.notes, r.diags, nil
+}
+
+// compactToolDescription flattens a tool description to one line: every run
+// of whitespace or control characters (per unicode.IsSpace and
+// unicode.IsControl, which together cover all ECMAScript line terminators)
+// becomes a single ASCII space, and leading and trailing runs are trimmed.
+// Every other character passes through unchanged — the description text is
+// never truncated, summarized, or otherwise rewritten.
+func compactToolDescription(s string) string {
+	var b strings.Builder
+	prevRun := true // leading runs are dropped
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			prevRun = true
+			continue
+		}
+		if prevRun && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		prevRun = false
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // renderAPIDocument renders declarations for every descriptor in input

@@ -109,6 +109,14 @@ func (f *Failure) Error() string {
 // declare their true capabilities in Profile — the interface does not
 // force loops, JS catch, or hard wall-clock guest termination on anyone.
 //
+// RenderAPI renders the script-visible tool catalog that the outer run_code
+// Description embeds. The catalog must carry each tool's purpose beside its
+// call signature: signatures alone leave the model unable to choose tools.
+// The default backend writes the compacted ToolDescriptor.Description as a
+// one-line "//" comment above each signature (runs of whitespace or control
+// characters, per unicode.IsSpace/IsControl, fold to one space); alternative
+// backends may use their language's comment form but must keep the purpose.
+//
 // Run is the VM-owner entry: it may return only once the interpreter has
 // stopped and can no longer submit calls or process callbacks. It is
 // invoked on a goroutine owned by the bridge, so the public Execute can
@@ -129,10 +137,12 @@ type ToolDescriptor struct {
 }
 
 // APIDocument is the backend-rendered API surface embedded into the outer
-// run_code Description (within DescriptionBudget). Diagnostics list every
-// degraded or unrepresentable schema construct so the host can audit what
-// the model actually sees; Notes carry the short per-tool degradation lines
-// that also accompany the declarations in the model Description.
+// run_code Description (within DescriptionBudget). Declarations must carry
+// each tool's purpose line, never signatures alone (see Executor.RenderAPI).
+// Diagnostics list every degraded or unrepresentable schema construct so the
+// host can audit what the model actually sees; Notes carry the short
+// per-tool degradation lines that also accompany the declarations in the
+// model Description.
 type APIDocument struct {
 	Instructions string
 	Declarations string

@@ -281,3 +281,203 @@ func TestRefDepthDegradation(t *testing.T) {
 		t.Fatalf("depth overflow must produce a diagnostic, got %v", diags)
 	}
 }
+
+func TestRenderDeclarationPurpose(t *testing.T) {
+	const objectSchema = `{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}`
+	const sig = `tools["t"](args: { "a": string; }): Promise<ToolValue>`
+	cases := []struct {
+		name      string
+		desc      ToolDescriptor
+		want      string
+		wantNotes int
+	}{
+		{
+			"description above signature",
+			ToolDescriptor{Name: "t", Description: "lists issues for a project", InputSchema: json.RawMessage(objectSchema)},
+			"// lists issues for a project\n" + sig, 0,
+		},
+		{
+			"empty description falls back to quoted name",
+			ToolDescriptor{Name: "t", InputSchema: json.RawMessage(objectSchema)},
+			"// \"t\"\n" + sig, 0,
+		},
+		{
+			"whitespace-only description falls back",
+			ToolDescriptor{Name: "t", Description: " \n\t ", InputSchema: json.RawMessage(objectSchema)},
+			"// \"t\"\n" + sig, 0,
+		},
+		{
+			"control-only description falls back",
+			ToolDescriptor{Name: "t", Description: "\x00\x1b\x7f", InputSchema: json.RawMessage(objectSchema)},
+			"// \"t\"\n" + sig, 0,
+		},
+		{
+			"absent schema keeps purpose and note",
+			ToolDescriptor{Name: "t", Description: "does things"},
+			"// does things\ntools[\"t\"](args: any): Promise<ToolValue>", 1,
+		},
+		{
+			"multi-line description folds to one line",
+			ToolDescriptor{Name: "t", Description: "first line\nsecond line", InputSchema: json.RawMessage(objectSchema)},
+			"// first line second line\n" + sig, 0,
+		},
+		{
+			"cjk description preserved",
+			ToolDescriptor{Name: "t", Description: "列出项目的 issue", InputSchema: json.RawMessage(objectSchema)},
+			"// 列出项目的 issue\n" + sig, 0,
+		},
+		{
+			"star-slash kept inline",
+			ToolDescriptor{Name: "t", Description: "before */ after", InputSchema: json.RawMessage(objectSchema)},
+			"// before */ after\n" + sig, 0,
+		},
+		{
+			"trailing backslash kept",
+			ToolDescriptor{Name: "t", Description: `ends with \`, InputSchema: json.RawMessage(objectSchema)},
+			"// ends with \\\n" + sig, 0,
+		},
+		{
+			"quoted name fallback escapes hostile name",
+			ToolDescriptor{Name: "a\"b\nc", InputSchema: json.RawMessage(objectSchema)},
+			"// \"a\\\"b\\nc\"\n" + "tools[\"a\\\"b\\nc\"](args: { \"a\": string; }): Promise<ToolValue>", 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			decl, notes, diags, err := renderToolDeclaration(tc.desc)
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if decl != tc.want {
+				t.Fatalf("declaration =\n%q\nwant\n%q", decl, tc.want)
+			}
+			if len(notes) != tc.wantNotes {
+				t.Fatalf("notes = %v, want %d", notes, tc.wantNotes)
+			}
+			if len(diags) != 0 {
+				t.Fatalf("clean schema must not produce diagnostics: %v", diags)
+			}
+		})
+	}
+}
+
+func TestCompactToolDescription(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"lf", "first\nsecond", "first second"},
+		{"cr", "first\rsecond", "first second"},
+		{"crlf", "first\r\nsecond", "first second"},
+		{"tab", "first\tsecond", "first second"},
+		{"vertical tab and form feed", "first\v\fsecond", "first second"},
+		{"line separators", "first\u2028second\u2029third", "first second third"},
+		{"nbsp", "first\u00a0second", "first second"},
+		{"nul backspace esc", "first\x00\x08\x1bsecond", "first second"},
+		{"del and c1", "first\x7f\u009fsecond", "first second"},
+		{"runs collapse to one space", "a \t\n\r b", "a b"},
+		{"leading and trailing dropped", " \n first \t ", "first"},
+		{"only separators", " \n\t\r\v\f", ""},
+		{"cjk kept", "列出项目的 issue", "列出项目的 issue"},
+		{"bom kept", "first\ufeffsecond", "first\ufeffsecond"},
+		{"bidi override kept", "first\u202esecond", "first\u202esecond"},
+		{"star slash kept", "before */ after", "before */ after"},
+		{"backslash kept", `ends with \`, "ends with \\"},
+		{"quotes kept", `say "hi" now`, `say "hi" now`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := compactToolDescription(tc.in); got != tc.want {
+				t.Fatalf("compactToolDescription(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderDeclarationNoTruncation(t *testing.T) {
+	seg1 := strings.Repeat("甲", 2000)
+	seg2 := strings.Repeat("乙", 2000)
+	seg3 := strings.Repeat("\U0001f600", 300) // non-BMP: one rune each
+	long := seg1 + " " + seg2 + " " + seg3
+	if n := len([]rune(long)); n <= 4096 {
+		t.Fatalf("test description must exceed the default budget, got %d runes", n)
+	}
+	desc := ToolDescriptor{Name: "t", Description: long, InputSchema: json.RawMessage(`{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}`)}
+	decl, notes, diags, err := renderToolDeclaration(desc)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	want := "// " + long + "\n" + `tools["t"](args: { "a": string; }): Promise<ToolValue>`
+	if decl != want {
+		t.Fatalf("long description must render in full: got %d runes, want %d runes", len([]rune(decl)), len([]rune(want)))
+	}
+	if len(notes) != 0 || len(diags) != 0 {
+		t.Fatalf("clean schema must not produce notes/diags, got %d/%d", len(notes), len(diags))
+	}
+}
+
+func TestRenderAPIDocumentPurposeOrder(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}`)
+	sig := func(name string) string {
+		return fmt.Sprintf(`tools[%s](args: { "a": string; }): Promise<ToolValue>`, quoteJSName(name))
+	}
+	// Deliberately unsorted input order: a renderer that re-sorts by name
+	// must fail the full-string comparison below.
+	tools := []ToolDescriptor{
+		{Name: "gamma", Description: "plain purpose", InputSchema: schema},
+		{Name: "alpha", Description: `calls tools["other"]({x: 1}); returns count`, InputSchema: schema},
+		{Name: "beta", InputSchema: schema},
+	}
+	docs, err := renderAPIDocument(tools)
+	if err != nil {
+		t.Fatalf("render api: %v", err)
+	}
+	want := "// plain purpose\n" + sig("gamma") + ";\n" +
+		"// calls tools[\"other\"]({x: 1}); returns count\n" + sig("alpha") + ";\n" +
+		"// \"beta\"\n" + sig("beta") + ";\n"
+	if docs.Declarations != want {
+		t.Fatalf("declarations =\n%q\nwant\n%q", docs.Declarations, want)
+	}
+	if len(docs.Diagnostics) != 0 || len(docs.Notes) != 0 {
+		t.Fatalf("clean schemas must not produce notes/diags, got %d/%d", len(docs.Notes), len(docs.Diagnostics))
+	}
+}
+
+func TestRenderDeclarationFailureEmptyOutput(t *testing.T) {
+	// Both failure kinds must return no partial declaration: no purpose
+	// line, no notes, no diagnostics — only the *schemaError.
+	for _, tc := range []struct {
+		name string
+		desc ToolDescriptor
+	}{
+		{
+			"invalid json",
+			ToolDescriptor{Name: "bad", Description: "purpose must not leak", InputSchema: json.RawMessage(`{"type":"object",}`)},
+		},
+		{
+			"root excludes objects",
+			ToolDescriptor{Name: "bad", Description: "purpose must not leak", InputSchema: json.RawMessage(`{"type":"string"}`)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decl, notes, diags, err := renderToolDeclaration(tc.desc)
+			var se *schemaError
+			if !asSchemaError(err, &se) {
+				t.Fatalf("expected *schemaError, got %v", err)
+			}
+			if decl != "" || len(notes) != 0 || len(diags) != 0 {
+				t.Fatalf("failure must return no partial output: decl=%q notes=%v diags=%v", decl, notes, diags)
+			}
+		})
+	}
+	// A catalog whose second tool fails returns a zero APIDocument: the
+	// first tool's already-rendered declaration must not leak either.
+	docs, err := renderAPIDocument([]ToolDescriptor{
+		{Name: "ok", Description: "fine", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "bad", Description: "leaks", InputSchema: json.RawMessage(`{"type":"string"}`)},
+	})
+	var se *schemaError
+	if !asSchemaError(err, &se) {
+		t.Fatalf("expected *schemaError, got %v", err)
+	}
+	if docs.Declarations != "" || docs.Instructions != "" || len(docs.Notes) != 0 || len(docs.Diagnostics) != 0 {
+		t.Fatalf("failed catalog must return a zero APIDocument, got %+v", docs)
+	}
+}
