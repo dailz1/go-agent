@@ -12,6 +12,60 @@ import (
 	"github.com/dailz1/go-agent/tool"
 )
 
+func TestForegroundStdoutRetainsNewlineAfterClippedRune(t *testing.T) {
+	model := tool.NewRegistry()
+	m, err := Connect(t.Context(), tool.NewRegistry(), model, Config{StdoutBytes: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	w, _ := model.Get(DefaultToolName)
+	got := runScript(t, w.(*runCodeTool), `console.log("abé"); return 1;`)
+	const want = "1\nab\n\n[codemode: stdout truncated]"
+	if got.Content != want {
+		t.Fatalf("foreground Content = %q, want byte-for-byte %q", got.Content, want)
+	}
+}
+
+type refreshBarrierExecutor struct {
+	*GojaExecutor
+	rendering chan struct{}
+	release   <-chan struct{}
+	rendered  bool
+}
+
+func (e *refreshBarrierExecutor) RenderAPI(tools []ToolDescriptor) (APIDocument, error) {
+	if e.rendered {
+		close(e.rendering)
+		<-e.release
+	}
+	e.rendered = true
+	return e.GojaExecutor.RenderAPI(tools)
+}
+
+func TestForegroundOldWrapperRunsDuringRefreshRender(t *testing.T) {
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	rendering := make(chan struct{})
+	ex := &refreshBarrierExecutor{GojaExecutor: NewGojaExecutor(), rendering: rendering, release: gate}
+	m, _, old := setupPair(t, &applyTagTool{}, WithExecutor(ex))
+	t.Cleanup(release)
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- m.Refresh() }()
+	receive(t, rendering)
+	result := receive(t, executeAsync(t.Context(), old, backgroundRunArgs("return 17", old.gen.version)))
+	if result.err != nil || result.result == nil || result.result.Content != "17" {
+		t.Fatalf("old wrapper during blocked rendering: %+v", result)
+	}
+	release()
+	if err := receive(t, refreshed); err != nil {
+		t.Fatal(err)
+	}
+	if m.CatalogVersion() == old.gen.version {
+		t.Fatal("Refresh did not publish its new generation")
+	}
+}
+
 func TestNullReturnEncodes(t *testing.T) {
 	apply := &applyTagTool{}
 	_, _, wrapper := setupPair(t, apply)

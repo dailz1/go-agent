@@ -8,6 +8,7 @@
 // Modes:
 //
 //	hold-before-send:<kind>  block before sending a request of <kind>
+//	bad-frame-after-hold:<kind>  block, then inject an invalid frame length
 //	hold-before-ack:<kind>   block after sending the request, before waiting for <kind>
 //	hold-after-ack:<kind>    block after <kind> arrived, before acting on it
 //	report-before-ack:<kind> report reaching the wait point for <kind> on fd 3 without blocking
@@ -46,6 +47,14 @@ func run() int {
 		}
 	}
 	mode := os.Getenv("CODEMODE_TESTCHILD_MODE")
+	if kind, ok := strings.CutPrefix(mode, "bad-frame-after-hold:"); ok {
+		return child.Serve(os.Stdin, os.Stdout, &child.Hooks{BeforeSend: func(k wire.Kind) {
+			if string(k) == kind {
+				hold("send:" + kind)
+				_, _ = os.Stdout.Write([]byte{255, 255, 255, 255})
+			}
+		}})
+	}
 	if mode == "spawn-holder" {
 		holder := exec.Command("sleep", "30")
 		holder.Stdout = os.Stdout

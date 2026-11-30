@@ -13,6 +13,7 @@ codemode 把三笔账一起省：模型只看到一个 `run_code` 工具，写�
 1. **工具面（D0）**：独立 modelRegistry。模型侧只剩 run_code，原工具不能直接调；紧凑声明常驻 Description，预算 4096 runes，超限硬错。备选 additive 已否决：它只省中间结果和往返，不省 schema 广告。
 
    紧凑声明目录必须同时包含每个工具的用途和调用签名（2026-11-29 增补，issue #30）。默认 JavaScript 后端在签名前写一行 `//` 用途注释；工具描述中的连续空白或控制字符折叠为一个空格，并去掉首尾空白。描述归一后为空时，用 JSON 字符串形式的工具名兜底。描述正文不截断、不提取首句；其余字符保留，`*/` 在行注释中无需转义。全部用途、签名、说明、notes 和格式字符共同计入 `DescriptionBudget`（默认 4096 runes）；Connect 或 Refresh 构建超限时返回硬错误，Connect 不注册 wrapper，Refresh 保留旧目录。宿主通过 `WithToolFilter` 筛选工具或配置更大的 `DescriptionBudget` 控制目录体积。本项只覆盖工具级用途，脚本内发现另属 #38。
+   后台工具面（2026-11-30 增补，issue #35）。宿主显式调用 `WithBackground(lifetimeCtx)` 才同时注册 `run_code` 和无需审批的 `wait_code`；后者可用 `WithWaitToolName` 独立改名。每份新脚本仍遵守原外层审批，wait 只观察或停止同一次执行，嵌套敏感调用仍逐次审批。两个 wrapper 都禁止从脚本内调用。Refresh 只替换提交 wrapper，等待仍按 handle 查询原代执行。
 2. **审批粒度（D10）**：双层。整段代码由内核循环批一次（`RequiresApproval=true`）；代码内每个敏感工具逐个审批，读当次调用 live 句柄的元数据，嵌套审批串行。依据是内核既有逐工具 fail-closed 契约——卫星若不保留它，等于造了一条绕过内核策略的新路。Microsoft 的捆绑审批是行业主流简化项，已知取舍。
 3. **超时语义（C）**：有界等待。三个独立时钟（60s 总执行 / 1s 等 VM 退出 / 5s 等宿主排水）；到点返回软错误并如实标注清理状态，未退出的工作继续归 CodeMode 监督、占住 MaxLiveRuns 槽位，Close 等真实退出。
 4. **晚到硬错误（D12）**：首个终因优先。终止原因在同一短锁内首次登记选定；之后到达的一切硬错误只记诊断，包括响应尚未返回的排水窗口。理由是停止、清理、响应共享一个稳定原因。
@@ -32,6 +33,23 @@ codemode 把三笔账一起省：模型只看到一个 `run_code` 工具，写�
 
 **生命周期（codemode.go / tool.go）**：不可变 generation + 绑定它的 `run_code` wrapper；Refresh 在生命周期锁内完整构建 g2、确认所有权、Replace 单点发布。supervisor 驱动一次执行到响应结算，cleanup_incomplete 时转后台继续监督。
 
+### 后台观察与结果保存（2026-11-30 增补，issue #35）
+
+`YieldAfter` 默认 10 秒，只限制单次观察，不保证整轮返回时间。`WallClock` 从接纳起限制整次执行（默认 60 秒），yield、wait 和无人等待的时间都计入，wait 不续期。首次 yield 提交时，同一短锁将取消权从提交 caller 转交给宿主的 `lifetimeCtx`；转交前 caller 取消会停止执行，转交后只保留其来源 values，宿主须保证 values 与审批回调可以跨轮次使用。后续 wait 的取消只结束该次观察，不推进 stdout cursor，也不停止执行。
+
+普通 wait 接受 `run_id`、可选整数 `wait_ms`（0 到 `YieldAfter` 的毫秒数）及可选 `terminate`。一次执行只允许一个普通观察；合法 terminate 绕开观察槽、立即返回控制 metadata，重复停止不再触发 Interrupt。首次停止唤醒已有观察，观察提交时按最新停止或终局状态返回。stdout 按 UTF-8 字节偏移增量交付，仅在回复提交时推进；所有预算以执行为单位累计。
+
+后台默认 4 个 live 槽（前台 2）与 32 个 record 名额。只有 owner、worker、delivery 真实结束才释放 live 槽；软终值已提交且真实退出时立即释放 record 名额。未交付终值自发布起最多保留 10 分钟，读取不续期；过期删除 payload，仍在清理的执行继续占用两项名额。Close 关闭提交及等待入口，停止 live 执行，等待真实退出、supervisor 和已登记操作结束，再关结果回收循环与 observer。
+
+| handle 状态 | 普通 wait | terminate |
+| --- | --- | --- |
+| 执行中，终局尚未发布 | 单个观察槽；可返回 running、stopping 或 finishing | control：requested 或 already_stopping |
+| 已发布且 payload 保留 | completed 或 failed；首次 internal 走 Go error | control：already_terminal，附首因和清理状态 |
+| payload 过期，清理仍在进行 | result_expired，附首因和清理状态 | 同左，无控制副作用 |
+| 已回收、未知或属于另一实例 | run_unavailable | 同左，无控制副作用 |
+
+过期前固定的快照可完成当次回复；不可用状态不触发自动重交。handle 只在原实例内有效，实例和宿主重启后均不能恢复；外部副作用仍可能已经发生。
+
 ## 4. 授权路径（裁决 B，逐调用）
 
 1. worker 从队列取出任务；停止先到则该调用 `cancelled_before_start`，不计副作用。
@@ -48,13 +66,21 @@ worker 完成后只把纯数据完成记录送入 inbox——入队不等于获�
 
 工具级软错（Status=error、denied、not_found、catalog_stale、单调用超限）脚本可 catch，结构化 result 保留；编译错误、未捕获异常、result_encoding、总量耗尽是终局软失败；deadline、取消、unawaited 是带原因和清理状态的软错误；宿主侧 Go 硬错误在终因尚未选定时向上传播中断 Agent 轮次，终因选定后只作诊断。全部外层结果 Go error 为 nil（硬传播除外），与普通工具软错契约一致。
 
+后台硬错误交付（2026-11-30 增补，issue #35）。首个普通观察以 Go error 传播先胜出的 internal 故障，不返回 ToolResult，也不计终值已交付；当前 Agent Run 中断，此调用之后的同批 sibling 即使已有副作用，其结果也可能没有进入历史。再次普通查询仍保留的结果时，返回 soft failed（`hard_fault`、`hard_error_delivered`）；该次提交才计终值已交付。terminate 与过期查询不消费首次传播权。
+
+后台观察事件（2026-11-30 增补，issue #35）。`background_started` 只在首次转交时发出；`observation_returned` 标记已提交的普通观察，包括首次硬传播；`terminal_recorded` 标记稳定终局；`result_expired` 标记 payload 到期。事件仅带 metadata，队列满时可丢失。`response_returned` 仍只标记首次提交返回；正常后台工具完成不算晚到，`Snapshot` 分别报告后台 live 数和未过期终值数。
+
 ## 7. 能力与预算（D5/D6）
 
 goja 三项 guest 资源能力（步数、内存、强制停止）均不支持，Profile 如实声明为 false；在 Config 上配置这些域直接 Connect 硬错，绝不模拟成软上限。数值预算全部按 UTF-8 字节或图片 payload 字节计（DescriptionBudget 按 rune）；优先级是先局部上限后域总预算取小；最终产物依次分配终值 Content、显式图片、stdout，另预留 256 字节给省略 marker。禁直接 I/O 含所有解析入口的 source maps；这些是能力声明，进程安全隔离是另一档承诺（需要子进程/容器后端）。
 
+后台能力与预算（2026-11-30 增补，issue #35）。goja 与 subprocess 共享 host 观察、停止和保存规则，无新 wire 帧；不提供脚本主动 park/resume 或持久恢复。两个工具的 Description 共用 rune 预算，wait schema 独立限制 2 KiB。后台 `OutputBytes` 至少 4 KiB，最多预留 2 KiB 给 metadata 和 omission 标记；实际 JSON 字节加图片开销计入总额，按终值、图片、stdout 的次序分配，running 的 stdout JSON 部分另限 16 KiB。
+
 ## 8. 测试覆盖
 
 codemode 包内白盒测试覆盖：schema 渲染全规则表（D8）与退化诊断；端到端脚本流（数据进脚本、终值进历史、外层 Data=nil）；拒绝可 catch；陈旧 catalog_version 拒绝不携带他代声明（D2-1）；脚本错误与编码失败软错；unawaited 终局；超时软错带清理状态；call_limit 终局；Refresh 代际隔离与所有权丢失；Replace 时授权（权限变更即时生效、批准期间仍执行旧句柄）；审批回调改参无效；schema 变更 catalog_stale；Promise.all 真实并行；迟到完成只进元数据；图片选择、跨执行引用拒绝、MaxImages 上限；真实 Agent loop 的双层审批与历史隔离（中间结果不进 history）；Close 尊重用户 Replace；观察者时序（queued→approving→started→finished、单调 seq）。全部在 `go test -race` 下通过。examples/codemode 用 ScriptedProvider 演示完整流程（P1 触发二次审批，P2 不触发）。
+
+后台验收范围（2026-11-30 增补，issue #35）。实例时钟和锁外屏障分别覆盖成功发布与 yield 提交、wait 登记与 Close、真实退出与重新接纳的两种顺序；另查终值回收、停止不占观察槽、首次硬传播与后续软查询。真实 subprocess 的跨轮次连接和退出另由 Linux integration 测试验收，需要可委派的 cgroup v2。
 
 ## 9. 与内核的边界
 

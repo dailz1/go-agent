@@ -88,26 +88,32 @@ func (t *runCodeTool) Execute(ctx context.Context, args json.RawMessage) (*tool.
 			in.CatalogVersion, t.gen.version), nil
 	}
 	m := t.mode
+	if m.bg != nil {
+		return t.admitBackground(ctx, in.Code)
+	}
 	// WallClock covers the whole accepted execution, starting before any
 	// goroutine is spawned.
-	wall := time.NewTimer(m.cfg.wallClock)
+	m.admissionMu.Lock()
 	m.liveMu.Lock()
 	if m.closed.Load() {
 		m.liveMu.Unlock()
-		wall.Stop()
+		m.admissionMu.Unlock()
 		return tool.NewErrorResult("run_code is closed"), nil
 	}
 	live := len(m.live)
 	if live >= m.cfg.maxLiveRuns {
 		m.liveMu.Unlock()
-		wall.Stop()
+		m.admissionMu.Unlock()
 		return tool.NewErrorResult("run_code is busy: %d executions are still live (MaxLiveRuns)", live), nil
 	}
-	e := m.newExecution(t, ctx, in.Code, wall)
+	e := m.newExecution(t, ctx, m.runtime.Clock.NewTimer(m.cfg.wallClock), nil)
 	m.live[e] = struct{}{}
 	m.lifeWG.Add(1)
 	m.liveMu.Unlock()
+	m.admissionMu.Unlock()
 
+	m.reach("wall_timer_created", e.id)
+	e.start(t, in.Code)
 	resp := e.supervise()
 	return resp.result, resp.hardErr
 }
@@ -117,6 +123,7 @@ func (t *runCodeTool) Execute(ctx context.Context, args json.RawMessage) (*tool.
 // registered wins); it then keeps supervising in the background until real
 // cleanup completes. Execute returns as soon as the response is settled.
 func (e *execution) supervise() execResponse {
+	defer e.wall.Stop()
 	ownerDone := e.ownerDone
 
 	// Hard faults win whenever they are already buffered: the cause was
@@ -134,7 +141,7 @@ func (e *execution) supervise() execResponse {
 	case <-e.ctx.Done():
 		e.requestStop(FailureCancelled, "parent context cancelled")
 		e.awaitBoundedDrain()
-	case <-e.wall.C:
+	case <-e.wall.C():
 		e.requestStop(FailureTimeout, "wall clock deadline")
 		e.awaitBoundedDrain()
 	case h := <-e.hardErrCh:
@@ -156,7 +163,7 @@ func (e *execution) supervise() execResponse {
 	resp := e.assembleResponse()
 	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, State: CallResponseReturned})
 	e.mu.Lock()
-	e.responseReturned = true
+	e.terminalPublished = true
 	e.mu.Unlock()
 
 	if !resp.cleanupIncomplete {
@@ -176,7 +183,7 @@ func (e *execution) hardResponse(h hardFault) execResponse {
 	e.raiseHard(h.err, h.message)
 	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, State: CallResponseReturned})
 	e.mu.Lock()
-	e.responseReturned = true
+	e.terminalPublished = true
 	e.mu.Unlock()
 	go e.awaitRealExit(true)
 	return execResponse{hardErr: &hardAgentError{category: h.message, cause: h.err}}
@@ -201,10 +208,7 @@ func (e *execution) onRunReturned(res runResult) {
 	e.vmExited = true
 	e.mu.Unlock()
 	if res.err != nil {
-		// The owner holds no host slot, so this must not go through
-		// hardExit (which releases one); raiseHard registers the fault and
-		// stops without touching host accounting.
-		e.raiseHard(res.err, "executor infrastructure fault")
+		e.reportOwnerError(res.err)
 		return
 	}
 	e.mu.Lock()
@@ -224,13 +228,19 @@ func (e *execution) onRunReturned(res runResult) {
 	}
 }
 
+func (e *execution) reportOwnerError(err error) {
+	if err != nil {
+		e.raiseHard(err, "executor infrastructure fault")
+	}
+}
+
 // drainWorkers releases the worker pool after the owner already returned:
 // by then the script settled, so no new submissions are possible and the job
 // queue is empty (unawaited calls stopped the run before reaching here);
 // workers exit through the drain gate instead of lingering until Close.
 func (e *execution) drainWorkers() {
 	e.drainOnce.Do(func() { close(e.drainCh) })
-	hostTimer := time.NewTimer(e.limits.HostDrainTimeout)
+	hostTimer := e.mode.timer(e.limits.HostDrainTimeout, "host_drain_timer_created", e.id)
 	defer hostTimer.Stop()
 	drained := make(chan struct{})
 	go func() {
@@ -240,7 +250,7 @@ func (e *execution) drainWorkers() {
 	}()
 	select {
 	case <-drained:
-	case <-hostTimer.C:
+	case <-hostTimer.C():
 		e.observeLateMsg("host drain wait exhausted")
 	}
 }
@@ -258,27 +268,27 @@ func (e *execution) awaitBoundedDrain() {
 	}
 	vmDone := make(chan vmSignal, 1)
 	go func() {
-		vmTimer := time.NewTimer(e.limits.VMExitTimeout)
+		vmTimer := e.mode.timer(e.limits.VMExitTimeout, "vm_drain_timer_created", e.id)
 		defer vmTimer.Stop()
 		sig := vmSignal{}
 		select {
 		case res := <-e.ownerDone:
 			sig.res, sig.hasRes = res, true
-		case <-vmTimer.C:
+		case <-vmTimer.C():
 			e.observeLateMsg("vm exit wait exhausted")
 		}
 		vmDone <- sig
 	}()
 	hostDone := make(chan struct{})
 	go func() {
-		hostTimer := time.NewTimer(e.limits.HostDrainTimeout)
+		hostTimer := e.mode.timer(e.limits.HostDrainTimeout, "host_drain_timer_created", e.id)
 		defer hostTimer.Stop()
 		e.workersWG.Wait()
 		e.drainAbandonedJobs()
 		close(hostDone)
 	}()
 	bound := maxDuration(e.limits.VMExitTimeout, e.limits.HostDrainTimeout)
-	boundTimer := time.NewTimer(bound)
+	boundTimer := e.mode.timer(bound, "drain_bound_timer_created", e.id)
 	defer boundTimer.Stop()
 	vmWaiting, hostWaiting := true, true
 	var late runResult
@@ -292,7 +302,7 @@ func (e *execution) awaitBoundedDrain() {
 			vmWaiting = false // its own expiry or delivery clears the flag
 		case <-hostDone:
 			hostWaiting = false
-		case <-boundTimer.C:
+		case <-boundTimer.C():
 			e.observeLateMsg("bounded drain wait exhausted")
 			return
 		}

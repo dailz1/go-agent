@@ -74,10 +74,11 @@ type execution struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	mu                 sync.Mutex
+	mu                 *sync.Mutex
 	admOpen            bool
 	deliveryOpen       bool
 	stopReq            bool
+	stoppedAt          time.Time
 	settled            bool
 	causeSet           bool
 	cause              FailureKind
@@ -88,13 +89,17 @@ type execution struct {
 	hostOutstanding    int
 	vmExited           bool
 	cleanupComplete    bool
-	responseReturned   bool
+	terminalPublished  bool
 	interruptFn        func()
 	outcome            *RunOutcome
 	callSeq            uint64
 	hostDataBytes      int
 	imagesAccepted     int
-	wall               *time.Timer
+	wall               hostTimer
+	record             *runRecord
+	stopCaller         func() bool
+	stopLifetime       func() bool
+	listeners          sync.WaitGroup
 
 	jobs        chan hostJob
 	inbox       chan completion
@@ -119,12 +124,18 @@ type execution struct {
 // newExecution builds the record and starts its goroutines: one VM owner
 // (Executor.Run) and a bounded worker pool. Admission counting happened in
 // Execute under the CodeMode ledger lock.
-func (m *CodeMode) newExecution(t *runCodeTool, parent context.Context, code string, wall *time.Timer) *execution {
+func (m *CodeMode) newExecution(t *runCodeTool, parent context.Context, wall hostTimer, record *runRecord) *execution {
 	// The nested-execution marker rides the call ctx: any wrapper that
 	// forwards ctx into another run_code Execute is rejected.
-	ctx, cancel := context.WithCancel(context.WithValue(parent, nestedExecKey{}, struct{}{}))
+	values := parent
+	if record != nil {
+		values = context.WithoutCancel(parent)
+	}
+	ctx, cancel := context.WithCancel(context.WithValue(values, nestedExecKey{}, struct{}{}))
 	e := &execution{
 		id:        fmt.Sprintf("exec-%d", m.seq.Add(1)),
+		mu:        new(sync.Mutex),
+		record:    record,
 		gen:       t.gen,
 		mode:      m,
 		executor:  m.executor,
@@ -139,6 +150,24 @@ func (m *CodeMode) newExecution(t *runCodeTool, parent context.Context, code str
 		ownerDone: make(chan runResult, 1),
 		hardErrCh: make(chan hardFault, 1),
 		images:    make(map[string]tool.Image),
+	}
+	if record != nil {
+		e.id = record.id
+		e.mu = &record.mu
+		record.execution = e
+		e.listeners.Add(2)
+		e.stopCaller = context.AfterFunc(parent, func() {
+			defer e.listeners.Done()
+			e.mu.Lock()
+			if !record.transferred && e.registerCauseLocked(FailureCancelled, "parent context cancelled") {
+				e.stopLocked()
+			}
+			e.mu.Unlock()
+		})
+		e.stopLifetime = context.AfterFunc(m.bg.lifetime, func() {
+			defer e.listeners.Done()
+			e.requestStop(FailureCancelled, "background lifetime cancelled")
+		})
 	}
 	e.limits = Limits{
 		WallClock:          m.cfg.wallClock,
@@ -159,10 +188,14 @@ func (m *CodeMode) newExecution(t *runCodeTool, parent context.Context, code str
 		GuestMemoryBytes:   m.cfg.guestMemoryBytes,
 	}
 	e.mu.Lock()
-	e.admOpen = true
-	e.deliveryOpen = true
+	e.admOpen = !e.stopReq
+	e.deliveryOpen = !e.stopReq
 	e.mu.Unlock()
+	return e
+}
 
+func (e *execution) start(t *runCodeTool, code string) {
+	m := e.mode
 	e.workersWG.Add(m.cfg.maxHostConcurrency)
 	e.ownerWG.Add(1)
 	go func() {
@@ -188,7 +221,7 @@ func (m *CodeMode) newExecution(t *runCodeTool, parent context.Context, code str
 			Limits:     e.limits,
 			Control:    &executionControl{e},
 		}
-		outcome, runErr = m.executor.Run(ctx, req)
+		outcome, runErr = e.executor.Run(e.ctx, req)
 	}()
 	for range m.cfg.maxHostConcurrency {
 		go func() {
@@ -196,7 +229,6 @@ func (m *CodeMode) newExecution(t *runCodeTool, parent context.Context, code str
 			e.workerLoop()
 		}()
 	}
-	return e
 }
 
 // hostAdapter adapts the execution to the executor-facing Host interface.
@@ -245,7 +277,7 @@ func (h hostAdapter) Submit(name string, args json.RawMessage) (uint64, *Failure
 	e.callSeq++
 	id := e.callSeq
 	select {
-	case e.jobs <- hostJob{callID: id, name: name, args: copyRaw(args), acceptedAt: time.Now()}:
+	case e.jobs <- hostJob{callID: id, name: name, args: copyRaw(args), acceptedAt: e.mode.runtime.Clock.Now()}:
 	default:
 		e.pendingCalls--
 		e.mu.Unlock()
@@ -290,7 +322,7 @@ func (e *execution) runJob(job hostJob) {
 		e.rejectJob(job, &Failure{Kind: FailureNotFound, Message: fmt.Sprintf("tool %q not found", job.name)})
 		return
 	}
-	if _, isWrapper := t.(*runCodeTool); isWrapper {
+	if isCodeModeWrapper(t) {
 		// Recursion guard: no codemode wrapper of any instance is callable
 		// from script, even under a custom name.
 		e.rejectJob(job, &Failure{Kind: FailureNotFound, Message: "codemode wrappers cannot be called from scripts"})
@@ -399,26 +431,19 @@ func (e *execution) hardExit(err error, message string) {
 // (owner-side faults have no host slot). Cause registration, the pending
 // flag and the stop transition happen under one short lock so no
 // submission can be admitted between a registered fault and the closed
-// gates; the buffered hand-off to the supervisor happens after the unlock.
+// gates; the single buffered hand-off is part of that same transition.
 // The cause is registered only if none was; the fault is buffered for the
 // supervisor and the run is stopped either way.
 func (e *execution) raiseHard(err error, message string) {
 	e.mu.Lock()
 	first := e.registerCauseLocked(FailureInternal, message)
 	if first {
-		// The pending flag is set under the same lock as the cause and
-		// before the buffered send, so a scheduler pause between stop and
-		// send can never downgrade a registered hard fault to a soft
-		// response.
 		e.hardPending.Store(true)
+		e.hardErrCh <- hardFault{err: err, message: message}
+		e.stopLocked()
 	}
-	e.stopLocked()
 	e.mu.Unlock()
 	if first {
-		select {
-		case e.hardErrCh <- hardFault{err: err, message: message}:
-		default:
-		}
 		return
 	}
 	e.observeLateMsg(message + " (after cause; diagnostics only)")
@@ -498,10 +523,10 @@ func (e *execution) deliverResult(job hostJob, res *tool.ToolResult) {
 	}
 	e.dropOrInbox(comp)
 	e.mu.Lock()
-	late := e.responseReturned || e.stopReq
+	late := e.terminalPublished || e.stopReq
 	e.mu.Unlock()
 	if late {
-		e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, CallID: job.callID, Tool: job.name, State: CallLateFinished, Duration: time.Since(job.acceptedAt)})
+		e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, CallID: job.callID, Tool: job.name, State: CallLateFinished, Duration: e.mode.runtime.Clock.Now().Sub(job.acceptedAt)})
 	} else {
 		e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, CallID: job.callID, Tool: job.name, State: CallFinished})
 	}
@@ -609,7 +634,7 @@ func (h hostAdapter) FinishDelivery(callID uint64) {
 func (e *execution) finishDelivery(callID uint64) {
 	e.mu.Lock()
 	e.deliveriesInFlight--
-	late := e.responseReturned || e.stopReq
+	late := e.terminalPublished || e.stopReq
 	e.mu.Unlock()
 	if late {
 		e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, CallID: callID, State: CallLateDeliveryFinished})
@@ -619,7 +644,7 @@ func (e *execution) finishDelivery(callID uint64) {
 // registerCauseLocked selects the terminal cause exactly once; the
 // first registration in this short lock wins. Caller holds e.mu.
 func (e *execution) registerCauseLocked(kind FailureKind, msg string) bool {
-	if e.causeSet {
+	if e.causeSet || e.terminalPublished {
 		return false
 	}
 	e.causeSet = true
@@ -636,7 +661,9 @@ func (e *execution) registerCauseLocked(kind FailureKind, msg string) bool {
 func (e *execution) requestStop(kind FailureKind, msg string) {
 	e.mu.Lock()
 	first := e.registerCauseLocked(kind, msg)
-	e.stopLocked()
+	if first {
+		e.stopLocked()
+	}
 	e.mu.Unlock()
 	if !first {
 		e.observeLateMsg(fmt.Sprintf("cause %q (%s) registered after selected cause; diagnostics only", kind, msg))
@@ -656,6 +683,10 @@ func (e *execution) stopLocked() {
 	e.cancel()
 	e.deliveryOpen = false
 	close(e.stopCh)
+	if e.record != nil {
+		e.stoppedAt = e.mode.runtime.Clock.Now()
+		e.record.changedLocked()
+	}
 	if e.interruptFn != nil {
 		e.interruptFn()
 	}
@@ -759,6 +790,9 @@ func (c *executionControl) ScriptSettled() {
 	}
 	e.settled = true
 	e.admOpen = false
+	if e.record != nil {
+		e.record.changedLocked()
+	}
 	if e.pendingCalls > 0 {
 		e.registerCauseLocked(FailureUnawaited, fmt.Sprintf("script settled with %d admitted calls never awaited", e.pendingCalls))
 		e.stopLocked()
@@ -784,7 +818,9 @@ func (c *executionControl) PrintString(s string) (written int, exhausted bool) {
 	}
 	e.stdoutBuf = append(e.stdoutBuf, chunk...)
 	written = len(chunk)
-	if len(e.stdoutBuf) >= e.limits.StdoutBytes {
+	// Foreground historically leaves any bytes a clipped rune could not
+	// fill available to a later write (including console.log's newline).
+	if len(e.stdoutBuf) >= e.limits.StdoutBytes || (e.record != nil && len(chunk) < len(s)) {
 		e.stdoutFull = true
 		exhausted = true
 	}

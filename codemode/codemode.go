@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dailz1/go-agent/tool"
 )
@@ -41,6 +42,10 @@ const (
 	CallCleanupComplete      CallState = "cleanup_complete"
 	CallLateFinished         CallState = "late_finished"
 	CallLateDeliveryFinished CallState = "late_delivery_finished"
+	CallBackgroundStarted    CallState = "background_started"
+	CallObservationReturned  CallState = "observation_returned"
+	CallTerminalRecorded     CallState = "terminal_recorded"
+	CallResultExpired        CallState = "result_expired"
 )
 
 // CallEvent is one observer notification. CallID is 0 for execution-level
@@ -60,26 +65,32 @@ type CallEvent struct {
 // Defaults are conservative initial values, not measured performance
 // conclusions.
 const (
-	DefaultWallClock          = 60 * time.Second
-	DefaultVMExitTimeout      = 1 * time.Second
-	DefaultHostDrainTimeout   = 5 * time.Second
-	DefaultMaxLiveRuns        = 2
-	DefaultMaxCalls           = 64
-	DefaultMaxHostConcurrency = 4
-	DefaultSourceBytes        = 64 << 10
-	DefaultArgsBytes          = 64 << 10
-	DefaultHostResultBytes    = 1 << 20
-	DefaultHostDataBytes      = 8 << 20
-	DefaultMaxImages          = 8
-	DefaultStdoutBytes        = 64 << 10
-	DefaultOutputBytes        = 1 << 20
-	DefaultProjectionDepth    = 32
-	DefaultProjectionElements = 100000
-	DefaultDescriptionBudget  = 4096 // runes; widened from skills' 2048 precedent by design
+	DefaultWallClock             = 60 * time.Second
+	DefaultVMExitTimeout         = 1 * time.Second
+	DefaultHostDrainTimeout      = 5 * time.Second
+	DefaultMaxLiveRuns           = 2
+	DefaultMaxCalls              = 64
+	DefaultMaxHostConcurrency    = 4
+	DefaultSourceBytes           = 64 << 10
+	DefaultArgsBytes             = 64 << 10
+	DefaultHostResultBytes       = 1 << 20
+	DefaultHostDataBytes         = 8 << 20
+	DefaultMaxImages             = 8
+	DefaultStdoutBytes           = 64 << 10
+	DefaultOutputBytes           = 1 << 20
+	DefaultProjectionDepth       = 32
+	DefaultProjectionElements    = 100000
+	DefaultDescriptionBudget     = 4096 // runes; widened from skills' 2048 precedent by design
+	DefaultYieldAfter            = 10 * time.Second
+	DefaultResultRetention       = 10 * time.Minute
+	DefaultMaxRunRecords         = 32
+	DefaultBackgroundMaxLiveRuns = 4
 )
 
 // DefaultToolName is the outer tool name unless WithToolName overrides it.
 const DefaultToolName = "run_code"
+
+const DefaultWaitToolName = "wait_code"
 
 var toolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
@@ -89,6 +100,9 @@ var toolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // corresponding domain is a hard error, never a silent no-op.
 type Config struct {
 	WallClock          time.Duration
+	YieldAfter         time.Duration
+	ResultRetention    time.Duration
+	MaxRunRecords      int
 	VMExitTimeout      time.Duration
 	HostDrainTimeout   time.Duration
 	MaxLiveRuns        int
@@ -137,6 +151,10 @@ type option struct {
 	name        string
 	observer    CallObserver
 	executor    Executor
+	background  bool
+	lifetime    context.Context
+	waitName    string
+	waitNamed   bool
 }
 
 // Option configures Connect. Options are validated where noted; failures
@@ -178,6 +196,17 @@ func WithToolName(name string) Option {
 	return func(o *option) { o.name = name }
 }
 
+// WithBackground enables cross-round execution, governed by lifetime after
+// the first yield. The host must continue servicing nested approvals.
+func WithBackground(lifetime context.Context) Option {
+	return func(o *option) { o.background, o.lifetime = true, lifetime }
+}
+
+// WithWaitToolName names the observation and termination tool independently.
+func WithWaitToolName(name string) Option {
+	return func(o *option) { o.waitName, o.waitNamed = name, true }
+}
+
 // WithCallObserver installs the metadata observer (see CallObserver).
 func WithCallObserver(fn CallObserver) Option {
 	return func(o *option) { o.observer = fn }
@@ -191,7 +220,7 @@ func WithExecutor(exec Executor) Option {
 }
 
 func resolveOptions(opts []Option) (option, error) {
-	o := option{approvalReq: true, name: DefaultToolName}
+	o := option{approvalReq: true, name: DefaultToolName, waitName: DefaultWaitToolName}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
@@ -199,6 +228,16 @@ func resolveOptions(opts []Option) (option, error) {
 	}
 	if !toolNamePattern.MatchString(o.name) {
 		return option{}, fmt.Errorf("codemode tool name %q must match ^[A-Za-z0-9_-]{1,64}$", o.name)
+	}
+	if o.background {
+		if o.lifetime == nil || o.lifetime.Err() != nil {
+			return option{}, fmt.Errorf("codemode background requires a live lifetime context")
+		}
+		if !toolNamePattern.MatchString(o.waitName) || o.waitName == o.name {
+			return option{}, fmt.Errorf("codemode wait tool name %q must be valid and distinct from %q", o.waitName, o.name)
+		}
+	} else if o.waitNamed {
+		return option{}, fmt.Errorf("codemode wait tool name requires WithBackground")
 	}
 	return o, nil
 }
@@ -300,6 +339,8 @@ type CodeMode struct {
 	executor Executor
 	cfg      resolvedConfig
 	name     string
+	runtime  hostRuntime
+	bg       *backgroundState
 
 	approval              ApprovalFunc
 	outerApprovalRequired bool
@@ -307,6 +348,9 @@ type CodeMode struct {
 
 	lifecycleMu sync.Mutex
 	owned       *runCodeTool
+	// Admission shares a short gate with Close, independently of catalog
+	// rendering under lifecycleMu. When both are needed, lifecycleMu is first.
+	admissionMu sync.Mutex
 	closed      atomic.Bool
 
 	observer CallObserver
@@ -316,7 +360,7 @@ type CodeMode struct {
 	// returned.
 	liveMu sync.Mutex
 	live   map[*execution]struct{}
-	lifeWG sync.WaitGroup
+	lifeWG joinGroup
 
 	// approvalSlot serializes nested approvals for this CodeMode.
 	approvalSlot chan struct{}
@@ -338,7 +382,11 @@ type CodeMode struct {
 // exposed, and returns the lifecycle owner. source==exposed is rejected:
 // the tool-face reduction only exists when the model registry is separate.
 // Nothing is registered on failure.
-func Connect(_ context.Context, source, exposed *tool.Registry, cfg Config, opts ...Option) (*CodeMode, error) {
+func Connect(ctx context.Context, source, exposed *tool.Registry, cfg Config, opts ...Option) (*CodeMode, error) {
+	return connectWithRuntime(ctx, source, exposed, cfg, hostRuntime{}, opts...)
+}
+
+func connectWithRuntime(_ context.Context, source, exposed *tool.Registry, cfg Config, runtime hostRuntime, opts ...Option) (*CodeMode, error) {
 	if source == nil || exposed == nil {
 		return nil, fmt.Errorf("codemode source and exposed registries must not be nil")
 	}
@@ -349,9 +397,19 @@ func Connect(_ context.Context, source, exposed *tool.Registry, cfg Config, opts
 	if err != nil {
 		return nil, err
 	}
+	if opt.background && cfg.MaxLiveRuns == 0 {
+		cfg.MaxLiveRuns = DefaultBackgroundMaxLiveRuns
+	}
 	rc, err := resolveConfig(cfg)
 	if err != nil {
 		return nil, err
+	}
+	bg, err := newBackgroundState(opt, cfg, rc)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.Clock == nil {
+		runtime.Clock = systemClock{}
 	}
 	exec := opt.executor
 	if exec == nil {
@@ -362,6 +420,8 @@ func Connect(_ context.Context, source, exposed *tool.Registry, cfg Config, opts
 		exposed:               exposed,
 		executor:              exec,
 		cfg:                   rc,
+		runtime:               runtime,
+		bg:                    bg,
 		name:                  opt.name,
 		approval:              opt.approval,
 		outerApprovalRequired: opt.approvalReq,
@@ -370,6 +430,13 @@ func Connect(_ context.Context, source, exposed *tool.Registry, cfg Config, opts
 		live:                  make(map[*execution]struct{}),
 		approvalSlot:          make(chan struct{}, 1),
 		obsQueue:              make(chan CallEvent, 1024),
+	}
+	if runtime.Events != nil {
+		m.lifeWG.stats = &joinStats{}
+		if bg != nil {
+			bg.operations.stats = &joinStats{}
+			bg.supervisors.stats = &joinStats{}
+		}
 	}
 	// capability gates: requested guest limits on a backend that does
 	// not declare the domain fail construction.
@@ -385,8 +452,24 @@ func Connect(_ context.Context, source, exposed *tool.Registry, cfg Config, opts
 		return nil, err
 	}
 	wrapper := &runCodeTool{mode: m, gen: gen}
+	if _, exists := exposed.Get(m.name); exists {
+		return nil, fmt.Errorf("codemode tool %q already registered", m.name)
+	}
+	if bg != nil {
+		bg.wait.mode = m
+		if _, exists := exposed.Get(bg.wait.name); exists {
+			return nil, fmt.Errorf("codemode tool %q already registered", bg.wait.name)
+		}
+	}
 	if err := exposed.Register(wrapper); err != nil {
 		return nil, fmt.Errorf("register %s: %w", m.name, err)
+	}
+	if bg != nil {
+		if err := exposed.Register(bg.wait); err != nil {
+			m.unregisterOwned(m.name, wrapper)
+			return nil, fmt.Errorf("register %s: %w", bg.wait.name, err)
+		}
+		bg.expiryWG.Go(m.expiryLoop)
 	}
 	m.owned = wrapper
 	m.obsWG.Add(1)
@@ -406,11 +489,11 @@ func (m *CodeMode) buildGeneration() (*generation, error) {
 		if m.filter != nil && !m.filter[info.Name] {
 			continue
 		}
-		if info.Name == m.name {
+		if info.Name == m.name || (m.bg != nil && info.Name == m.bg.wait.name) {
 			continue // never expose a same-named source tool over the wrapper
 		}
 		if handle, ok := m.source.Get(info.Name); ok {
-			if _, isWrapper := handle.(*runCodeTool); isWrapper {
+			if isCodeModeWrapper(handle) {
 				continue // never expose any codemode wrapper to scripts
 			}
 		}
@@ -456,6 +539,9 @@ func (m *CodeMode) assembleDescription(version string, p ExecutorProfile, docs A
 	fmt.Fprintf(&b, "Executes a %s script against the business tools. %s\n", p.Language, p.EntrySyntax)
 	b.WriteString("Call business tools inside the script via tools[\"name\"]({json object args}); each call returns a Promise of {value, content, data?, images?, status?}. Intermediate results stay in the script; only the script's return value (plus images you explicitly pass to output(value, images)) is shown to the conversation. Prefer output(value, imageRefs) for images; console.log accepts strings only.\n")
 	b.WriteString("Recoverable call failures reject the promise with {kind, message, result?}; catch them to branch. Tool names map exactly: tools[\"exact-registered-name\"].\n")
+	if m.bg != nil {
+		fmt.Fprintf(&b, "After %s of observation the same script can continue in the background. Use %s with its run_id; the %s total execution deadline never renews. Replies include only new console output and the terminal value/images when available.\n", m.bg.yield, m.bg.wait.name, m.cfg.wallClock)
+	}
 	fmt.Fprintf(&b, "Catalog %s. Tools exposed: %d. Declarations follow.\n", version, len(descs))
 	if len(docs.Diagnostics) > 0 {
 		fmt.Fprintf(&b, "Declaration notes: %d schema constructs are degraded (kept conservative, originals preserved).\n", len(docs.Diagnostics))
@@ -464,9 +550,13 @@ func (m *CodeMode) assembleDescription(version string, p ExecutorProfile, docs A
 	b.WriteString("\n")
 	b.WriteString(docs.Declarations)
 	out := b.String()
-	if len([]rune(out)) > m.cfg.descriptionBudget {
+	total := utf8.RuneCountInString(out)
+	if m.bg != nil {
+		total += utf8.RuneCountInString(m.bg.wait.description)
+	}
+	if total > m.cfg.descriptionBudget {
 		return "", fmt.Errorf("codemode description needs %d runes, over the %d-rune budget (WithToolFilter or a larger DescriptionBudget required)",
-			len([]rune(out)), m.cfg.descriptionBudget)
+			total, m.cfg.descriptionBudget)
 	}
 	return out, nil
 }
@@ -529,6 +619,8 @@ type Snapshot struct {
 	DeliveriesInFlight int
 	VMsNotExited       int
 	DroppedEvents      uint64
+	BackgroundRuns     int
+	RetainedResults    int
 }
 
 // Snapshot summarizes supervised state; it is a UI signal, not an audit log.
@@ -536,8 +628,26 @@ func (m *CodeMode) Snapshot() Snapshot {
 	m.liveMu.Lock()
 	live := len(m.live)
 	var host, deliveries, vmNotExited int
+	var background, retained int
 	for e := range m.live {
 		host, deliveries, vmNotExited = host+e.hostOutstandingSnapshot(), deliveries+e.deliveriesSnapshot(), vmNotExited+e.vmNotExitedSnapshot()
+		if e.record != nil {
+			e.mu.Lock()
+			if e.record.transferred {
+				background++
+			}
+			e.mu.Unlock()
+		}
+	}
+	if m.bg != nil {
+		m.expireLocked(m.runtime.Clock.Now())
+		for _, r := range m.bg.records {
+			r.mu.Lock()
+			if r.terminal != nil {
+				retained++
+			}
+			r.mu.Unlock()
+		}
 	}
 	m.liveMu.Unlock()
 	return Snapshot{
@@ -546,6 +656,8 @@ func (m *CodeMode) Snapshot() Snapshot {
 		DeliveriesInFlight: deliveries,
 		VMsNotExited:       vmNotExited,
 		DroppedEvents:      m.dropped.Load(),
+		BackgroundRuns:     background,
+		RetainedResults:    retained,
 	}
 }
 
@@ -557,9 +669,12 @@ func (m *CodeMode) Snapshot() Snapshot {
 func (m *CodeMode) Close() {
 	m.closeOnce.Do(func() {
 		m.lifecycleMu.Lock()
+		m.admissionMu.Lock()
 		m.closed.Store(true)
+		m.admissionMu.Unlock()
 		wrapper := m.owned
 		m.lifecycleMu.Unlock()
+		m.reach("close_gate_closed", "")
 
 		m.liveMu.Lock()
 		live := make([]*execution, 0, len(m.live))
@@ -571,18 +686,44 @@ func (m *CodeMode) Close() {
 			e.requestStop(FailureCancelled, "codemode closed")
 		}
 		m.lifeWG.Wait()
-
-		if current, ok := m.exposed.Get(m.name); ok && current == tool.Tool(wrapper) {
-			m.exposed.Unregister(m.name)
+		if m.bg != nil {
+			m.reach("before_supervisors_join", "")
+			m.bg.supervisors.Wait()
+			m.reach("before_operations_join", "")
+			m.bg.operations.Wait()
+			close(m.bg.expiryStop)
+			m.bg.expiryWG.Wait()
+			m.liveMu.Lock()
+			clear(m.bg.records)
+			m.liveMu.Unlock()
+			m.unregisterOwned(m.bg.wait.name, m.bg.wait)
 		}
+
+		m.unregisterOwned(m.name, wrapper)
 		// After lifeWG the supervision paths are done emitting; exclude any
 		// straggler send before closing so no emit can hit a closed channel.
+		m.reach("before_observer_close", "")
 		m.obsMu.Lock()
 		m.obsClose = true
 		close(m.obsQueue)
 		m.obsMu.Unlock()
 		m.obsWG.Wait()
 	})
+}
+
+func (m *CodeMode) unregisterOwned(name string, wrapper tool.Tool) {
+	if current, ok := m.exposed.Get(name); ok && current == wrapper {
+		m.exposed.Unregister(name)
+	}
+}
+
+func isCodeModeWrapper(t tool.Tool) bool {
+	switch t.(type) {
+	case *runCodeTool, *waitCodeTool:
+		return true
+	default:
+		return false
+	}
 }
 
 // observeLoop drains the bounded observer queue on one worker; overflow is
