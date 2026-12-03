@@ -93,6 +93,7 @@ type runRecord struct {
 	cursor         int
 	realExit       bool
 	published      bool
+	approvalWait   time.Duration
 	delivered      bool
 	expires        time.Time
 	terminal       *terminalPayload
@@ -147,7 +148,7 @@ func (t *runCodeTool) admitBackground(ctx context.Context, code string) (*tool.T
 		}{"unavailable", runFailure{"result_capacity", "All result record slots are occupied."}, retry}, nil, true), nil
 	}
 	r.started = now
-	e := m.newExecution(t, ctx, m.runtime.Clock.NewTimer(m.cfg.wallClock), r)
+	e := m.newExecution(t, ctx, now, r)
 	m.live[e] = struct{}{}
 	bg.records[r.id] = r
 	m.lifeWG.Add(1)

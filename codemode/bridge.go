@@ -59,6 +59,21 @@ type hostJob struct {
 	acceptedAt time.Time
 }
 
+type approvalCountdown struct {
+	name     string
+	deadline time.Time
+	callback approvalCallbackState
+}
+
+// These states apply only after the countdown moves out of the slot queue.
+type approvalCallbackState uint8
+
+const (
+	approvalUncommitted approvalCallbackState = iota
+	approvalCommitted
+	approvalDeadlinePassed
+)
+
 // execution is one admitted run_code run and everything it owns: admission
 // and delivery gates, counters, host workers, the inbox, the image table
 // and the stdout budget. e.mu is the short critical section shared by the
@@ -95,11 +110,28 @@ type execution struct {
 	callSeq            uint64
 	hostDataBytes      int
 	imagesAccepted     int
-	wall               hostTimer
 	record             *runRecord
 	stopCaller         func() bool
 	stopLifetime       func() bool
 	listeners          sync.WaitGroup
+
+	// Credited wall clock and approval countdowns share mu with cause selection.
+	wallStarted   time.Time
+	wallCredit    time.Duration
+	wallWindow    time.Time
+	wallApproving int
+	wallTimer     hostTimer
+	wallGen       uint64
+	wallFire      chan struct{}
+	wallChanged   chan struct{}
+	wallQuit      chan struct{}
+
+	approvalWaitTimeout time.Duration
+	countdowns          map[uint64]approvalCountdown
+	callbackCountdowns  map[uint64]approvalCountdown
+	abandonedCalls      map[uint64]struct{}
+	countdownTimer      hostTimer
+	countdownChanged    chan struct{}
 
 	jobs        chan hostJob
 	inbox       chan completion
@@ -121,10 +153,8 @@ type execution struct {
 	stdoutFull bool
 }
 
-// newExecution builds the record and starts its goroutines: one VM owner
-// (Executor.Run) and a bounded worker pool. Admission counting happened in
-// Execute under the CodeMode ledger lock.
-func (m *CodeMode) newExecution(t *runCodeTool, parent context.Context, wall hostTimer, record *runRecord) *execution {
+// newExecution builds the record under the CodeMode admission and ledger locks.
+func (m *CodeMode) newExecution(t *runCodeTool, parent context.Context, started time.Time, record *runRecord) *execution {
 	// The nested-execution marker rides the call ctx: any wrapper that
 	// forwards ctx into another run_code Execute is rejected.
 	values := parent
@@ -133,23 +163,32 @@ func (m *CodeMode) newExecution(t *runCodeTool, parent context.Context, wall hos
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(values, nestedExecKey{}, struct{}{}))
 	e := &execution{
-		id:        fmt.Sprintf("exec-%d", m.seq.Add(1)),
-		mu:        new(sync.Mutex),
-		record:    record,
-		gen:       t.gen,
-		mode:      m,
-		executor:  m.executor,
-		source:    m.source,
-		ctx:       ctx,
-		cancel:    cancel,
-		wall:      wall,
-		jobs:      make(chan hostJob, m.cfg.maxCalls),
-		inbox:     make(chan completion, m.cfg.maxCalls),
-		stopCh:    make(chan struct{}),
-		drainCh:   make(chan struct{}),
-		ownerDone: make(chan runResult, 1),
-		hardErrCh: make(chan hardFault, 1),
-		images:    make(map[string]tool.Image),
+		id:                  fmt.Sprintf("exec-%d", m.seq.Add(1)),
+		mu:                  new(sync.Mutex),
+		record:              record,
+		gen:                 t.gen,
+		mode:                m,
+		executor:            m.executor,
+		source:              m.source,
+		ctx:                 ctx,
+		cancel:              cancel,
+		wallStarted:         started,
+		wallTimer:           m.runtime.Clock.NewTimer(m.cfg.wallClock - m.runtime.Clock.Now().Sub(started)),
+		wallFire:            make(chan struct{}),
+		wallChanged:         make(chan struct{}),
+		wallQuit:            make(chan struct{}),
+		approvalWaitTimeout: m.cfg.approvalWaitTimeout,
+		countdowns:          make(map[uint64]approvalCountdown),
+		callbackCountdowns:  make(map[uint64]approvalCountdown),
+		abandonedCalls:      make(map[uint64]struct{}),
+		countdownChanged:    make(chan struct{}),
+		jobs:                make(chan hostJob, m.cfg.maxCalls),
+		inbox:               make(chan completion, m.cfg.maxCalls),
+		stopCh:              make(chan struct{}),
+		drainCh:             make(chan struct{}),
+		ownerDone:           make(chan runResult, 1),
+		hardErrCh:           make(chan hardFault, 1),
+		images:              make(map[string]tool.Image),
 	}
 	if record != nil {
 		e.id = record.id
@@ -198,6 +237,8 @@ func (e *execution) start(t *runCodeTool, code string) {
 	m := e.mode
 	e.workersWG.Add(m.cfg.maxHostConcurrency)
 	e.ownerWG.Add(1)
+	go e.wallDriver()
+	go e.countdownDriver()
 	go func() {
 		defer e.ownerWG.Done()
 		// A panic from any Executor implementation (custom backends included)
@@ -344,26 +385,50 @@ func (e *execution) runJob(job hostJob) {
 	}
 
 	if info.RequiresApproval {
-		e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, CallID: job.callID, Tool: job.name, State: CallApproving})
+		e.beginApproval(job)
 		if e.mode.approval == nil {
-			e.rejectJob(job, &Failure{Kind: FailureDenied, Message: fmt.Sprintf("tool %q requires approval but no approval callback is configured", job.name)})
+			if e.endApproval(job, nil) {
+				e.rejectJob(job, &Failure{Kind: FailureDenied, Message: fmt.Sprintf("tool %q requires approval but no approval callback is configured", job.name)})
+			}
 			return
 		}
 		release, ok := e.mode.acquireApproval(e.ctx)
 		if !ok {
-			e.cancelBeforeStart(job)
+			if e.endApproval(job, nil) {
+				e.cancelBeforeStart(job)
+			}
 			return
 		}
-		// If cancellation and the slot were both ready, the select may have
-		// granted the slot to an already-cancelled job: re-check before the
-		// callback so a dying run never prompts the user.
-		if e.ctx.Err() != nil {
+		e.mode.reach("before_approval_callback_admission", e.id)
+		if !e.admitApprovalCallback(job.callID) {
 			release()
-			e.cancelBeforeStart(job)
+			if e.endApproval(job, nil) {
+				e.cancelBeforeStart(job)
+			}
 			return
 		}
-		approved, aerr := safeApprove(e.mode.approval, *info, copyRaw(job.args))
+		approvalArgs := copyRaw(job.args)
+		e.mode.reach("before_approval_callback_commit", e.id)
+		if committed, denialNote := e.commitApprovalCallback(job.callID); !committed {
+			release()
+			if e.endApproval(job, nil) {
+				if denialNote != "" {
+					e.mu.Lock()
+					e.hostOutstanding--
+					e.mu.Unlock()
+					e.deliverAutoDenial(CallEvent{ExecID: e.id, Generation: e.gen.version,
+						CallID: job.callID, Tool: job.name, State: CallDenied, Note: denialNote})
+				} else {
+					e.cancelBeforeStart(job)
+				}
+			}
+			return
+		}
+		approved, aerr := safeApprove(e.mode.approval, *info, approvalArgs)
 		release()
+		if !e.endApproval(job, aerr) {
+			return
+		}
 		if aerr != nil {
 			e.hardExit(aerr, "approval callback panicked")
 			return
@@ -397,6 +462,198 @@ func (e *execution) runJob(job hostJob) {
 	e.deliverResult(job, result)
 }
 
+// Taking the slot is not permission to prompt. Under the same lock as
+// auto-denial, revoke the queued timer and transfer its deadline to the
+// uncommitted callback. A separate commit decides whether it may run.
+func (e *execution) admitApprovalCallback(id uint64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, abandoned := e.abandonedCalls[id]
+	if abandoned || e.stopReq || e.terminalPublished || e.ctx.Err() != nil {
+		return false
+	}
+	if entry, ok := e.countdowns[id]; ok {
+		delete(e.countdowns, id)
+		e.callbackCountdowns[id] = entry
+		e.rearmCountdownLocked()
+	}
+	return true
+}
+
+// commitApprovalCallback is the invocation linearization point. A tick
+// winning before commit only marks expiry; the worker then denies without
+// invoking. A tick winning after commit can abandon the in-flight callback.
+func (e *execution) commitApprovalCallback(id uint64) (committed bool, denialNote string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopReq || e.terminalPublished || e.ctx.Err() != nil {
+		return false, ""
+	}
+	entry, ok := e.callbackCountdowns[id]
+	if !ok {
+		return false, ""
+	}
+	if entry.callback == approvalDeadlinePassed {
+		return false, e.autoDenialNote(entry, e.mode.runtime.Clock.Now())
+	}
+	entry.callback = approvalCommitted
+	e.callbackCountdowns[id] = entry
+	return true, ""
+}
+
+func (e *execution) beginApproval(job hostJob) {
+	e.mu.Lock()
+	now := e.mode.runtime.Clock.Now()
+	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, CallID: job.callID, Tool: job.name, State: CallApproving})
+	opened := e.wallBeginApprovedLocked(now)
+	registered := !e.stopReq && !e.terminalPublished
+	if registered {
+		e.countdowns[job.callID] = approvalCountdown{name: job.name, deadline: now.Add(e.approvalWaitTimeout)}
+		e.rearmCountdownLocked()
+	}
+	e.mu.Unlock()
+	if opened {
+		e.mode.reach("wall_window_opened", e.id)
+	}
+	if registered {
+		e.mode.reach("approval_countdown_created", e.id)
+	}
+}
+
+// endApproval arbitrates worker settlement against the countdown driver.
+// A late worker owns only its host slot: the driver already settled delivery
+// and the approval window.
+func (e *execution) endApproval(job hostJob, callbackErr error) bool {
+	e.mu.Lock()
+	if _, ok := e.countdowns[job.callID]; ok {
+		delete(e.countdowns, job.callID)
+		e.rearmCountdownLocked()
+	} else if _, ok := e.callbackCountdowns[job.callID]; ok {
+		delete(e.callbackCountdowns, job.callID)
+		e.rearmCountdownLocked()
+	}
+	if _, abandoned := e.abandonedCalls[job.callID]; abandoned {
+		delete(e.abandonedCalls, job.callID)
+		e.hostOutstanding--
+		e.mu.Unlock()
+		note := "approval worker returned after auto-denial; diagnostics only"
+		if callbackErr != nil {
+			note = "approval callback panicked after auto-denial; diagnostics only"
+		}
+		e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, CallID: job.callID, Tool: job.name, State: CallLateFinished, Note: note})
+		return false
+	}
+	closed, rearmed := e.wallEndApprovedLocked(e.mode.runtime.Clock.Now())
+	e.mu.Unlock()
+	e.reachWallEnd(closed, rearmed)
+	return true
+}
+
+func (e *execution) rearmCountdownLocked() {
+	if e.countdownTimer != nil {
+		e.countdownTimer.Stop()
+		e.countdownTimer = nil
+	}
+	var earliest time.Time
+	for _, entries := range []map[uint64]approvalCountdown{e.countdowns, e.callbackCountdowns} {
+		for _, entry := range entries {
+			if entry.callback == approvalDeadlinePassed {
+				continue // the worker owns settlement; do not rearm an expired timer
+			}
+			if earliest.IsZero() || entry.deadline.Before(earliest) {
+				earliest = entry.deadline
+			}
+		}
+	}
+	if !earliest.IsZero() {
+		e.countdownTimer = e.mode.runtime.Clock.NewTimer(earliest.Sub(e.mode.runtime.Clock.Now()))
+	}
+	close(e.countdownChanged)
+	e.countdownChanged = make(chan struct{})
+}
+
+func (e *execution) countdownDriver() {
+	defer e.mode.reach("countdown_driver_exited", e.id)
+	for {
+		e.mu.Lock()
+		timer, changed := e.countdownTimer, e.countdownChanged
+		e.mu.Unlock()
+		var tick <-chan time.Time
+		if timer != nil {
+			tick = timer.C()
+		}
+		select {
+		case <-tick:
+			e.mode.reach("approval_countdown_fired", e.id)
+			e.settleCountdowns(timer)
+		case <-changed:
+		case <-e.wallQuit:
+			return
+		}
+	}
+}
+
+func (e *execution) settleCountdowns(timer hostTimer) {
+	e.mu.Lock()
+	if e.countdownTimer != timer {
+		e.mu.Unlock()
+		return
+	}
+	now := e.mode.runtime.Clock.Now()
+	var closed, rearmed bool
+	var denied []CallEvent
+	for _, phase := range []struct {
+		entries  map[uint64]approvalCountdown
+		callback bool
+	}{{e.countdowns, false}, {e.callbackCountdowns, true}} {
+		entries := phase.entries
+		for id, entry := range entries {
+			if now.Before(entry.deadline) {
+				continue
+			}
+			if e.stopReq || e.terminalPublished {
+				delete(entries, id)
+				continue
+			}
+			if phase.callback && entry.callback != approvalCommitted {
+				entry.callback = approvalDeadlinePassed
+				entries[id] = entry
+				continue
+			}
+			delete(entries, id)
+			e.abandonedCalls[id] = struct{}{}
+			if c, r := e.wallEndApprovedLocked(now); c {
+				closed, rearmed = c, r
+			}
+			denied = append(denied, CallEvent{
+				ExecID: e.id, Generation: e.gen.version, CallID: id, Tool: entry.name,
+				State: CallDenied, Note: e.autoDenialNote(entry, now),
+			})
+		}
+	}
+	e.rearmCountdownLocked()
+	e.mu.Unlock()
+	e.reachWallEnd(closed, rearmed)
+
+	// Delivery takes mu itself. The registry and abandonment flag above
+	// already prevent a worker from settling this call again.
+	for _, event := range denied {
+		e.deliverAutoDenial(event)
+	}
+}
+
+func (e *execution) autoDenialNote(entry approvalCountdown, now time.Time) string {
+	waited := now.Sub(entry.deadline.Add(-e.approvalWaitTimeout))
+	return "auto-denied (" + approvalWaitNote(waited) + ")"
+}
+
+func (e *execution) deliverAutoDenial(event CallEvent) {
+	e.dropOrInbox(completion{callID: event.CallID, failure: &Failure{
+		Kind: FailureDenied, Message: fmt.Sprintf("tool %q approval %s", event.Tool, event.Note),
+	}})
+	e.mode.emit(event)
+}
+
 // rejectJob delivers a recoverable rejection to the script and closes the
 // job's host slot. The completion stays pending until its owner-side
 // reservation: a rejection the script can catch is still a
@@ -417,14 +674,17 @@ func (e *execution) cancelBeforeStart(job hostJob) {
 	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, CallID: job.callID, Tool: job.name, State: CallCancelledBeforeStart})
 }
 
-// hardExit folds a worker-side hard fault into the cause set: it releases the host
-// slot, selects the terminal cause when none is registered (the supervisor
-// then returns the wrapped Go error) and is diagnostics-only afterwards.
+// hardExit settles a worker's call without a script reply. It selects the
+// terminal cause under the same lock and is diagnostics-only after a prior cause.
 func (e *execution) hardExit(err error, message string) {
 	e.mu.Lock()
 	e.hostOutstanding--
+	e.pendingCalls--
+	first := e.raiseHardLocked(err, message)
 	e.mu.Unlock()
-	e.raiseHard(err, message)
+	if !first {
+		e.observeLateMsg(message + " (after cause; diagnostics only)")
+	}
 }
 
 // raiseHard registers a hard fault without touching host-slot accounting
@@ -436,17 +696,21 @@ func (e *execution) hardExit(err error, message string) {
 // supervisor and the run is stopped either way.
 func (e *execution) raiseHard(err error, message string) {
 	e.mu.Lock()
+	first := e.raiseHardLocked(err, message)
+	e.mu.Unlock()
+	if !first {
+		e.observeLateMsg(message + " (after cause; diagnostics only)")
+	}
+}
+
+func (e *execution) raiseHardLocked(err error, message string) bool {
 	first := e.registerCauseLocked(FailureInternal, message)
 	if first {
 		e.hardPending.Store(true)
 		e.hardErrCh <- hardFault{err: err, message: message}
 		e.stopLocked()
 	}
-	e.mu.Unlock()
-	if first {
-		return
-	}
-	e.observeLateMsg(message + " (after cause; diagnostics only)")
+	return first
 }
 
 // deliverResult bounds and converts one ToolResult, mints image tokens and
@@ -680,8 +944,10 @@ func (e *execution) stopLocked() {
 	}
 	e.admOpen = false
 	e.stopReq = true
+	e.replaceWallTimerLocked(nil)
 	e.cancel()
 	e.deliveryOpen = false
+	e.discardInboxLocked()
 	close(e.stopCh)
 	if e.record != nil {
 		e.stoppedAt = e.mode.runtime.Clock.Now()
@@ -691,6 +957,19 @@ func (e *execution) stopLocked() {
 		e.interruptFn()
 	}
 	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, State: CallStopping})
+}
+
+// Only queued completions are discarded here. If Reserve already took an
+// item from the channel, it owns that item's accounting, even after stop.
+func (e *execution) discardInboxLocked() {
+	for {
+		select {
+		case <-e.inbox:
+			e.pendingCalls--
+		default:
+			return
+		}
+	}
 }
 
 // observeLateMsg records a post-response or post-cause fact as execution-

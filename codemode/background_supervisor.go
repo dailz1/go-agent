@@ -9,7 +9,6 @@ func (e *execution) superviseBackground() {
 	m := e.mode
 	defer m.bg.supervisors.Done()
 	defer m.reach("before_supervisor_exit", e.id)
-	defer e.wall.Stop()
 	defer func() {
 		e.unregisterListener(e.stopCaller)
 		e.unregisterListener(e.stopLifetime)
@@ -18,7 +17,7 @@ func (e *execution) superviseBackground() {
 
 	ownerJoined, workersJoined := e.startBackgroundJoin()
 	owner, workers := (<-chan struct{})(ownerJoined), (<-chan struct{})(workersJoined)
-	run, stop, wall := e.ownerDone, (<-chan struct{})(e.stopCh), e.wall.C()
+	run, stop := e.ownerDone, (<-chan struct{})(e.stopCh)
 	defer func() {
 		if run != nil {
 			// Terminal publication is bounded; supervision still owns the
@@ -34,6 +33,9 @@ func (e *execution) superviseBackground() {
 			}
 		}
 	}()
+	// Stop the drivers before the deferred owner join, which can outlive
+	// terminal publication when the VM has not yet returned.
+	defer e.wallStop()
 	var vmTick, hostTick, boundTick <-chan time.Time
 	var stopped bool
 	for {
@@ -50,9 +52,6 @@ func (e *execution) superviseBackground() {
 			owner = nil
 		case <-workers:
 			workers = nil
-		case <-wall:
-			wall = nil
-			e.requestStop(FailureTimeout, "wall clock deadline")
 		case <-stop:
 			stop = nil
 			stopped = true
@@ -145,9 +144,8 @@ func (e *execution) publishBackground(h *hardFault) {
 	m.reach("before_terminal_publish", e.id)
 	for {
 		e.mu.Lock()
-		if !m.runtime.Clock.Now().Before(r.started.Add(e.limits.WallClock)) &&
-			e.registerCauseLocked(FailureTimeout, "wall clock deadline") {
-			e.stopLocked()
+		if !e.causeSet && e.wallRemainingLocked(m.runtime.Clock.Now()) <= 0 {
+			e.fireWallLocked()
 		}
 		version, cursor := r.version, r.cursor
 		failure := e.failureLocked()
@@ -157,8 +155,9 @@ func (e *execution) publishBackground(h *hardFault) {
 		payload, encodeFailure := e.freezePayload(outcome, failure, cursor)
 
 		e.mu.Lock()
+		now := m.runtime.Clock.Now()
 		if version != r.version || cursor != r.cursor ||
-			(!e.causeSet && !m.runtime.Clock.Now().Before(r.started.Add(e.limits.WallClock))) {
+			(!e.causeSet && e.wallRemainingLocked(now) <= 0) {
 			e.mu.Unlock()
 			continue
 		}
@@ -175,8 +174,9 @@ func (e *execution) publishBackground(h *hardFault) {
 			r.hard = &hardAgentError{category: failure.Message, cause: h.err}
 		}
 		e.terminalPublished = true
+		r.approvalWait = e.approvalWaitLocked(now)
 		r.published, r.terminal, r.cause = true, payload, failure
-		r.expires = m.runtime.Clock.Now().Add(m.bg.retention)
+		r.expires = now.Add(m.bg.retention)
 		if r.realExit {
 			r.execution = nil
 		}

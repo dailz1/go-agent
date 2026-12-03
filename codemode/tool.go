@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/dailz1/go-agent/tool"
@@ -91,8 +92,7 @@ func (t *runCodeTool) Execute(ctx context.Context, args json.RawMessage) (*tool.
 	if m.bg != nil {
 		return t.admitBackground(ctx, in.Code)
 	}
-	// WallClock covers the whole accepted execution, starting before any
-	// goroutine is spawned.
+	// WallClock starts at admission and credits nested approval waits.
 	m.admissionMu.Lock()
 	m.liveMu.Lock()
 	if m.closed.Load() {
@@ -106,7 +106,7 @@ func (t *runCodeTool) Execute(ctx context.Context, args json.RawMessage) (*tool.
 		m.admissionMu.Unlock()
 		return tool.NewErrorResult("run_code is busy: %d executions are still live (MaxLiveRuns)", live), nil
 	}
-	e := m.newExecution(t, ctx, m.runtime.Clock.NewTimer(m.cfg.wallClock), nil)
+	e := m.newExecution(t, ctx, m.runtime.Clock.Now(), nil)
 	m.live[e] = struct{}{}
 	m.lifeWG.Add(1)
 	m.liveMu.Unlock()
@@ -123,7 +123,7 @@ func (t *runCodeTool) Execute(ctx context.Context, args json.RawMessage) (*tool.
 // registered wins); it then keeps supervising in the background until real
 // cleanup completes. Execute returns as soon as the response is settled.
 func (e *execution) supervise() execResponse {
-	defer e.wall.Stop()
+	defer e.wallStop()
 	ownerDone := e.ownerDone
 
 	// Hard faults win whenever they are already buffered: the cause was
@@ -139,10 +139,13 @@ func (e *execution) supervise() execResponse {
 		e.onRunReturned(res)
 		e.drainWorkers()
 	case <-e.ctx.Done():
-		e.requestStop(FailureCancelled, "parent context cancelled")
+		e.mu.Lock()
+		if !e.stopReq && e.registerCauseLocked(FailureCancelled, "parent context cancelled") {
+			e.stopLocked()
+		}
+		e.mu.Unlock()
 		e.awaitBoundedDrain()
-	case <-e.wall.C():
-		e.requestStop(FailureTimeout, "wall clock deadline")
+	case <-e.wallFire:
 		e.awaitBoundedDrain()
 	case h := <-e.hardErrCh:
 		// Hard error before any terminal cause interrupts the Agent round;
@@ -150,21 +153,27 @@ func (e *execution) supervise() execResponse {
 		return e.hardResponse(h)
 	}
 
-	// A hard fault may have landed during the drain window; it registered
-	// the first cause, so it wins over the assembled soft response.
+	// Freeze publication and check for a hard fault in the same section:
+	// the drivers must not select a cause between assembly and publication.
+	e.mu.Lock()
 	if h, ok := e.takeHardFault(); ok {
+		e.mu.Unlock()
 		return e.hardResponse(h)
 	}
+	e.terminalPublished = true
+	note := approvalWaitNote(e.approvalWaitLocked(e.mode.runtime.Clock.Now()))
+	timedOut := e.cause == FailureTimeout
+	e.mu.Unlock()
 
 	// The response settles here; cleanup may still be draining and keeps
 	// its ledger slot. The response_returned event is emitted before
 	// the ledger slot can be released, so Close can never close the queue
 	// under a pending emit.
 	resp := e.assembleResponse()
-	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, State: CallResponseReturned})
-	e.mu.Lock()
-	e.terminalPublished = true
-	e.mu.Unlock()
+	if timedOut {
+		resp.result.Content += " (" + note + ")"
+	}
+	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, State: CallResponseReturned, Note: note})
 
 	if !resp.cleanupIncomplete {
 		// Finalize only after owner and workers have actually joined: the
@@ -181,12 +190,134 @@ func (e *execution) supervise() execResponse {
 // keeps the ledger slot until real cleanup.
 func (e *execution) hardResponse(h hardFault) execResponse {
 	e.raiseHard(h.err, h.message)
-	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, State: CallResponseReturned})
 	e.mu.Lock()
 	e.terminalPublished = true
+	note := approvalWaitNote(e.approvalWaitLocked(e.mode.runtime.Clock.Now()))
 	e.mu.Unlock()
+	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, State: CallResponseReturned, Note: note})
 	go e.awaitRealExit(true)
 	return execResponse{hardErr: &hardAgentError{category: h.message, cause: h.err}}
+}
+
+func approvalWaitNote(wait time.Duration) string {
+	return fmt.Sprintf("approval_wait_ms=%d", wait.Milliseconds())
+}
+
+// wallBeginApprovedLocked opens a union window on the first approving call.
+func (e *execution) wallBeginApprovedLocked(now time.Time) bool {
+	e.wallApproving++
+	if e.wallApproving != 1 || e.causeSet || e.terminalPublished {
+		return false
+	}
+	if e.wallRemainingLocked(now) <= 0 {
+		e.fireWallLocked()
+		return false
+	}
+	e.replaceWallTimerLocked(nil)
+	e.wallWindow = now
+	return true
+}
+
+// wallEndApprovedLocked settles the call even after timers are frozen.
+func (e *execution) wallEndApprovedLocked(now time.Time) (closed, rearmed bool) {
+	e.wallApproving--
+	if e.wallApproving != 0 || e.wallWindow.IsZero() {
+		return false, false
+	}
+	e.wallCredit += now.Sub(e.wallWindow)
+	e.wallWindow = time.Time{}
+	if e.causeSet || e.terminalPublished {
+		return true, false
+	}
+	remaining := e.wallRemainingLocked(now)
+	if remaining <= 0 {
+		e.fireWallLocked()
+		return true, false
+	}
+	e.replaceWallTimerLocked(e.mode.runtime.Clock.NewTimer(remaining))
+	return true, true
+}
+
+func (e *execution) reachWallEnd(closed, rearmed bool) {
+	if closed {
+		e.mode.reach("wall_window_closed", e.id)
+	}
+	if rearmed {
+		e.mode.reach("wall_rearmed", e.id)
+	}
+}
+
+func (e *execution) approvalWaitLocked(now time.Time) time.Duration {
+	if !e.wallWindow.IsZero() {
+		return e.wallCredit + now.Sub(e.wallWindow)
+	}
+	return e.wallCredit
+}
+
+func (e *execution) wallRemainingLocked(now time.Time) time.Duration {
+	return max(0, e.limits.WallClock-(now.Sub(e.wallStarted)-e.approvalWaitLocked(now)))
+}
+
+func (e *execution) replaceWallTimerLocked(timer hostTimer) {
+	e.wallGen++
+	if old := e.wallTimer; old != nil && !old.Stop() {
+		select {
+		case <-old.C():
+		default:
+		}
+	}
+	e.wallTimer = timer
+	close(e.wallChanged)
+	e.wallChanged = make(chan struct{})
+}
+
+func (e *execution) fireWallLocked() {
+	if e.registerCauseLocked(FailureTimeout, "wall clock deadline") {
+		e.stopLocked()
+		close(e.wallFire)
+	}
+}
+
+func (e *execution) wallDriver() {
+	defer e.mode.reach("wall_driver_exited", e.id)
+	for {
+		e.mu.Lock()
+		gen, timer, changed := e.wallGen, e.wallTimer, e.wallChanged
+		e.mu.Unlock()
+		var tick <-chan time.Time
+		if timer != nil {
+			tick = timer.C()
+		}
+		select {
+		case <-tick:
+			e.mode.reach("wall_tick_seen", e.id)
+			e.mu.Lock()
+			current := e.wallGen == gen
+			if current && !e.causeSet && !e.terminalPublished {
+				e.fireWallLocked()
+			}
+			e.mu.Unlock()
+			if current {
+				return
+			}
+		case <-changed:
+		case <-e.wallQuit:
+			return
+		}
+	}
+}
+
+func (e *execution) wallStop() {
+	e.mu.Lock()
+	e.replaceWallTimerLocked(nil)
+	if e.countdownTimer != nil {
+		e.countdownTimer.Stop()
+		e.countdownTimer = nil
+	}
+	clear(e.countdowns)
+	clear(e.callbackCountdowns)
+	close(e.wallQuit)
+	e.mu.Unlock()
 }
 
 // takeHardFault drains a buffered fault without blocking.

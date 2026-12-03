@@ -7,11 +7,244 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
 	"github.com/dailz1/go-agent/tool"
 )
+
+func yieldApprovalRun(t *testing.T, f backgroundFixture, reply <-chan toolReply) checkedReply {
+	t.Helper()
+	f.clock.Advance(f.mode.bg.yield)
+	return checkReply(t, receive(t, reply), "running", "")
+}
+
+func checkApprovalEnvelope(t *testing.T, got checkedReply, elapsed, wait, remaining int64) {
+	t.Helper()
+	if got.Elapsed != elapsed || got.ApprovalWait != wait || got.Remaining != remaining {
+		t.Fatalf("elapsed/wait/remaining=%d/%d/%d, want %d/%d/%d",
+			got.Elapsed, got.ApprovalWait, got.Remaining, elapsed, wait, remaining)
+	}
+}
+
+func TestApprovalQueueWaitCredited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var first, second <-chan struct{}
+		var prompts atomic.Int32
+		source := approvalTestSource(t, &rwTool{approval: true})
+		f := connectBackgroundTest(t, source, Config{WallClock: 200 * time.Millisecond, YieldAfter: 10 * time.Millisecond},
+			WithApproval(func(tool.ToolInfo, json.RawMessage) bool {
+				if prompts.Add(1) == 1 {
+					<-first
+				} else {
+					<-second
+				}
+				return true
+			}))
+		var releaseFirst, releaseSecond func()
+		first, releaseFirst = testGate(t)
+		second, releaseSecond = testGate(t)
+		reply := f.submit(t.Context(), `await Promise.all([tools.rw({n:1}),tools.rw({n:2})]);`+approvalPark)
+		id := f.trace.until(t, "approval_countdown_created", "", 2)
+		synctest.Wait()
+		checkApprovalEnvelope(t, yieldApprovalRun(t, f, reply), 10, 10, 200)
+
+		for _, ms := range []int64{50, 90} {
+			f.clock.Advance(40 * time.Millisecond)
+			checkApprovalEnvelope(t, f.lookup(t, id, 0, false, "running", ""), ms, ms, 200)
+		}
+		if prompts.Load() != 1 {
+			t.Fatalf("want one callback while the second queues: %d", prompts.Load())
+		}
+		releaseFirst()
+		synctest.Wait()
+		f.clock.Advance(40 * time.Millisecond)
+		checkApprovalEnvelope(t, f.lookup(t, id, 0, false, "running", ""), 130, 130, 200)
+		releaseSecond()
+		f.trace.until(t, "wall_rearmed", id, 1)
+		f.clock.Advance(50 * time.Millisecond)
+		checkApprovalEnvelope(t, f.lookup(t, id, 0, false, "running", ""), 180, 130, 150)
+		for _, p := range []hostPoint{"wall_window_opened", "wall_window_closed", "wall_rearmed"} {
+			if n, _ := f.trace.count(p, id); n != 1 {
+				t.Fatalf("%s occurred %d times, want 1", p, n)
+			}
+		}
+	})
+}
+
+func TestBackgroundApprovalCreditEnvelope(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate <-chan struct{}
+		source := approvalTestSource(t, &applyTagTool{})
+		f := connectBackgroundTest(t, source, Config{WallClock: 200 * time.Millisecond, YieldAfter: 10 * time.Millisecond},
+			WithApproval(func(tool.ToolInfo, json.RawMessage) bool { <-gate; return true }))
+		var release func()
+		gate, release = testGate(t)
+		reply := f.submit(t.Context(), `await `+approvalCall+`;`+approvalPark)
+		id := f.trace.until(t, "wall_window_opened", "", 1)
+		synctest.Wait()
+		checkApprovalEnvelope(t, yieldApprovalRun(t, f, reply), 10, 10, 200)
+
+		f.clock.Advance(490 * time.Millisecond)
+		checkApprovalEnvelope(t, f.lookup(t, id, 0, false, "running", ""), 500, 500, 200)
+		release()
+		f.trace.until(t, "wall_rearmed", id, 1)
+		f.clock.Advance(199 * time.Millisecond)
+		checkApprovalEnvelope(t, f.lookup(t, id, 0, false, "running", ""), 699, 500, 1)
+		f.clock.Advance(time.Millisecond)
+		f.trace.until(t, "terminal_published", id, 1)
+		checkApprovalEnvelope(t, f.lookup(t, id, 0, false, "failed", "timeout"), 700, 500, 0)
+	})
+}
+
+func TestBackgroundPublishedFreezesApprovalWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate <-chan struct{}
+		source := approvalTestSource(t, &applyTagTool{})
+		f := connectBackgroundTest(t, source, Config{
+			WallClock: 200 * time.Millisecond, YieldAfter: 10 * time.Millisecond, HostDrainTimeout: 20 * time.Millisecond,
+		}, WithApproval(func(tool.ToolInfo, json.RawMessage) bool { <-gate; return true }))
+		var release func()
+		gate, release = testGate(t)
+		reply := f.submit(t.Context(), `await `+approvalCall)
+		id := f.trace.until(t, "wall_window_opened", "", 1)
+		synctest.Wait()
+		yieldApprovalRun(t, f, reply)
+		f.clock.Advance(490 * time.Millisecond)
+		f.lookup(t, id, 0, true, "control", "")
+		f.trace.until(t, "drain_bound_timer_created", id, 1)
+		f.clock.Advance(20 * time.Millisecond)
+		f.trace.until(t, "terminal_published", id, 1)
+		for _, elapsed := range []int64{520, 620, 720, 820} {
+			got := f.lookup(t, id, 0, false, "failed", "cancelled")
+			checkApprovalEnvelope(t, got, elapsed, 520, max(0, 720-elapsed))
+			f.clock.Advance(100 * time.Millisecond)
+		}
+		release()
+		f.trace.until(t, "wall_window_closed", id, 1)
+	})
+}
+
+func TestCrossExecutionSlotQueueFreeze(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate <-chan struct{}
+		var prompts atomic.Int32
+		f := connectBackgroundTest(t, approvalTestSource(t, &applyTagTool{}), Config{
+			WallClock: 80 * time.Millisecond, YieldAfter: 10 * time.Millisecond, ApprovalWaitTimeout: 100 * time.Millisecond,
+		}, WithApproval(func(tool.ToolInfo, json.RawMessage) bool { prompts.Add(1); <-gate; return true }))
+		var release func()
+		gate, release = testGate(t)
+		a := f.submit(t.Context(), `try { await `+approvalCall+`; } catch(e) {} `+approvalPark)
+		aID := f.trace.until(t, "approval_countdown_created", "", 1)
+		synctest.Wait()
+		yieldApprovalRun(t, f, a)
+		f.clock.Advance(20 * time.Millisecond)
+		b := f.submit(t.Context(), `try { await `+approvalCall+`; } catch(e) { return e; }`)
+		bID := f.trace.until(t, "approval_countdown_created", "", 2)
+		synctest.Wait()
+		checkApprovalEnvelope(t, yieldApprovalRun(t, f, b), 10, 10, 80)
+
+		f.clock.Advance(60 * time.Millisecond)
+		f.trace.until(t, "wall_rearmed", aID, 1)
+		checkApprovalEnvelope(t, f.lookup(t, bID, 0, false, "running", ""), 70, 70, 80)
+		f.clock.Advance(30 * time.Millisecond)
+		f.trace.until(t, "wall_rearmed", bID, 1)
+		bExec := approvalLiveExecution(t, f.mode, bID)
+		synctest.Wait()
+		checkApprovalCounts(t, bExec, 0, 0, 1)
+		checkApprovalEnvelope(t, f.lookup(t, aID, 0, false, "running", ""), 130, 100, 50)
+		checkApprovalEnvelope(t, f.lookup(t, bID, 0, false, "running", ""), 100, 100, 80)
+		release()
+		f.trace.until(t, "terminal_published", bID, 1)
+		got := f.lookup(t, bID, 0, false, "completed", "")
+		checkApprovalEnvelope(t, got, 100, 100, 80)
+		var denied Failure
+		if json.Unmarshal(got.Result, &denied) != nil || denied.Kind != FailureDenied ||
+			!strings.Contains(denied.Message, "auto-denied") || prompts.Load() != 1 {
+			t.Fatalf("queued run result=%s, total prompts=%d", got.Result, prompts.Load())
+		}
+	})
+}
+
+func TestConcurrentExecutionCreditIsolation(t *testing.T) {
+	var gate <-chan struct{}
+	f := connectBackgroundTest(t, approvalTestSource(t, &applyTagTool{}), Config{
+		MaxLiveRuns: 2, WallClock: 200 * time.Millisecond, YieldAfter: 10 * time.Millisecond,
+	}, WithApproval(func(tool.ToolInfo, json.RawMessage) bool { <-gate; return true }))
+	var release func()
+	gate, release = testGate(t)
+	a := f.submit(t.Context(), `await `+approvalCall+`;`+approvalPark)
+	aID := f.trace.until(t, "wall_window_opened", "", 1)
+	checkApprovalEnvelope(t, yieldApprovalRun(t, f, a), 10, 10, 200)
+
+	f.clock.Advance(500 * time.Millisecond)
+	b := f.submit(t.Context(), `for (;;) {}`)
+	bID := f.trace.until(t, "observation_registered", "", 2)
+	checkApprovalEnvelope(t, yieldApprovalRun(t, f, b), 10, 0, 190)
+	f.clock.Advance(190 * time.Millisecond)
+	f.trace.until(t, "terminal_published", bID, 1)
+	checkApprovalEnvelope(t, f.lookup(t, bID, 0, false, "failed", "timeout"), 200, 0, 0)
+	checkApprovalEnvelope(t, f.lookup(t, aID, 0, false, "running", ""), 710, 710, 200)
+	release()
+}
+
+func TestBackgroundTimeoutAfterAutoDenialWhileOwnerLingers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var holdOwner, holdCallback <-chan struct{}
+		reserved := make(chan CallReply, 1)
+		ex := backgroundExecutor{NewGojaExecutor(), func(_ context.Context, req RunRequest) (RunOutcome, error) {
+			if _, failure := req.Host.Submit("applyTag", json.RawMessage(`{}`)); failure != nil {
+				return RunOutcome{}, failure
+			}
+			if reply, ok := req.Host.Reserve(); ok {
+				req.Host.FinishDelivery(reply.CallID)
+				reserved <- reply
+			}
+			<-holdOwner
+			return RunOutcome{}, nil
+		}}
+		f := connectBackgroundTest(t, approvalTestSource(t, &applyTagTool{}), Config{
+			WallClock: 80 * time.Millisecond, YieldAfter: 10 * time.Millisecond, ApprovalWaitTimeout: 100 * time.Millisecond,
+			VMExitTimeout: 20 * time.Millisecond, HostDrainTimeout: 20 * time.Millisecond,
+		}, WithExecutor(ex), WithApproval(func(tool.ToolInfo, json.RawMessage) bool { <-holdCallback; return true }))
+		var releaseOwner, releaseCallback func()
+		holdOwner, releaseOwner = testGate(t)
+		holdCallback, releaseCallback = testGate(t)
+		initial := f.submit(t.Context(), "custom executor")
+		id := f.trace.until(t, "approval_countdown_created", "", 1)
+		e := approvalLiveExecution(t, f.mode, id)
+		synctest.Wait()
+		yieldApprovalRun(t, f, initial)
+		f.clock.Advance(90 * time.Millisecond)
+		if got := receive(t, reserved); got.Failure == nil || got.Failure.Kind != FailureDenied {
+			t.Fatalf("want auto-denial before wall timeout: %+v", got)
+		}
+		checkApprovalCounts(t, e, 0, 0, 1)
+		f.clock.Advance(79 * time.Millisecond)
+		checkApprovalEnvelope(t, f.lookup(t, id, 0, false, "running", ""), 179, 100, 1)
+		f.clock.Advance(time.Millisecond)
+		f.trace.until(t, "drain_bound_timer_created", id, 1)
+		synctest.Wait()
+		f.clock.Advance(20 * time.Millisecond)
+		f.trace.until(t, "terminal_published", id, 1)
+		f.trace.until(t, "wall_driver_exited", id, 1)
+		f.trace.until(t, "countdown_driver_exited", id, 1)
+		got := f.lookup(t, id, 0, false, "failed", "timeout")
+		checkApprovalEnvelope(t, got, 200, 100, 0)
+		if got.Cleanup == nil || got.Cleanup.Complete || got.Cleanup.VMExited || got.Cleanup.Host != 1 {
+			t.Fatalf("timeout must retain unjoined VM and callback: %+v", got.Cleanup)
+		}
+		if n, _ := f.trace.count("before_supervisor_exit", id); n != 0 {
+			t.Fatal("supervisor exited before its owner")
+		}
+		releaseOwner()
+		releaseCallback()
+		f.trace.until(t, "before_supervisor_exit", id, 1)
+		f.trace.until(t, "live_done", id, 1)
+		checkApprovalCounts(t, e, 0, 0, 0)
+	})
+}
 
 func TestBackgroundOwnershipAndWallClock(t *testing.T) {
 	for _, tc := range []struct {

@@ -113,7 +113,7 @@ func (m *CodeMode) observe(ctx context.Context, r *runRecord, pinned pinnedResul
 			r.delivered = true
 		}
 		removed := delivered && m.reclaimLocked(r)
-		m.emitObservationLocked(r, note, first)
+		m.emitObservationLocked(r, note, first, s.env.ApprovalWait)
 		r.mu.Unlock()
 		m.liveMu.Unlock()
 		if transferred {
@@ -139,12 +139,13 @@ func (r *runRecord) cancelFirstLocked() {
 	}
 }
 
-func (m *CodeMode) emitObservationLocked(r *runRecord, note string, first bool) {
+func (m *CodeMode) emitObservationLocked(r *runRecord, note string, first bool, approvalWaitMS int64) {
 	if note != "" {
 		m.emit(CallEvent{ExecID: r.id, Generation: r.generation, State: CallObservationReturned, Note: note})
 	}
 	if first {
-		m.emit(CallEvent{ExecID: r.id, Generation: r.generation, State: CallResponseReturned})
+		m.emit(CallEvent{ExecID: r.id, Generation: r.generation, State: CallResponseReturned,
+			Note: approvalWaitNote(time.Duration(approvalWaitMS) * time.Millisecond)})
 	}
 }
 
@@ -156,12 +157,20 @@ func (m *CodeMode) commitCancelledObservation(r *runRecord) (*tool.ToolResult, e
 }
 
 func (m *CodeMode) snapshotObservationLocked(r *runRecord, now time.Time, pinned pinnedResult) observationSnapshot {
+	elapsed := now.Sub(r.started)
+	wait := r.approvalWait
+	remaining := max(0, m.cfg.wallClock-(elapsed-wait))
+	if !r.published {
+		wait = r.execution.approvalWaitLocked(now)
+		remaining = r.execution.wallRemainingLocked(now)
+	}
 	s := observationSnapshot{
 		env: observationEnvelope{
 			Status: "running", RunID: r.id, Generation: r.generation,
-			Elapsed:   now.Sub(r.started).Milliseconds(),
-			Remaining: max(0, r.started.Add(m.cfg.wallClock).Sub(now).Milliseconds()),
-			From:      r.cursor, To: r.cursor, Next: m.bg.wait.name,
+			Elapsed:      elapsed.Milliseconds(),
+			ApprovalWait: wait.Milliseconds(),
+			Remaining:    remaining.Milliseconds(),
+			From:         r.cursor, To: r.cursor, Next: m.bg.wait.name,
 		},
 		version: r.version, pinned: pinned,
 	}

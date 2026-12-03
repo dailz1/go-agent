@@ -16,6 +16,8 @@ codemode 把三笔账一起省：模型只看到一个 `run_code` 工具，写�
    后台工具面（2026-11-30 增补，issue #35）。宿主显式调用 `WithBackground(lifetimeCtx)` 才同时注册 `run_code` 和无需审批的 `wait_code`；后者可用 `WithWaitToolName` 独立改名。每份新脚本仍遵守原外层审批，wait 只观察或停止同一次执行，嵌套敏感调用仍逐次审批。两个 wrapper 都禁止从脚本内调用。Refresh 只替换提交 wrapper，等待仍按 handle 查询原代执行。
 2. **审批粒度（D10）**：双层。整段代码由内核循环批一次（`RequiresApproval=true`）；代码内每个敏感工具逐个审批，读当次调用 live 句柄的元数据，嵌套审批串行。依据是内核既有逐工具 fail-closed 契约——卫星若不保留它，等于造了一条绕过内核策略的新路。Microsoft 的捆绑审批是行业主流简化项，已知取舍。
 3. **超时语义（C）**：有界等待。三个独立时钟（60s 总执行 / 1s 等 VM 退出 / 5s 等宿主排水）；到点返回软错误并如实标注清理状态，未退出的工作继续归 CodeMode 监督、占住 MaxLiveRuns 槽位，Close 等真实退出。
+
+   2026-11-30 增补（issue #36）：墙钟按积分计费。每个嵌套调用的 approving 阶段——从 CallApproving 发出到该调用审批结算，含审批槽排队与回调执行——不消耗墙钟，窗口时长累计进 approval wait，deadline 为接纳时刻 + WallClock + 累计 approval wait；前台 timer 在审批结算的同一短锁内重挂，超时注册仍受首个终因优先约束。外层 blob 审批发生在 Execute 之前，维持在预算外。审批等待使响应时长失去墙钟上界，配套每个 approving 阶段一段 ApprovalWaitTimeout 倒计时（默认 2 分钟），到点该调用按 denied 结算并标注 auto-denied；被放弃的回调继续占用 worker 与审批槽直至真实返回，其迟到裁决只作诊断。
 4. **晚到硬错误（D12）**：首个终因优先。终止原因在同一短锁内首次登记选定；之后到达的一切硬错误只记诊断，包括响应尚未返回的排水窗口。理由是停止、清理、响应共享一个稳定原因。
 5. **投影（D11）**：Data 只给脚本；模型只拿 `return` 终值加显式挑选的图片；外层 `Data` 恒为 nil；没有"全部中间结果兜底透传"的开关。
 
@@ -27,7 +29,7 @@ codemode 把三笔账一起省：模型只看到一个 `run_code` 工具，写�
 
 **执行器协议（executor.go）**：`Executor` 三方法接口（Profile / RenderAPI / Run），语言无关；下游可换 Starlark、子进程等后端，v1 只交付并维护 goja 实现。`Host` 接口三个方法——Submit（准入或立即拒绝）、Reserve（owner 阻塞取下一个已预留投递的完成）、FinishDelivery——把"排队不等于获准投递"写进契约。
 
-**Host 桥（bridge.go）**：执行记录持有准入门、投递门、计数器（callsSubmitted / pendingCalls / deliveriesInFlight / hostOutstanding）、宿主 worker 池、审批槽、图片表和 stdout 预算。`e.mu` 是停止转换与投递预留共享的短临界区，绝不在持锁状态下执行用户代码、工具调用或 resolver 入口。
+**Host 桥（bridge.go）**：执行记录持有准入门、投递门、计数器（callsSubmitted / pendingCalls / deliveriesInFlight / hostOutstanding）、宿主 worker 池、审批槽、图片表和 stdout 预算。`e.mu` 是停止转换与投递预留共享的短临界区，绝不在持锁状态下执行用户代码、工具调用或 resolver 入口。墙钟按 §2-C 的积分在审批结算点于同一短锁内重挂，墙钟驱动 goroutine 把当前 timer 的到期换算成首因注册与稳定唤醒（D1c 采纳时另有倒计时驱动）。
 
 **goja 适配器（goja.go）**：单 owner 循环。创建 VM 后、运行任何代码前注册非阻塞 Interrupt 并禁用所有解析入口的 source maps（否则 goja 解析器会按 sourceMappingURL 读文件）；用提前保存的原始 `Promise.prototype.then` 安装宿主 continuation；每完成一次预留投递就重入 runtime 让 promise jobs 跑到静止（`Runtime.leave()` 在顶层返回时清空 jobQueue）；终值用增量编码器在 OutputBytes 预算内逐项写出，超预算置 ValueOmitted，不构造整串再截断。
 
@@ -35,7 +37,7 @@ codemode 把三笔账一起省：模型只看到一个 `run_code` 工具，写�
 
 ### 后台观察与结果保存（2026-11-30 增补，issue #35）
 
-`YieldAfter` 默认 10 秒，只限制单次观察，不保证整轮返回时间。`WallClock` 从接纳起限制整次执行（默认 60 秒），yield、wait 和无人等待的时间都计入，wait 不续期。首次 yield 提交时，同一短锁将取消权从提交 caller 转交给宿主的 `lifetimeCtx`；转交前 caller 取消会停止执行，转交后只保留其来源 values，宿主须保证 values 与审批回调可以跨轮次使用。后续 wait 的取消只结束该次观察，不推进 stdout cursor，也不停止执行。
+`YieldAfter` 默认 10 秒，只限制单次观察，不保证整轮返回时间。`WallClock` 从接纳起限制整次执行（默认 60 秒），yield、wait 和无人等待的时间都计入，wait 不续期；嵌套审批的 approving 阶段按 §2-C 的积分豁免，deadline 与前台共用同一累计变量，`remaining_ms` 恒为 max(0, WallClock − (elapsed_ms − approval_wait_ms))，`approval_wait_ms` 单独随 envelope 上报并在终局发布时冻结。首次 yield 提交时，同一短锁将取消权从提交 caller 转交给宿主的 `lifetimeCtx`；转交前 caller 取消会停止执行，转交后只保留其来源 values，宿主须保证 values 与审批回调可以跨轮次使用。后续 wait 的取消只结束该次观察，不推进 stdout cursor，也不停止执行。
 
 普通 wait 接受 `run_id`、可选整数 `wait_ms`（0 到 `YieldAfter` 的毫秒数）及可选 `terminate`。一次执行只允许一个普通观察；合法 terminate 绕开观察槽、立即返回控制 metadata，重复停止不再触发 Interrupt。首次停止唤醒已有观察，观察提交时按最新停止或终局状态返回。stdout 按 UTF-8 字节偏移增量交付，仅在回复提交时推进；所有预算以执行为单位累计。
 
@@ -55,7 +57,7 @@ codemode 把三笔账一起省：模型只看到一个 `run_code` 工具，写�
 1. worker 从队列取出任务；停止先到则该调用 `cancelled_before_start`，不计副作用。
 2. `source.Get(name)` 一次固定句柄 t；同一 t 上读一次 Info 并拷贝元数据。
 3. 校验 info.Name 与请求名一致；把当次 Parameters 规范编码与 generation 指纹比较，不一致返回 `catalog_stale` 软错不执行。RequiresApproval 从 live Info 读，从不读 generation 缓存——权限变更即时生效。
-4. fail-closed 审批：无回调即拒绝；回调拿副本，改参无效；panic 归宿主集成硬错误。
+4. fail-closed 审批：无回调即拒绝；回调拿副本，改参无效；panic 归宿主集成硬错误。嵌套审批的等待按 §2-C 积分豁免墙钟；积分分不清真人决策与慢速自动策略，慢策略的延迟会成为脚本的免费时间，上界为 MaxCalls 次等待之和，宿主通过 approval_wait_ms 观测识别。
 5. 短锁内检查停止门并登记 started（启动执行的线性化点）；解锁后执行已授权的旧 t。批准期间发生的 Replace 仍执行被批准的旧句柄，下一次调用才解析到新句柄。
 
 ## 5. 投递预留协议（D13 + delta R1）

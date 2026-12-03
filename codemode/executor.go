@@ -257,8 +257,8 @@ type RunOutcome struct {
 // Limits carries the per-execution budgets resolved from Config. The
 // bridge resolves defaults before Run; a resolved value is always positive
 // (GuestSteps/GuestMemoryBytes are Config-level capability checks and never
-// appear here). WallClock starts at runCodeTool.Execute — the outer Agent
-// approval happens before Execute and is outside this budget.
+// appear here). WallClock starts at admission and credits nested approval
+// waits. Outer Agent approval happens before Execute, outside this budget.
 type Limits struct {
 	WallClock          time.Duration
 	VMExitTimeout      time.Duration

@@ -48,6 +48,7 @@ type observationEnvelope struct {
 	RunID              string          `json:"run_id"`
 	Generation         string          `json:"generation"`
 	Elapsed            int64           `json:"elapsed_ms"`
+	ApprovalWait       int64           `json:"approval_wait_ms"`
 	Remaining          int64           `json:"remaining_ms"`
 	Stdout             string          `json:"stdout"`
 	From               int             `json:"stdout_from"`

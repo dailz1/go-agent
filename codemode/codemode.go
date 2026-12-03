@@ -66,6 +66,7 @@ type CallEvent struct {
 // conclusions.
 const (
 	DefaultWallClock             = 60 * time.Second
+	DefaultApprovalWaitTimeout   = 2 * time.Minute
 	DefaultVMExitTimeout         = 1 * time.Second
 	DefaultHostDrainTimeout      = 5 * time.Second
 	DefaultMaxLiveRuns           = 2
@@ -99,49 +100,52 @@ var toolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // gates: setting them on a backend whose Profile does not declare the
 // corresponding domain is a hard error, never a silent no-op.
 type Config struct {
-	WallClock          time.Duration
-	YieldAfter         time.Duration
-	ResultRetention    time.Duration
-	MaxRunRecords      int
-	VMExitTimeout      time.Duration
-	HostDrainTimeout   time.Duration
-	MaxLiveRuns        int
-	MaxCalls           int
-	MaxHostConcurrency int
-	SourceBytes        int
-	ArgsBytes          int
-	HostResultBytes    int
-	HostDataBytes      int
-	MaxImages          int
-	StdoutBytes        int
-	OutputBytes        int
-	ProjectionDepth    int
-	ProjectionElements int
-	DescriptionBudget  int
-	GuestSteps         uint64
-	GuestMemoryBytes   uint64
+	WallClock time.Duration
+	// ApprovalWaitTimeout bounds each nested approval, including slot queueing.
+	ApprovalWaitTimeout time.Duration
+	YieldAfter          time.Duration
+	ResultRetention     time.Duration
+	MaxRunRecords       int
+	VMExitTimeout       time.Duration
+	HostDrainTimeout    time.Duration
+	MaxLiveRuns         int
+	MaxCalls            int
+	MaxHostConcurrency  int
+	SourceBytes         int
+	ArgsBytes           int
+	HostResultBytes     int
+	HostDataBytes       int
+	MaxImages           int
+	StdoutBytes         int
+	OutputBytes         int
+	ProjectionDepth     int
+	ProjectionElements  int
+	DescriptionBudget   int
+	GuestSteps          uint64
+	GuestMemoryBytes    uint64
 }
 
 // resolvedConfig is a validated Config with defaults applied.
 type resolvedConfig struct {
-	wallClock          time.Duration
-	vmExitTimeout      time.Duration
-	hostDrainTimeout   time.Duration
-	maxLiveRuns        int
-	maxCalls           int
-	maxHostConcurrency int
-	sourceBytes        int
-	argsBytes          int
-	hostResultBytes    int
-	hostDataBytes      int
-	maxImages          int
-	stdoutBytes        int
-	outputBytes        int
-	projectionDepth    int
-	projectionElements int
-	descriptionBudget  int
-	guestSteps         uint64
-	guestMemoryBytes   uint64
+	wallClock           time.Duration
+	approvalWaitTimeout time.Duration
+	vmExitTimeout       time.Duration
+	hostDrainTimeout    time.Duration
+	maxLiveRuns         int
+	maxCalls            int
+	maxHostConcurrency  int
+	sourceBytes         int
+	argsBytes           int
+	hostResultBytes     int
+	hostDataBytes       int
+	maxImages           int
+	stdoutBytes         int
+	outputBytes         int
+	projectionDepth     int
+	projectionElements  int
+	descriptionBudget   int
+	guestSteps          uint64
+	guestMemoryBytes    uint64
 }
 
 type option struct {
@@ -264,6 +268,9 @@ func resolveConfig(cfg Config) (resolvedConfig, error) {
 	var r resolvedConfig
 	var err error
 	if r.wallClock, err = dur(cfg.WallClock, DefaultWallClock, "wall clock"); err != nil {
+		return r, err
+	}
+	if r.approvalWaitTimeout, err = dur(cfg.ApprovalWaitTimeout, DefaultApprovalWaitTimeout, "approval wait timeout"); err != nil {
 		return r, err
 	}
 	if r.vmExitTimeout, err = dur(cfg.VMExitTimeout, DefaultVMExitTimeout, "vm exit timeout"); err != nil {
