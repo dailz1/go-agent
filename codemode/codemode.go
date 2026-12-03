@@ -36,6 +36,7 @@ const (
 	CallDenied               CallState = "denied"
 	CallNotFound             CallState = "not_found"
 	CallCatalogStale         CallState = "catalog_stale"
+	CallRefreshFailed        CallState = "refresh_failed"
 	CallCancelledBeforeStart CallState = "cancelled_before_start"
 	CallStopping             CallState = "stopping"
 	CallResponseReturned     CallState = "response_returned"
@@ -51,6 +52,9 @@ const (
 // CallEvent is one observer notification. CallID is 0 for execution-level
 // events (stopping, response_returned, cleanup_complete). Duration is set
 // only on late events; Note carries bounded diagnostic text.
+// Instance-level events (refresh_failed) have empty ExecID and Generation,
+// CallID 0, and Tool set to the configured run_code name. Hosts must not
+// correlate these events with a triggering execution.
 type CallEvent struct {
 	Seq        uint64
 	ExecID     string
@@ -159,6 +163,7 @@ type option struct {
 	lifetime    context.Context
 	waitName    string
 	waitNamed   bool
+	autoRefresh bool
 }
 
 // Option configures Connect. Options are validated where noted; failures
@@ -214,6 +219,12 @@ func WithWaitToolName(name string) Option {
 // WithCallObserver installs the metadata observer (see CallObserver).
 func WithCallObserver(fn CallObserver) Option {
 	return func(o *option) { o.observer = fn }
+}
+
+// WithAutoRefresh enables best-effort catalog refresh after catalog_stale.
+// It does not retry or rebind the execution that observed the drift.
+func WithAutoRefresh() Option {
+	return func(o *option) { o.autoRefresh = true }
 }
 
 // WithExecutor replaces the default goja backend. The executor must honor
@@ -339,6 +350,22 @@ type generation struct {
 	profile     ExecutorProfile
 }
 
+const autoRefreshWindow = 500 * time.Millisecond
+
+type autoRefreshState struct {
+	request chan struct{}
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func newAutoRefreshState() *autoRefreshState {
+	return &autoRefreshState{
+		request: make(chan struct{}, 1),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+}
+
 // CodeMode owns the run_code lifecycle over one pair of registries.
 type CodeMode struct {
 	source   *tool.Registry
@@ -348,6 +375,8 @@ type CodeMode struct {
 	name     string
 	runtime  hostRuntime
 	bg       *backgroundState
+
+	autoRefresh *autoRefreshState
 
 	approval              ApprovalFunc
 	outerApprovalRequired bool
@@ -468,10 +497,14 @@ func connectWithRuntime(_ context.Context, source, exposed *tool.Registry, cfg C
 			return nil, fmt.Errorf("codemode tool %q already registered", bg.wait.name)
 		}
 	}
+	if opt.autoRefresh {
+		m.autoRefresh = newAutoRefreshState()
+	}
 	if err := exposed.Register(wrapper); err != nil {
 		return nil, fmt.Errorf("register %s: %w", m.name, err)
 	}
 	if bg != nil {
+		m.reach("before_wait_register", "")
 		if err := exposed.Register(bg.wait); err != nil {
 			m.unregisterOwned(m.name, wrapper)
 			return nil, fmt.Errorf("register %s: %w", bg.wait.name, err)
@@ -481,6 +514,10 @@ func connectWithRuntime(_ context.Context, source, exposed *tool.Registry, cfg C
 	m.owned = wrapper
 	m.obsWG.Add(1)
 	go m.observeLoop()
+	if a := m.autoRefresh; a != nil {
+		m.reach("before_auto_refresh_start", "")
+		go m.autoRefreshLoop(a)
+	}
 	return m, nil
 }
 
@@ -562,10 +599,21 @@ func (m *CodeMode) assembleDescription(version string, p ExecutorProfile, docs A
 		total += utf8.RuneCountInString(m.bg.wait.description)
 	}
 	if total > m.cfg.descriptionBudget {
-		return "", fmt.Errorf("codemode description needs %d runes, over the %d-rune budget (WithToolFilter or a larger DescriptionBudget required)",
-			total, m.cfg.descriptionBudget)
+		return "", &descriptionBudgetError{needed: total, limit: m.cfg.descriptionBudget}
 	}
 	return out, nil
+}
+
+type descriptionBudgetError struct {
+	needed int
+	limit  int
+}
+
+func (e *descriptionBudgetError) Error() string {
+	return fmt.Sprintf(
+		"codemode description needs %d runes, over the %d-rune budget (WithToolFilter or a larger DescriptionBudget required)",
+		e.needed, e.limit,
+	)
 }
 
 // Name returns the outer tool name this instance owns.
@@ -590,33 +638,107 @@ func (m *CodeMode) CatalogVersion() string {
 // still own the wrapper name, then Replace — the single publication point.
 // Executions started on g1 keep g1's allow-set and declarations.
 func (m *CodeMode) Refresh() error {
+	_, err := m.refresh()
+	return err
+}
+
+func (m *CodeMode) refresh() (string, error) {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	if m.closed.Load() {
-		return fmt.Errorf("codemode is closed")
+		return "codemode is closed", fmt.Errorf("codemode is closed")
 	}
 	old := m.owned
 	gen, err := m.buildGeneration()
 	if err != nil {
-		return err
+		if _, ok := err.(*descriptionBudgetError); ok {
+			return "catalog exceeds DescriptionBudget", err
+		}
+		return "catalog build failed", err
 	}
 	wrapper := &runCodeTool{mode: m, gen: gen}
 	current, ok := m.exposed.Get(m.name)
 	if !ok || current != tool.Tool(old) {
-		return fmt.Errorf("codemode ownership lost for %q (replaced or removed externally)", m.name)
+		return "wrapper ownership lost before Replace",
+			fmt.Errorf("codemode ownership lost for %q (replaced or removed externally)", m.name)
 	}
+	m.reach("before_refresh_replace", "")
 	if err := m.exposed.Replace(wrapper); err != nil {
-		return fmt.Errorf("replace %s: %w", m.name, err)
+		return "wrapper Replace failed", fmt.Errorf("replace %s: %w", m.name, err)
 	}
+	m.reach("after_refresh_replace_before_get", "")
 	// Post-publication verification: the registry has no CAS, so a concurrent
 	// external Replace after ours is possible; hosts must serialize Refresh
 	// with external mutations (documented contract). The re-check shrinks the
 	// detection window to immediately after publication.
 	if current, ok := m.exposed.Get(m.name); !ok || current != tool.Tool(wrapper) {
-		return fmt.Errorf("codemode ownership lost for %q immediately after Replace (replaced or removed externally)", m.name)
+		return "wrapper ownership lost after Replace",
+			fmt.Errorf("codemode ownership lost for %q immediately after Replace (replaced or removed externally)", m.name)
 	}
 	m.owned = wrapper
-	return nil
+	return "", nil
+}
+
+func (m *CodeMode) notifyAutoRefresh() {
+	a := m.autoRefresh
+	if a == nil || m.closed.Load() {
+		return
+	}
+	m.reach("before_auto_refresh_notify_send", "")
+	select {
+	case a.request <- struct{}{}:
+	default:
+	}
+}
+
+func (m *CodeMode) autoRefreshLoop(a *autoRefreshState) {
+	defer close(a.done)
+	for {
+		select {
+		case <-a.stop:
+			return
+		case <-a.request:
+		}
+		if m.closed.Load() {
+			return
+		}
+
+		timer := m.timer(autoRefreshWindow, "auto_refresh_timer_created", "")
+		select {
+		case <-a.stop:
+			timer.Stop()
+			return
+		case <-timer.C():
+		}
+		if m.closed.Load() {
+			return
+		}
+
+		// Merge at most one token pending when expiry is handled.
+		select {
+		case <-a.request:
+		default:
+		}
+		m.reach("before_auto_refresh", "")
+		m.runAutoRefresh()
+		m.reach("after_auto_refresh_attempt", "")
+	}
+}
+
+func (m *CodeMode) runAutoRefresh() {
+	defer func() {
+		if recover() != nil {
+			m.emitRefreshFailed("catalog refresh panicked")
+		}
+	}()
+	note, err := m.refresh()
+	if err != nil {
+		m.emitRefreshFailed(note)
+	}
+}
+
+func (m *CodeMode) emitRefreshFailed(note string) {
+	m.emit(CallEvent{Tool: m.name, State: CallRefreshFailed, Note: note})
 }
 
 // Snapshot reports executions still under supervision and observer drops.
@@ -680,6 +802,10 @@ func (m *CodeMode) Close() {
 		m.closed.Store(true)
 		m.admissionMu.Unlock()
 		wrapper := m.owned
+		a := m.autoRefresh
+		if a != nil {
+			close(a.stop)
+		}
 		m.lifecycleMu.Unlock()
 		m.reach("close_gate_closed", "")
 
@@ -706,6 +832,10 @@ func (m *CodeMode) Close() {
 			m.unregisterOwned(m.bg.wait.name, m.bg.wait)
 		}
 
+		if a != nil {
+			<-a.done
+			m.reach("auto_refresh_joined", "")
+		}
 		m.unregisterOwned(m.name, wrapper)
 		// After lifeWG the supervision paths are done emitting; exclude any
 		// straggler send before closing so no emit can hit a closed channel.

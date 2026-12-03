@@ -14,6 +14,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/dailz1/go-agent/agent"
 	"github.com/dailz1/go-agent/agenttest"
@@ -79,11 +82,20 @@ func main() {
 		log.Fatalf("register applyTag: %v", err)
 	}
 	model := tool.NewRegistry()
+	stale := make(chan struct{}, 1)
 
 	mode, err := codemode.Connect(context.Background(), source, model, codemode.Config{},
 		codemode.WithApproval(func(info tool.ToolInfo, _ json.RawMessage) bool {
 			fmt.Printf("[approval] nested call approved: %s\n", info.Name)
 			return true
+		}),
+		codemode.WithCallObserver(func(event codemode.CallEvent) {
+			if event.State == codemode.CallCatalogStale {
+				select {
+				case stale <- struct{}{}:
+				default:
+				}
+			}
 		}),
 	)
 	if err != nil {
@@ -161,4 +173,95 @@ return summary;`,
 	fmt.Printf("[history] final message: %s\n", final)
 	fmt.Printf("[effects] applyTag side effects: %v\n", apply.approved)
 	fmt.Println("[expected] P1/needs-triage present, P2/needs-triage absent (P2 has no open issues)")
+	demoReconciliation(mode, source, model, stale)
+}
+
+type listIssuesByKey struct{ calls atomic.Int32 }
+
+func (*listIssuesByKey) Info() tool.ToolInfo {
+	info := (&listIssuesTool{}).Info()
+	delete(info.Parameters.Properties, "projectId")
+	info.Parameters.Properties["projectKey"] = tool.Property{Type: "string"}
+	info.Parameters.Required = []string{"projectKey"}
+	return info
+}
+
+func (t *listIssuesByKey) Execute(_ context.Context, args json.RawMessage) (*tool.ToolResult, error) {
+	t.calls.Add(1)
+	var in struct {
+		ProjectKey string `json:"projectKey"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil || in.ProjectKey == "" {
+		return tool.NewErrorResult("expected projectKey"), nil
+	}
+	return tool.NewDataResult("found issues", map[string]string{"projectKey": in.ProjectKey})
+}
+
+func demoReconciliation(mode *codemode.CodeMode, source, model *tool.Registry, stale <-chan struct{}) {
+	lookup := func() tool.Tool {
+		wrapper, ok := model.Get(mode.Name())
+		if !ok {
+			log.Fatalf("missing model tool %s", mode.Name())
+		}
+		return wrapper
+	}
+	args := func(code, version string) json.RawMessage {
+		raw, _ := json.Marshal(map[string]string{"code": code, "catalog_version": version})
+		return raw
+	}
+	execute := func(wrapper tool.Tool, raw json.RawMessage) *tool.ToolResult {
+		result, err := wrapper.Execute(context.Background(), raw)
+		if err != nil {
+			log.Fatalf("execute run_code: %v", err)
+		}
+		return result
+	}
+
+	// 1. Save the old advertisement, then change the source schema.
+	old := lookup()
+	oldDescription, oldVersion := old.Info().Description, mode.CatalogVersion()
+	if !strings.Contains(oldDescription, "projectId") {
+		log.Fatal("old description did not advertise projectId")
+	}
+	updated := &listIssuesByKey{}
+	if err := source.Replace(updated); err != nil {
+		log.Fatalf("replace listIssues: %v", err)
+	}
+	fmt.Printf("[drift] listIssues changed from projectId to projectKey; advertised catalog is %s\n", oldVersion)
+
+	// 2. Use the old wrapper directly; this demo does not exercise outer approval.
+	oldArgs := args(`try { await tools["listIssues"]({projectId:"P1"}); return "ran"; }
+catch (e) { return e.kind; }`, oldVersion)
+	rejected := execute(old, oldArgs)
+	if rejected.IsError() || rejected.Content != "catalog_stale" || updated.calls.Load() != 0 {
+		log.Fatalf("unexpected stale result: %+v; calls=%d", rejected, updated.calls.Load())
+	}
+	fmt.Println("[reject] script caught catalog_stale; new tool did not execute")
+
+	// 3. The observer only signals; the host owns the refresh and re-fetch.
+	select {
+	case <-stale:
+	case <-time.After(5 * time.Second):
+		log.Fatal("timed out waiting for CallCatalogStale")
+	}
+	if err := mode.Refresh(); err != nil {
+		log.Fatalf("refresh catalog: %v", err)
+	}
+	current, version := lookup(), mode.CatalogVersion()
+	if current == old || version == oldVersion || !strings.Contains(current.Info().Description, "projectKey") {
+		log.Fatal("new advertisement did not publish projectKey")
+	}
+	fmt.Printf("[refresh] host re-fetched run_code: %s advertises projectKey\n", version)
+
+	// 4. The new wrapper rejects the old submission; rewrite from its description.
+	entry := execute(current, oldArgs)
+	if !entry.IsError() || !strings.Contains(entry.Content, "re-read the run_code description") || updated.calls.Load() != 0 {
+		log.Fatalf("unexpected entry result: %+v; calls=%d", entry, updated.calls.Load())
+	}
+	fmt.Printf("[entry-rejection] %s\n", entry.Content)
+	healed := execute(current, args(`return (await tools["listIssues"]({projectKey:"P1"})).value.projectKey;`, version))
+	if healed.IsError() || healed.Content != "P1" || updated.calls.Load() != 1 {
+		log.Fatalf("unexpected healed result: %+v; calls=%d", healed, updated.calls.Load())
+	}
+	fmt.Printf("[heal] rewritten script returned %s; new tool executed exactly once\n", healed.Content)
 }

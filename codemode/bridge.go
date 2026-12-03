@@ -664,6 +664,9 @@ func (e *execution) rejectJob(job hostJob, failure *Failure) {
 	e.mu.Unlock()
 	e.dropOrInbox(completion{callID: job.callID, failure: failure})
 	e.mode.emit(CallEvent{ExecID: e.id, Generation: e.gen.version, CallID: job.callID, Tool: job.name, State: stateFor(failure.Kind)})
+	if failure.Kind == FailureCatalogStale {
+		e.mode.notifyAutoRefresh()
+	}
 }
 
 func (e *execution) cancelBeforeStart(job hostJob) {

@@ -4,6 +4,8 @@
 
 ## Wiring
 
+Call `Refresh` after a known catalog change or when your observer sees `CallCatalogStale`; `WithAutoRefresh()` opts into best-effort refresh after that rejection, and neither path retries or changes the in-flight execution.
+
 `Connect(ctx, source, exposed, Config, opts...)` builds the first catalog generation from `source` (the business tools), registers one `run_code` wrapper into `exposed` (the model-facing registry; `source == exposed` is rejected), and returns the lifecycle owner. The agent is built on `exposed`; the model sees exactly one tool. `WithToolFilter` narrows the exposed subset; `Refresh` rebuilds the generation after the source changed (in-flight wrappers keep their generation); `Close` drains live runs. Nothing is registered when `Connect` fails.
 
 Approval is two-layer: the outer `run_code` call is approved once by the kernel loop (`RequiresApproval`), and every nested call to an approval-requiring tool is approved again from the live tool's metadata, serially; a tool without an approval callback is rejected (never implicitly approved). Nested approvals read the live `Info`, so permission changes take effect on the next call.

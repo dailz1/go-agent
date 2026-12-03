@@ -87,3 +87,19 @@ codemode 包内白盒测试覆盖：schema 渲染全规则表（D8）与退化�
 ## 9. 与内核的边界
 
 satellite 只通过公开 API 触达内核：Registry 的 Get/List/Replace/Unregister、Tool 接口、agent 的 WithApprovalFn/WithDynamicTools。私有 registryEntry.paramsJSON 不可达也不需要——指纹来自公开 List 的深拷贝 marshal。未伪造内核 ToolCallEvent/ToolResultEvent 或 call ID；卫星观察事件带自己的 ExecID/CallID/EventSeq。若未来要求共享内核执行入口、原生父子身份或独立于模型历史的持久审计，那是需要另行裁决的内核 seam，本版明确不做。harness 不接线；内核闭包禁第三方依赖不受影响。
+
+## 10. 目录漂移与宿主调和
+
+宿主已知目录有变更时，先通过 registry 操作提交新 schema，再显式调用 `Refresh` 发布新 generation。若观察者收到 `CallCatalogStale`，可通知宿主串行调用 `Refresh`，由宿主检查并记录刷新错误。观察事件可能丢失，新增、删除或只改描述也未必产生该信号，已知变更仍须主动刷新。
+
+新 wrapper 会在脚本启动前拒绝旧 `catalog_version`，这次提交可按提示重读 `run_code` 描述后安全重交。若脚本收到嵌套 `catalog_stale`，桥接只拒绝该笔业务调用，同一脚本中更早或并行的调用可能已有写入。`Refresh` 不回滚任何副作用，宿主须先核对并处理已有写入，再决定是否重放原脚本。后来一次入口拒绝也不免除对更早执行的核对。
+
+默认 Agent Run 在入口固定广告目录，同一 Agent Run 要重新广告须启用 `agent.WithDynamicTools()`，也可在新的 Agent Run 获取新目录。
+
+`WithAutoRefresh()` 默认关闭，开启后只处理调用时检测到的目录漂移，并以固定的 500 ms 窗口合并刷新请求。触发执行仍绑定原 generation，不会自动重试；紧邻的下一次提交也可能早于新目录发布。开启后不要让观察者为同一信号再刷新，主动维护和失败诊断仍由宿主负责。
+
+启用自动刷新时，宿主须保留实例自有的 `run_code` 名称，等 `Close` 返回后才能替换或移除该注册项。若一批 registry 变更只允许发布最终目录，宿主应在 Connect 时不启用 `WithAutoRefresh()`，该选项只在接线时生效、没有运行期开关，提交完毕后再显式调用 `Refresh`。宿主的互斥锁只能约束宿主自己的写入，自动刷新 worker 不持有这把锁，仍可能在批次中途发布目录。
+
+自定义执行器的 `RenderAPI` 和 `Profile` 不得重入同一实例的生命周期方法，须能与 `Run` 安全并发，返回也不得依赖关闭流程推进。`Close` 仍无超时保证。
+
+`CallRefreshFailed` 是实例级事件，`ExecID == ""`、`Generation == ""`、`CallID == 0`，`Tool` 为配置的 `run_code` 名称。一次刷新可合并来自多次执行的请求，宿主不得将失败事件与某次触发执行关联。
