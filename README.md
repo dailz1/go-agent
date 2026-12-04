@@ -139,6 +139,14 @@ defer bridge.Close()
 
 Read the [MCP bridge guide](mcp/README.md) before using it. In particular, cancel and join every in-flight agent call before `Close`; close concurrent with tool execution is unsupported.
 
+## Codemode
+
+Connect [codemode](codemode/README.md) with `codemode.Connect(ctx, source, exposed, cfg)` and give the agent the `exposed` registry. Business tools stay in `source`; the model uses `run_code` to call them through the host bridge.
+
+`run_code` and the optional background `wait_code` share an 8192-rune description budget by default. The built-in JavaScript executors report how many declarations were omitted. Use `searchTools(query, limit?)` to search, `listTools()` to browse by page, and `describeTool(name)` for the full declaration before calling `tools["name"] ({…})`. String arguments to `searchTools` and `describeTool` must be plain strings; Goja's concatenated representation (commonly produced by `+` above 32 UTF-16 units) is rejected with `args_invalid` before it is read. Script search and direct toolsearch share `internal/bm25`; direct tool loads do not change the catalog of an accepted script. `WithToolFilter` still limits discovery and calls, and `Refresh` only changes the catalog for later scripts. Raise `DescriptionBudget` if the fixed text does not fit; legacy executors that overflow the budget can be narrowed with `WithToolFilter` or given a larger `DescriptionBudget`; upgrade the Linux subprocess host and guest binary together.
+
+Wire **toolsearch only** for models that struggle with code, a few individually approved direct calls, and no script sandbox. Wire **codemode only** for code-capable models that batch, loop, or filter results in scripts to save tokens. Wire **both** to keep a small set of high-frequency tools directly callable and the long tail in scripts. Both search paths use `internal/bm25` and rank the same candidates identically for queries both accept.
+
 ## Production checklist
 
 - Set the actual model, context-window size, and `WithMaxIter` explicitly.

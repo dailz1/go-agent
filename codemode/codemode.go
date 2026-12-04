@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/dailz1/go-agent/internal/bm25"
 	"github.com/dailz1/go-agent/tool"
 )
 
@@ -85,7 +86,7 @@ const (
 	DefaultOutputBytes           = 1 << 20
 	DefaultProjectionDepth       = 32
 	DefaultProjectionElements    = 100000
-	DefaultDescriptionBudget     = 4096 // runes; widened from skills' 2048 precedent by design
+	DefaultDescriptionBudget     = 8192 // runes
 	DefaultYieldAfter            = 10 * time.Second
 	DefaultResultRetention       = 10 * time.Minute
 	DefaultMaxRunRecords         = 32
@@ -153,22 +154,29 @@ type resolvedConfig struct {
 }
 
 type option struct {
-	approval    ApprovalFunc
-	approvalReq bool
-	filter      map[string]bool
-	name        string
-	observer    CallObserver
-	executor    Executor
-	background  bool
-	lifetime    context.Context
-	waitName    string
-	waitNamed   bool
-	autoRefresh bool
+	approval          ApprovalFunc
+	approvalReq       bool
+	filter            map[string]bool
+	name              string
+	observer          CallObserver
+	executor          Executor
+	background        bool
+	lifetime          context.Context
+	waitName          string
+	waitNamed         bool
+	autoRefresh       bool
+	executorDiscovery bool
 }
 
 // Option configures Connect. Options are validated where noted; failures
 // surface as Connect errors before anything is registered.
 type Option func(*option)
+
+// WithExecutorDiscovery opts a third-party DiscoveryExecutor into discovery.
+// Built-in executor types enable it automatically.
+func WithExecutorDiscovery() Option {
+	return func(o *option) { o.executorDiscovery = true }
+}
 
 // WithApproval installs the nested-call approval policy. The same function
 // shape is accepted by agent.WithApprovalFn; hosts sharing one terminal or
@@ -341,13 +349,16 @@ func resolveConfig(cfg Config) (resolvedConfig, error) {
 // to exactly one generation for its whole life; execution reads only the
 // generation it was started with, never the CodeMode's current pointer.
 type generation struct {
-	version     string
-	tools       []ToolDescriptor
-	allowSet    map[string]bool
-	paramsFP    map[string]string // name → marshaled Parameters (fingerprint bytes)
-	docs        APIDocument
-	description string
-	profile     ExecutorProfile
+	version      string
+	tools        []ToolDescriptor
+	allowSet     map[string]bool
+	paramsFP     map[string]string // name → marshaled Parameters (fingerprint bytes)
+	docs         APIDocument
+	description  string
+	profile      ExecutorProfile
+	discovery    []DiscoveryTool
+	searchIndex  *bm25.Index
+	searchCorpus []string
 }
 
 const autoRefreshWindow = 500 * time.Millisecond
@@ -451,6 +462,17 @@ func connectWithRuntime(_ context.Context, source, exposed *tool.Registry, cfg C
 	if exec == nil {
 		exec = NewGojaExecutor()
 	}
+	if opt.executorDiscovery {
+		switch exec.(type) {
+		case *GojaExecutor, *SubprocessExecutor:
+		default:
+			discovery, ok := exec.(DiscoveryExecutor)
+			if !ok {
+				return nil, fmt.Errorf("codemode executor does not implement DiscoveryExecutor")
+			}
+			exec = optedDiscoveryExecutor{discovery}
+		}
+	}
 	m := &CodeMode{
 		source:                source,
 		exposed:               exposed,
@@ -526,6 +548,8 @@ func connectWithRuntime(_ context.Context, source, exposed *tool.Registry, cfg C
 // description. It runs under lifecycleMu (Connect or Refresh).
 func (m *CodeMode) buildGeneration() (*generation, error) {
 	infos := m.source.List()
+	instructions, discover := discoveryInstructions(m.executor)
+	var candidates []tool.ToolInfo
 	var descs []ToolDescriptor
 	allow := make(map[string]bool, len(infos))
 	fp := make(map[string]string, len(infos))
@@ -552,6 +576,12 @@ func (m *CodeMode) buildGeneration() (*generation, error) {
 		})
 		allow[info.Name] = true
 		fp[info.Name] = string(schemaBytes)
+		if discover {
+			candidates = append(candidates, info)
+		}
+	}
+	if discover {
+		return m.buildDiscoveryGeneration(descs, candidates, allow, fp, instructions)
 	}
 	docs, err := m.executor.RenderAPI(descs)
 	if err != nil {
@@ -580,12 +610,7 @@ func (m *CodeMode) buildGeneration() (*generation, error) {
 // truncation that would hide declarations from the model.
 func (m *CodeMode) assembleDescription(version string, p ExecutorProfile, docs APIDocument, descs []ToolDescriptor) (string, error) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Executes a %s script against the business tools. %s\n", p.Language, p.EntrySyntax)
-	b.WriteString("Call business tools inside the script via tools[\"name\"]({json object args}); each call returns a Promise of {value, content, data?, images?, status?}. Intermediate results stay in the script; only the script's return value (plus images you explicitly pass to output(value, images)) is shown to the conversation. Prefer output(value, imageRefs) for images; console.log accepts strings only.\n")
-	b.WriteString("Recoverable call failures reject the promise with {kind, message, result?}; catch them to branch. Tool names map exactly: tools[\"exact-registered-name\"].\n")
-	if m.bg != nil {
-		fmt.Fprintf(&b, "After %s of observation the same script can continue in the background. Use %s with its run_id; the %s total execution deadline never renews. Replies include only new console output and the terminal value/images when available.\n", m.bg.yield, m.bg.wait.name, m.cfg.wallClock)
-	}
+	m.writeDescriptionPreamble(&b, p)
 	fmt.Fprintf(&b, "Catalog %s. Tools exposed: %d. Declarations follow.\n", version, len(descs))
 	if len(docs.Diagnostics) > 0 {
 		fmt.Fprintf(&b, "Declaration notes: %d schema constructs are degraded (kept conservative, originals preserved).\n", len(docs.Diagnostics))
@@ -594,22 +619,39 @@ func (m *CodeMode) assembleDescription(version string, p ExecutorProfile, docs A
 	b.WriteString("\n")
 	b.WriteString(docs.Declarations)
 	out := b.String()
-	total := utf8.RuneCountInString(out)
-	if m.bg != nil {
-		total += utf8.RuneCountInString(m.bg.wait.description)
-	}
+	total := utf8.RuneCountInString(out) + m.waitDescriptionRunes()
 	if total > m.cfg.descriptionBudget {
 		return "", &descriptionBudgetError{needed: total, limit: m.cfg.descriptionBudget}
 	}
 	return out, nil
 }
 
+func (m *CodeMode) writeDescriptionPreamble(b *strings.Builder, p ExecutorProfile) {
+	fmt.Fprintf(b, "Executes a %s script against the business tools. %s\n", p.Language, p.EntrySyntax)
+	b.WriteString("Call business tools inside the script via tools[\"name\"]({json object args}); each call returns a Promise of {value, content, data?, images?, status?}. Intermediate results stay in the script; only the script's return value (plus images you explicitly pass to output(value, images)) is shown to the conversation. Prefer output(value, imageRefs) for images; console.log accepts strings only.\n")
+	b.WriteString("Recoverable call failures reject the promise with {kind, message, result?}; catch them to branch. Tool names map exactly: tools[\"exact-registered-name\"].\n")
+	if m.bg != nil {
+		fmt.Fprintf(b, "After %s of observation the same script can continue in the background. Use %s with its run_id; the %s total execution deadline never renews. Replies include only new console output and the terminal value/images when available.\n", m.bg.yield, m.bg.wait.name, m.cfg.wallClock)
+	}
+}
+
+func (m *CodeMode) waitDescriptionRunes() int {
+	if m.bg != nil {
+		return utf8.RuneCountInString(m.bg.wait.description)
+	}
+	return 0
+}
+
 type descriptionBudgetError struct {
-	needed int
-	limit  int
+	needed   int
+	limit    int
+	headOnly bool
 }
 
 func (e *descriptionBudgetError) Error() string {
+	if e.headOnly {
+		return fmt.Sprintf("codemode description head needs %d runes, over the %d-rune budget (increase DescriptionBudget)", e.needed, e.limit)
+	}
 	return fmt.Sprintf(
 		"codemode description needs %d runes, over the %d-rune budget (WithToolFilter or a larger DescriptionBudget required)",
 		e.needed, e.limit,
@@ -818,7 +860,9 @@ func (m *CodeMode) Close() {
 		for _, e := range live {
 			e.requestStop(FailureCancelled, "codemode closed")
 		}
+		m.reach("before_live_join", "")
 		m.lifeWG.Wait()
+		m.reach("after_live_join", "")
 		if m.bg != nil {
 			m.reach("before_supervisors_join", "")
 			m.bg.supervisors.Wait()

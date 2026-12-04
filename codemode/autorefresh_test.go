@@ -519,13 +519,14 @@ func TestAutoRefreshFailures(t *testing.T) {
 				return nil
 			}
 			const stable = "stable"
+			const legacyBudget = 4096
 			f.source.MustRegister(&refreshTestTool{name: stable})
-			f.connect(t, Config{}, WithAutoRefresh(), WithToolName("run_custom"))
+			f.connect(t, Config{DescriptionBudget: legacyBudget}, WithAutoRefresh(), WithToolName("run_custom"))
 			oldDescription := f.old.Info().Description
 			external := &refreshTestTool{name: f.m.name}
 			switch tc.name {
 			case "schema_budget":
-				f.replace(t, &refreshTestTool{name: "work", property: strings.Repeat("x", DefaultDescriptionBudget+1)})
+				f.replace(t, &refreshTestTool{name: "work", property: strings.Repeat("x", legacyBudget+1)})
 			case "description_budget":
 				f.replace(t, &refreshTestTool{name: stable, description: payload})
 				f.drift(t)

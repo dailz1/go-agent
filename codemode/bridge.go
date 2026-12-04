@@ -262,7 +262,18 @@ func (e *execution) start(t *runCodeTool, code string) {
 			Limits:     e.limits,
 			Control:    &executionControl{e},
 		}
-		outcome, runErr = e.executor.Run(e.ctx, req)
+		switch exec := e.executor.(type) {
+		case *GojaExecutor:
+			rank := rankDiscovery(e.gen.searchIndex, e.gen.discovery, req.Control.StopRequested)
+			outcome, runErr = exec.RunWithDiscovery(e.ctx, req, e.gen.discovery, rank)
+		case *SubprocessExecutor:
+			outcome, runErr = exec.runWithDiscovery(e.ctx, req, e.gen.searchCorpus)
+		case optedDiscoveryExecutor:
+			rank := rankDiscovery(e.gen.searchIndex, e.gen.discovery, req.Control.StopRequested)
+			outcome, runErr = exec.RunWithDiscovery(e.ctx, req, cloneDiscovery(e.gen.discovery), rank)
+		default:
+			outcome, runErr = exec.Run(e.ctx, req)
+		}
 	}()
 	for range m.cfg.maxHostConcurrency {
 		go func() {

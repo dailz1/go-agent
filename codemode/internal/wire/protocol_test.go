@@ -115,7 +115,7 @@ func TestDecodeRejects(t *testing.T) {
 		_ = Encode(&buf, frameForTest(1, KindPrint, body))
 		return buf.Bytes()
 	}
-	const envelope = `{"version":1,"epoch":"e","generation":"g","seq":%d,"kind":"%s","request_id":0,"call_id":0,"body":%s}`
+	const envelope = `{"version":%d,"epoch":"e","generation":"g","seq":%d,"kind":"%s","request_id":0,"call_id":0,"body":%s}`
 	cases := []struct {
 		name string
 		in   []byte
@@ -125,7 +125,7 @@ func TestDecodeRejects(t *testing.T) {
 		{"duplicate key top level", valid(`{"text":"a","text":"b"}`), "duplicate JSON key"},
 		{"duplicate key nested", valid(`{"text":"a","x":{"k":1,"k":2}}`), "duplicate JSON key"},
 		{"duplicate key in array element", valid(`{"text":"a","x":[{"k":1},{"k":2,"k":3}]}`), "duplicate JSON key"},
-		{"null body", raw(fmt.Sprintf(envelope, 1, "print", `null`)), "missing or invalid body"},
+		{"null body", raw(fmt.Sprintf(envelope, Version, 1, "print", `null`)), "missing or invalid body"},
 		{"unknown envelope field", raw(`{"version":1,"epoch":"e","generation":"g","seq":1,"kind":"print","request_id":0,"call_id":0,"extra":true,"body":{}}`), "malformed frame"},
 	}
 	for _, tc := range cases {
@@ -138,9 +138,9 @@ func TestDecodeRejects(t *testing.T) {
 		name, frame, want string
 	}{
 		{"unknown envelope field", `{"version":1,"epoch":"e","generation":"g","seq":1,"kind":"print","request_id":0,"call_id":0,"extra":true,"body":{}}`, "malformed frame"},
-		{"wrong version", `{"version":2,"epoch":"e","generation":"g","seq":1,"kind":"print","request_id":0,"call_id":0,"body":{}}`, "version 2"},
-		{"unknown kind", `{"version":1,"epoch":"e","generation":"g","seq":1,"kind":"bogus","request_id":0,"call_id":0,"body":{}}`, "unknown kind"},
-		{"zero seq", `{"version":1,"epoch":"e","generation":"g","seq":0,"kind":"print","request_id":0,"call_id":0,"body":{}}`, "seq must start at 1"},
+		{"wrong version", fmt.Sprintf(envelope, 1, 1, "print", `{}`), "version 1, expected 2"},
+		{"unknown kind", fmt.Sprintf(envelope, Version, 1, "bogus", `{}`), "unknown kind"},
+		{"zero seq", fmt.Sprintf(envelope, Version, 0, "print", `{}`), "seq must start at 1"},
 		{"trailing data", `{"version":1,"epoch":"e","generation":"g","seq":1,"kind":"print","request_id":0,"call_id":0,"body":{}}{}`, "trailing data"},
 	} {
 		if _, err := Decode(bytes.NewReader(raw(tc.frame))); err == nil || !strings.Contains(err.Error(), tc.want) {

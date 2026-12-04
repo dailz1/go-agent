@@ -1,4 +1,4 @@
-package toolsearch
+package bm25
 
 import (
 	"encoding/json"
@@ -13,6 +13,26 @@ import (
 
 	"github.com/dailz1/go-agent/tool"
 )
+
+type rankedTool struct {
+	info              tool.ToolInfo
+	name, description string
+	score             float64
+}
+
+func tokenize(text string) []string        { return Tokenize(text) }
+func toolCorpus(info tool.ToolInfo) string { return Corpus(info) }
+func equalStrings(a, b []string) bool      { return slices.Equal(a, b) }
+
+func rankTools(infos []tool.ToolInfo, tokens []string) []rankedTool {
+	matches := rankOnce(infos, tokens, Tokenize)
+	var ranked []rankedTool
+	for _, match := range matches {
+		info := infos[match.ordinal]
+		ranked = append(ranked, rankedTool{info: info, name: info.Name, description: info.Description, score: match.score})
+	}
+	return ranked
+}
 
 func rankedNames(ranked []rankedTool) []string {
 	names := make([]string, len(ranked))
@@ -424,9 +444,9 @@ func TestRankToolsQueryOrderBits(t *testing.T) {
 	}
 }
 
-// rankToolsWithTokenizer is rankTools with the tokenizer injected so the
-// benchmark can run the full budget-corpus-rank path with the regex oracle;
-// TestRankToolsWithTokenizerMatchesRankTools pins it to rankTools.
+// rankToolsWithTokenizer is an independent scoring oracle with a selectable
+// tokenizer. TestRankToolsWithTokenizerMatchesRankTools compares its scores
+// and order with the production ranker.
 func rankToolsWithTokenizer(infos []tool.ToolInfo, query []string, tok func(string) []string) []rankedTool {
 	if len(infos) == 0 || len(query) == 0 {
 		return nil

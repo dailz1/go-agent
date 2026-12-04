@@ -10,6 +10,8 @@
 
 模型每轮请求携带全部工具 schema，工具越多定义账越大、选择准确率越低。toolsearch 把低频工具放进私有 source registry，模型初始只看到一个 `tool_search` 入口；搜索命中后，命中的工具以 wrapper 形式注册进 exposed registry，下一轮起以完整 schema 广告，按普通 tool calling 调用。接线与 codemode 同构（source 私有池、exposed 模型侧），两个卫星可共享同一个 exposed。
 
+共享排序不改变目录发布规则；toolsearch 新装载的名字不会加入已接纳脚本的目录。
+
 ## 2. 已裁决范围（2026-11-26）
 
 1. 卫星层新增包 `github.com/dailz1/go-agent/toolsearch`，内核四包零改动；内核 seam 说明引用 docs/CODEMODE-DESIGN.md 第 9 节，不另立。
@@ -96,6 +98,8 @@ type searchOutput struct {
 配置校验在 Connect 注册搜索工具之前完成：数值选项显式零值或负数（Limit 另含 >100）返回 Go error 且 exposed 零变化，省略选项才取默认值；`source==exposed`、source 与 exposed 已有名重叠、source 含搜索工具名均拒绝。搜索结果 Content 承载 searchOutput 的 JSON 文本，Data/Images 为 nil。RefreshSummary 是本包独立的宿主结果类型，JSON tags 只规定普通编码名称，不构成 event 或 Store record；Refresh 成功返回非 nil summary，失败返回 nil summary 与 Go error。
 
 ## 4. 检索规格（BM25）
+
+分词、语料与 BM25 排名由 codemode 和 toolsearch 共用，实现在模块内 `internal/bm25`；直连装载契约不变。
 
 - 文档按顺序写入 Name、完整 Description、非空的 Parameters.Description，以及按参数名升序排列的顶层 Properties 名称和 Description，每个字段后写一个换行，空属性说明也保留换行。所有字段同权，完整 token 序列参与 tf、df、dl 和 avgdl；不递归 Properties、Items、AnyOf、OneOf、AllOf，不索引 Enum、Required、AdditionalPropertiesSchema、Ref、Keywords 或其他约束字段。
 - tokenizer：在单次 rune 遍历中判断 ASCII 标识符边界，当前字符为大写字母且前一字符为小写或数字时切开，前一字符为大写且后一字符为小写时也切开；判断使用转小写前的原始字符。以 Unicode 字母和数字连续段组词、逐字符转小写，组合标记仅允许跟随已开始的非 CJK 词，其余字符作为分隔符。过滤固定停用词 `a an and are as at be by for from in is it of on or that the this to with`，然后仅对纯 ASCII 字母数字词依次应用复数规则：长度 >4 且后缀 ies 换成 y；长度 >4 且后缀 ches/shes/sses/xes/zes 删除 es；其余长度 >3 且以 s 结尾、非 ss 结尾时删除 s。不做 NFC/NFKC，不保留拆分前的粘连 token，不为 IDs/PDFs 等缩写复数添加特例。连续 CJK 字符（unicode Han、Hiragana、Katakana、Hangul）共享 buffer，只输出相邻 bigram，在 CJK/非 CJK 边界和字段换行处切开，不同 CJK 脚本之间可以配对，单字不产生 token。query 与文档调用同一分词器，空 token 返回软错误，文本为 `query produced no search tokens; use letters or numbers other than English stop words, or at least two adjacent CJK characters`。

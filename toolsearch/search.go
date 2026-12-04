@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/dailz1/go-agent/internal/bm25"
 	"github.com/dailz1/go-agent/tool"
 )
 
@@ -158,9 +159,9 @@ func (t *searchTool) publish(ctx context.Context, query string, limit int) (*too
 	if runes := catalogRunes(infos, int64(s.cfg.catalogLimit)); runes > int64(s.cfg.catalogLimit) {
 		return tool.NewErrorResult("toolsearch catalog uses at least %d runes, exceeding the %d limit; shrink the deferred pool or raise WithCatalogLimit", runes, s.cfg.catalogLimit), nil, nil
 	}
-	tokens := tokenize(query)
+	tokens := bm25.Tokenize(query)
 	if len(tokens) == 0 {
-		return tool.NewErrorResult("query produced no search tokens; use letters or numbers other than English stop words, or at least two adjacent CJK characters"), nil, nil
+		return tool.NewErrorResult(bm25.EmptyQueryMessage), nil, nil
 	}
 	ranked := rankTools(infos, tokens)
 	if len(ranked) > limit {

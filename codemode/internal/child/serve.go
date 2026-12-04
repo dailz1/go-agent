@@ -72,6 +72,18 @@ func Serve(stdin io.Reader, stdout io.Writer, hooks *Hooks) int {
 	if err := wire.DecodeBody(init, &ib); err != nil || ib.Limits.SourceBytes <= 0 || len(ib.Source) > ib.Limits.SourceBytes {
 		return ExitProtocol
 	}
+	if ib.Discovery {
+		if len(ib.Tools) != len(ib.SearchCorpus) {
+			return ExitProtocol
+		}
+		names := make(map[string]bool, len(ib.Tools))
+		for _, t := range ib.Tools {
+			if t.Name == "" || names[t.Name] {
+				return ExitProtocol
+			}
+			names[t.Name] = true
+		}
+	}
 	rpc := &proxyRPC{conn: conn, hooks: hooks, frames: make(chan wire.Frame, 2), disconnected: make(chan struct{})}
 	rpc.readerWG.Add(1)
 	go rpc.readLoop()
@@ -84,7 +96,14 @@ func Serve(stdin io.Reader, stdout io.Writer, hooks *Hooks) int {
 		Limits:     toLimits(ib.Limits),
 		Control:    &controlProxy{rpc: rpc},
 	}
-	outcome, runErr := codemode.NewGojaExecutor().Run(context.Background(), req)
+	exec := codemode.NewGojaExecutor()
+	var outcome codemode.RunOutcome
+	var runErr error
+	if ib.Discovery {
+		outcome, runErr = exec.RunGuestWithDiscovery(context.Background(), req, ib.SearchCorpus)
+	} else {
+		outcome, runErr = exec.Run(context.Background(), req)
+	}
 	if runErr != nil {
 		return ExitFault
 	}

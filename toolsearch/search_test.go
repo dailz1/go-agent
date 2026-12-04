@@ -26,6 +26,33 @@ func TestSearchNoTokensMessage(t *testing.T) {
 	}
 }
 
+func TestSearchConfiguredLimit(t *testing.T) {
+	s, exposed, st := connectTest(t, WithLimit(2))
+	for _, name := range []string{"gamma", "alpha", "beta"} {
+		s.source.MustRegister(newStub(name, "pdf tool"))
+	}
+	out := decodeOutput(t, callSearch(t, st, `{"query":"pdf"}`))
+	if len(out.Matches) != 2 || out.Matches[0].Name != "alpha" || out.Matches[1].Name != "beta" {
+		t.Fatalf("default limit matches = %+v", out.Matches)
+	}
+	if res := callSearch(t, st, `{"query":"pdf","limit":3}`); !res.IsError() || !strings.Contains(res.Content, "limit must be between 1 and 2") {
+		t.Fatalf("explicit limit 3 = %+v", res)
+	}
+	if _, ok := exposed.Get("gamma"); ok {
+		t.Fatal("third match was loaded")
+	}
+}
+
+func TestSearchCatalogBudgetPrecedesNoTokens(t *testing.T) {
+	s, _, st := connectTest(t, WithCatalogLimit(50))
+	s.source.MustRegister(newStub("big", strings.Repeat("word ", 30)))
+	res := callSearch(t, st, `{"query":"the and"}`)
+	const want = "toolsearch catalog uses at least 51 runes, exceeding the 50 limit; shrink the deferred pool or raise WithCatalogLimit"
+	if !res.IsError() || res.Content != want {
+		t.Fatalf("result = %+v, want %q", res, want)
+	}
+}
+
 func TestSearchSchemaMetadataRefresh(t *testing.T) {
 	s, exposed, st := connectTest(t)
 	s.source.MustRegister(&stubTool{info: paramInfo("api", "call the api", map[string]string{"mode": "use legacy layout"})})

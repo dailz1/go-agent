@@ -1,0 +1,18 @@
+{
+  "tools": [
+    {"Name":"zeta","Description":"tie common","Parameters":{"type":"object"}},
+    {"Name":"alpha","Description":"tie common","Parameters":{"type":"object"}},
+    {"Name":"lookup","Description":"查找项目","Parameters":{"type":"object","description":"ephemeris","properties":{"projectId":{"type":"string","description":"invoice"}}}},
+    {"Name":"secret","Description":"hidden keyword","Parameters":{"type":"object"}}
+  ],
+  "queries": [
+    {"query":"the projectId projectId","limit":5,"want":["lookup"]},
+    {"query":"项目","limit":5,"want":["lookup"]},
+    {"query":"ephemeris","limit":5,"want":["lookup"]},
+    {"query":"invoice","limit":5,"want":["lookup"]},
+    {"query":"tie","limit":5,"want":["alpha","zeta"]},
+    {"query":"tie","limit":1,"want":["alpha"]},
+    {"query":"unmatched","limit":5,"want":[]},
+    {"query":"hidden keyword","limit":5,"want":[]}
+  ]
+}

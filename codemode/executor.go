@@ -131,6 +131,34 @@ type Executor interface {
 	Run(ctx context.Context, req RunRequest) (RunOutcome, error)
 }
 
+// DiscoveryExecutor is the explicit opt-in contract for third-party engines.
+// RenderAPI must validate and render each singleton descriptor. The rank
+// callback is valid only for the duration of RunWithDiscovery.
+type DiscoveryExecutor interface {
+	Executor
+	DiscoveryInstructions() string
+	RunWithDiscovery(ctx context.Context, req RunRequest, catalog []DiscoveryTool, rank DiscoveryRank) (RunOutcome, error)
+}
+
+// DiscoveryRank searches the execution's immutable catalog. The caller
+// supplies a validated positive limit (5 when omitted in the script).
+type DiscoveryRank func(query string, limit int) (matches []DiscoveryMatch, failure *Failure, stopped bool)
+
+// DiscoveryTool contains a tool's generation-scoped discovery metadata.
+type DiscoveryTool struct {
+	Name               string   `json:"name"`
+	DescriptionPreview string   `json:"descriptionPreview"`
+	Description        string   `json:"description"`
+	Declaration        string   `json:"declaration"`
+	Notes              []string `json:"notes"`
+}
+
+// DiscoveryMatch is the search result metadata, in rank order.
+type DiscoveryMatch struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
 // ToolDescriptor is one business tool as seen by an executor backend.
 // InputSchema is the canonical marshaled Parameters schema (public List +
 // marshal) — never a private registry cache.

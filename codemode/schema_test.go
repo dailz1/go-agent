@@ -392,11 +392,11 @@ func TestCompactToolDescription(t *testing.T) {
 }
 
 func TestRenderDeclarationNoTruncation(t *testing.T) {
-	seg1 := strings.Repeat("甲", 2000)
-	seg2 := strings.Repeat("乙", 2000)
+	seg1 := strings.Repeat("甲", 4000)
+	seg2 := strings.Repeat("乙", 4000)
 	seg3 := strings.Repeat("\U0001f600", 300) // non-BMP: one rune each
 	long := seg1 + " " + seg2 + " " + seg3
-	if n := len([]rune(long)); n <= 4096 {
+	if n := len([]rune(long)); n <= DefaultDescriptionBudget {
 		t.Fatalf("test description must exceed the default budget, got %d runes", n)
 	}
 	desc := ToolDescriptor{Name: "t", Description: long, InputSchema: json.RawMessage(`{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}`)}

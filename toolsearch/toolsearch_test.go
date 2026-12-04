@@ -4,12 +4,31 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/dailz1/go-agent/internal/bm25"
 	"github.com/dailz1/go-agent/tool"
 )
+
+func tokenize(text string) []string        { return bm25.Tokenize(text) }
+func toolCorpus(info tool.ToolInfo) string { return bm25.Corpus(info) }
+
+func sameNames(got, want []string) bool {
+	sorted := slices.Clone(got)
+	slices.Sort(sorted)
+	return slices.Equal(sorted, want)
+}
+
+func paramInfo(name, description string, props map[string]string) tool.ToolInfo {
+	parameters := tool.NewParameterSchema()
+	for key, desc := range props {
+		parameters.Properties[key] = tool.Param("string", desc)
+	}
+	return tool.ToolInfo{Name: name, Description: description, Parameters: parameters}
+}
 
 type stubTool struct {
 	info tool.ToolInfo
@@ -113,9 +132,6 @@ func TestRankToolsOrderAndPositivity(t *testing.T) {
 	}
 	if ranked[0].name != "aaa" || ranked[1].name != "bbb" {
 		t.Fatalf("tie order = [%s %s], want aaa before bbb", ranked[0].name, ranked[1].name)
-	}
-	if ranked[0].score != ranked[1].score {
-		t.Fatalf("identical documents must score identically: %v vs %v", ranked[0].score, ranked[1].score)
 	}
 	if rankTools(nil, tokenize("pdf")) != nil {
 		t.Fatal("empty catalog must return no matches")

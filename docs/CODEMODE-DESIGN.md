@@ -10,9 +10,9 @@ codemode 把三笔账一起省：模型只看到一个 `run_code` 工具，写�
 
 ## 2. 五项已裁决决策（2026-11-26，全部按推荐执行）
 
-1. **工具面（D0）**：独立 modelRegistry。模型侧只剩 run_code，原工具不能直接调；紧凑声明常驻 Description，预算 4096 runes，超限硬错。备选 additive 已否决：它只省中间结果和往返，不省 schema 广告。
+1. **工具面（D0）**：独立 modelRegistry。模型侧只剩 run_code，原工具不能直接调；紧凑声明常驻 Description，默认预算 8192 runes。备选 additive 已否决：它只省中间结果和往返，不省 schema 广告。
 
-   紧凑声明目录必须同时包含每个工具的用途和调用签名（2026-11-29 增补，issue #30）。默认 JavaScript 后端在签名前写一行 `//` 用途注释；工具描述中的连续空白或控制字符折叠为一个空格，并去掉首尾空白。描述归一后为空时，用 JSON 字符串形式的工具名兜底。描述正文不截断、不提取首句；其余字符保留，`*/` 在行注释中无需转义。全部用途、签名、说明、notes 和格式字符共同计入 `DescriptionBudget`（默认 4096 runes）；Connect 或 Refresh 构建超限时返回硬错误，Connect 不注册 wrapper，Refresh 保留旧目录。宿主通过 `WithToolFilter` 筛选工具或配置更大的 `DescriptionBudget` 控制目录体积。本项只覆盖工具级用途，脚本内发现另属 #38。
+   紧凑声明必须同时包含工具用途和调用签名（2026-11-29 增补，issue #30）。默认 JavaScript 后端在签名前写一行 `//` 用途注释；连续空白或控制字符折叠成一个空格，去掉首尾空白，归一后为空时使用 JSON 字符串形式的工具名。声明中的用途不截断、不提取首句；其余字符保留，`*/` 在行注释中无需转义。启用脚本内发现时（issue #38），按名称升序逐项试放完整声明及附注，描述明示内联数、省略数和查询入口。`searchTools(query, limit?)` 从绑定的 generation 查名字及用途，与 toolsearch 共用 `internal/bm25`；`searchTools` 与 `describeTool` 的字符串参数必须是平字符串：Goja 的拼接表示（`concatString`，常见于用 `+` 拼出且超过 32 个 UTF-16 单元的值）在读取前就按类型拒收并抛 `args_invalid`，因为它的读取开销随拼接次数增长而与长度无关；`searchTools` 的平字符串仍最多读到第 257 个 rune 即拒绝（2026-12-04 增补，issue #38）；toolsearch 的直连装载不改变已接纳脚本的目录。`listTools(offset?, limit?)` 分页返回名字和可截短的 `descriptionPreview`，`describeTool(name)` 返回完整用途、声明与附注（`Notes` 后接 `Diagnostics`）。省略项仍可调用；`WithToolFilter` 限制可见与可调用范围。若候选名含非法 UTF-8 或在 JSON 投影后重名，拒绝整代。说明、目录行、诊断摘要、入选声明及附注、格式字符与后台 `wait_code` 描述共用 `DescriptionBudget`。启用发现时仅固定部分超限报预算硬错，宿主可调高预算；legacy 仍沿用完整目录与旧超限硬错，宿主可用 `WithToolFilter` 筛选目录或调高 `DescriptionBudget`。Connect 构建失败不注册 wrapper，Refresh 构建失败保留旧目录。
    后台工具面（2026-11-30 增补，issue #35）。宿主显式调用 `WithBackground(lifetimeCtx)` 才同时注册 `run_code` 和无需审批的 `wait_code`；后者可用 `WithWaitToolName` 独立改名。每份新脚本仍遵守原外层审批，wait 只观察或停止同一次执行，嵌套敏感调用仍逐次审批。两个 wrapper 都禁止从脚本内调用。Refresh 只替换提交 wrapper，等待仍按 handle 查询原代执行。
 2. **审批粒度（D10）**：双层。整段代码由内核循环批一次（`RequiresApproval=true`）；代码内每个敏感工具逐个审批，读当次调用 live 句柄的元数据，嵌套审批串行。依据是内核既有逐工具 fail-closed 契约——卫星若不保留它，等于造了一条绕过内核策略的新路。Microsoft 的捆绑审批是行业主流简化项，已知取舍。
 3. **超时语义（C）**：有界等待。三个独立时钟（60s 总执行 / 1s 等 VM 退出 / 5s 等宿主排水）；到点返回软错误并如实标注清理状态，未退出的工作继续归 CodeMode 监督、占住 MaxLiveRuns 槽位，Close 等真实退出。
@@ -25,9 +25,11 @@ codemode 把三笔账一起省：模型只看到一个 `run_code` 工具，写�
 
 ## 3. 交付形状与移动部件
 
-卫星包 `github.com/dailz1/go-agent/codemode`，内核四包零改动，kernel-closure-guard 零改动，唯一第三方依赖是固定版本的 goja。八个源文件、四个部件组：
+卫星包 `github.com/dailz1/go-agent/codemode`，内核四包零改动，kernel-closure-guard 零改动，唯一第三方依赖是固定版本的 goja。
 
-**执行器协议（executor.go）**：`Executor` 三方法接口（Profile / RenderAPI / Run），语言无关；下游可换 Starlark、子进程等后端，v1 只交付并维护 goja 实现。`Host` 接口三个方法——Submit（准入或立即拒绝）、Reserve（owner 阻塞取下一个已预留投递的完成）、FinishDelivery——把"排队不等于获准投递"写进契约。
+**执行器协议（executor.go）**：`Executor` 三方法接口（Profile / RenderAPI / Run），语言无关。当前交付进程内 Goja 和 Linux subprocess 后端，下游可实现其他执行器。`Host` 接口三个方法——Submit（准入或立即拒绝）、Reserve（owner 阻塞取下一个已预留投递的完成）、FinishDelivery——把"排队不等于获准投递"写进契约。
+
+内置 `*GojaExecutor` 和 `*SubprocessExecutor` 自动启用发现；第三方执行器须实现 `DiscoveryExecutor` 并显式传入 `WithExecutorDiscovery()`，单纯嵌入内置类型不启用。发现模式按工具单独调用 `RenderAPI`，执行时向第三方传目录副本与仅本次执行有效的代内排名回调；legacy 仍批量渲染并调用 `Run`。
 
 **Host 桥（bridge.go）**：执行记录持有准入门、投递门、计数器（callsSubmitted / pendingCalls / deliveriesInFlight / hostOutstanding）、宿主 worker 池、审批槽、图片表和 stdout 预算。`e.mu` 是停止转换与投递预留共享的短临界区，绝不在持锁状态下执行用户代码、工具调用或 resolver 入口。墙钟按 §2-C 的积分在审批结算点于同一短锁内重挂，墙钟驱动 goroutine 把当前 timer 的到期换算成首因注册与稳定唤醒（D1c 采纳时另有倒计时驱动）。
 
@@ -73,6 +75,8 @@ worker 完成后只把纯数据完成记录送入 inbox——入队不等于获�
 后台观察事件（2026-11-30 增补，issue #35）。`background_started` 只在首次转交时发出；`observation_returned` 标记已提交的普通观察，包括首次硬传播；`terminal_recorded` 标记稳定终局；`result_expired` 标记 payload 到期。事件仅带 metadata，队列满时可丢失。`response_returned` 仍只标记首次提交返回；正常后台工具完成不算晚到，`Snapshot` 分别报告后台 live 数和未过期终值数。
 
 ## 7. 能力与预算（D5/D6）
+
+`DescriptionBudget` 默认 8192 runes，按实际发布的描述计数；启用后台时包含 `wait_code` 的完整描述。省略声明只改变广告，不影响该代的调用权限。
 
 goja 三项 guest 资源能力（步数、内存、强制停止）均不支持，Profile 如实声明为 false；在 Config 上配置这些域直接 Connect 硬错，绝不模拟成软上限。数值预算全部按 UTF-8 字节或图片 payload 字节计（DescriptionBudget 按 rune）；优先级是先局部上限后域总预算取小；最终产物依次分配终值 Content、显式图片、stdout，另预留 256 字节给省略 marker。禁直接 I/O 含所有解析入口的 source maps；这些是能力声明，进程安全隔离是另一档承诺（需要子进程/容器后端）。
 

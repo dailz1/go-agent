@@ -138,6 +138,14 @@ defer bridge.Close()
 
 使用前请阅读 [MCP bridge 指南](mcp/README.md)。特别是，在 `Close` 前必须 cancel 并 join 所有进行中的 agent 调用；工具执行期间并发 Close 不受支持。
 
+## Codemode
+
+通过 `codemode.Connect(ctx, source, exposed, cfg)` 接入 [codemode](codemode/README.md)，再把 `exposed` registry 交给 agent。业务工具留在 `source`，模型通过 `run_code` 和宿主桥调用它们。
+
+`run_code` 的常驻声明默认与后台 `wait_code`（启用时）共享 8192 runes。内置 JavaScript 后端会标出省略数；脚本用 `searchTools(query, limit?)` 搜索或用 `listTools()` 分页找工具，再用 `describeTool(name)` 查完整声明，照常通过 `tools["name"] ({…})` 调用。`searchTools` 和 `describeTool` 的字符串参数须为平字符串：Goja 的拼接表示（常见于用 `+` 拼出且超过 32 个 UTF-16 单元的值）在读取前即被拒收，抛 `args_invalid`。脚本搜索与直连 toolsearch 共用 `internal/bm25`；直连装载不会改变已接纳脚本的目录。`WithToolFilter` 仍限制发现和调用，`Refresh` 只让后续脚本看到目录变更。固定说明装不下时请调高 `DescriptionBudget`；legacy 执行器超限时可用 `WithToolFilter` 筛选目录或调高 `DescriptionBudget`；Linux 子进程后端须与 guest 二进制同版升级。
+
+**只接 toolsearch**：适合代码能力较弱的模型、少量逐次审批的直连调用，无需脚本沙箱。**只接 codemode**：适合能写代码的模型，在脚本里批量调用、循环或筛选结果，减少 token 开销。**两者都接**：少量高频工具保留直连，长尾交给脚本。两条搜索路径共用 `internal/bm25`，在候选集合和双方都接受的查询相同时，排名一致。
+
 ## 生产检查表
 
 - 显式设置实际模型、context window 大小和 `WithMaxIter`。

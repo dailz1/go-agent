@@ -22,7 +22,7 @@ import (
 
 // Version is the protocol version both sides must report; it changes
 // whenever a message or its behavior changes incompatibly.
-const Version uint32 = 1
+const Version uint32 = 2
 
 // EngineVersion names the pinned interpreter build. Parent and child
 // must report exactly this string.
@@ -119,9 +119,11 @@ type Limits struct {
 }
 
 type InitBody struct {
-	Source string           `json:"source"`
-	Tools  []ToolDescriptor `json:"tools"`
-	Limits Limits           `json:"limits"`
+	Source       string           `json:"source"`
+	Tools        []ToolDescriptor `json:"tools"`
+	Limits       Limits           `json:"limits"`
+	Discovery    bool             `json:"discovery,omitempty"`
+	SearchCorpus []string         `json:"search_corpus,omitempty"`
 }
 
 type SubmitBody struct {
@@ -533,13 +535,31 @@ func fits(what string, size, limit int64) error {
 // every tool's name, description and schema and the limits skeleton each
 // expand to at most six bytes per input byte. It lets the caller refuse
 // an oversized init without first building the full JSON buffer.
-func PreflightInit(source string, tools []ToolDescriptor) error {
-	size := int64(SkeletonBound) + mul(6, int64(len(source)))
-	for _, t := range tools {
-		size = add(size, 256, mul(6, int64(len(t.Name))), mul(6, int64(len(t.Description))), mul(6, int64(len(t.InputSchema))))
+func PreflightInit(body InitBody) error {
+	size := initTextSize(SkeletonBound, 0, int64(len(body.Source)))
+	for _, t := range body.Tools {
+		size = initTextSize(size, 256, int64(len(t.Name)), int64(len(t.Description)), int64(len(t.InputSchema)))
 		if size < 0 {
 			break
 		}
 	}
+	if body.Discovery {
+		size = add(size, 40)
+		for _, text := range body.SearchCorpus {
+			size = initTextSize(size, 4, int64(len(text)))
+			if size < 0 {
+				break
+			}
+		}
+	}
 	return fits("init", size, int64(MaxFrame))
+}
+
+// initTextSize adds a record's fixed cost and the escaped size of its strings.
+func initTextSize(total, overhead int64, lengths ...int64) int64 {
+	total = add(total, overhead)
+	for _, length := range lengths {
+		total = add(total, mul(6, length))
+	}
+	return total
 }

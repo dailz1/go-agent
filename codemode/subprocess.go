@@ -167,11 +167,10 @@ type guestProcess interface {
 // guestRun is the per-Run state shared by the proxy owner, the reader,
 // the writer and the exit watcher.
 type guestRun struct {
-	req      RunRequest
-	g        guestProcess
-	conn     *wire.Conn
-	hooks    *subprocessTestHooks
-	memBytes uint64
+	req   RunRequest
+	g     guestProcess
+	conn  *wire.Conn
+	hooks *subprocessTestHooks
 
 	reqQ       chan wire.Frame
 	wrQ        chan writeJob
@@ -217,6 +216,14 @@ type writeJob struct {
 // ended; an empty outcome means the run stopped and the supervisor's
 // cause stands.
 func (s *SubprocessExecutor) Run(ctx context.Context, req RunRequest) (RunOutcome, error) {
+	return s.run(ctx, req, false, nil)
+}
+
+func (s *SubprocessExecutor) runWithDiscovery(ctx context.Context, req RunRequest, corpus []string) (RunOutcome, error) {
+	return s.run(ctx, req, true, corpus)
+}
+
+func (s *SubprocessExecutor) run(_ context.Context, req RunRequest, discovery bool, corpus []string) (RunOutcome, error) {
 	names := make([]string, len(req.Tools))
 	for i, t := range req.Tools {
 		names[i] = t.Name
@@ -230,7 +237,8 @@ func (s *SubprocessExecutor) Run(ctx context.Context, req RunRequest) (RunOutcom
 		req.Control.ExecutorFailed(fmt.Errorf("subprocess backend configured beyond the frame limit: %w", err))
 		return RunOutcome{}, nil
 	}
-	if err := wire.PreflightInit(req.Source, toWireTools(req.Tools)); err != nil {
+	body := subprocessInit(req, mem, discovery, corpus)
+	if err := wire.PreflightInit(body); err != nil {
 		req.Control.ExecutorFailed(fmt.Errorf("subprocess backend configured beyond the frame limit: %w", err))
 		return RunOutcome{}, nil
 	}
@@ -242,7 +250,6 @@ func (s *SubprocessExecutor) Run(ctx context.Context, req RunRequest) (RunOutcom
 	r := &guestRun{
 		req:        req,
 		hooks:      s.hooks,
-		memBytes:   mem,
 		reqQ:       make(chan wire.Frame, 2),
 		wrQ:        make(chan writeJob, 2),
 		fail:       make(chan error, 3),
@@ -278,7 +285,11 @@ func (s *SubprocessExecutor) Run(ctx context.Context, req RunRequest) (RunOutcom
 		s.hooks.OnSpawn(g.PID(), g.Leaf())
 	}
 	r.conn = wire.NewConn(streamRW{r: g.Stdout(), w: g.Stdin()}, hex.EncodeToString(epoch[:]), req.Generation)
+	return r.runOwner(body), nil
+}
 
+func (r *guestRun) runOwner(body wire.InitBody) RunOutcome {
+	g := r.g
 	// The exit watcher turns the Wait result into the run's exit fact
 	// and reports a death before completion the moment it happens, so
 	// an owner blocked in Host.Reserve is woken by the supervisor's stop
@@ -301,7 +312,11 @@ func (s *SubprocessExecutor) Run(ctx context.Context, req RunRequest) (RunOutcom
 	// The handshake runs on the owner alone: the reader goroutine must not
 	// start before hello/ready/init are through, or it would race the
 	// owner for the same buffered stream.
-	r.handshake()
+	if err := r.handshake(body); err != nil {
+		r.failRun(err)
+		r.cleanup()
+		return r.outcome()
+	}
 	if !r.hasFailed() {
 		r.started = true
 		r.wg.Add(3)
@@ -311,7 +326,7 @@ func (s *SubprocessExecutor) Run(ctx context.Context, req RunRequest) (RunOutcom
 		r.loop()
 	}
 	r.cleanup()
-	return r.outcome(), nil
+	return r.outcome()
 }
 
 type streamRW struct {
@@ -350,29 +365,26 @@ func toWireTools(tools []ToolDescriptor) []wire.ToolDescriptor {
 	return out
 }
 
-func (r *guestRun) handshake() {
+func subprocessInit(req RunRequest, mem uint64, discovery bool, corpus []string) wire.InitBody {
+	return wire.InitBody{Source: req.Source, Tools: toWireTools(req.Tools), Limits: toWireLimits(req.Limits, mem), Discovery: discovery, SearchCorpus: corpus}
+}
+
+func (r *guestRun) handshake(body wire.InitBody) error {
 	if err := r.conn.Send(wire.KindHello, 0, 0, wire.HelloBody{EngineVersion: wire.EngineVersion}); err != nil {
-		r.abnormal("hello", err)
-		return
+		return fmt.Errorf("hello: %w", err)
 	}
 	f, err := r.conn.Recv()
 	if err != nil {
-		r.abnormal("ready", err)
-		return
+		return fmt.Errorf("ready: %w", err)
 	}
 	var rb wire.ReadyBody
 	if f.Kind != wire.KindReady || wire.DecodeBody(f, &rb) != nil || rb.EngineVersion != wire.EngineVersion {
-		r.abnormal("engine handshake mismatch", fmt.Errorf("kind %s", f.Kind))
-		return
+		return fmt.Errorf("engine handshake mismatch: kind %s", f.Kind)
 	}
-	init, err := wire.MarshalBody(wire.InitBody{Source: r.req.Source, Tools: toWireTools(r.req.Tools), Limits: toWireLimits(r.req.Limits, r.memBytes)})
-	if err != nil {
-		r.abnormal("encode init", err)
-		return
+	if err := r.conn.Send(wire.KindInit, 0, 0, body); err != nil {
+		return fmt.Errorf("init: %w", err)
 	}
-	if err := r.conn.Send(wire.KindInit, 0, 0, init); err != nil {
-		r.abnormal("init", err)
-	}
+	return nil
 }
 
 // loop is the proxy owner: the only goroutine that calls Submit,

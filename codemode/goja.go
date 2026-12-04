@@ -127,7 +127,15 @@ type gojaVM struct {
 // can no longer submit calls or process callbacks. Any panic escaping the
 // script value walk (null.ToObject, throwing getters, host conversion) is
 // recovered here into a soft failure — it must never kill the process.
-func (g *GojaExecutor) Run(ctx context.Context, req RunRequest) (outcome RunOutcome, err error) {
+func (g *GojaExecutor) Run(ctx context.Context, req RunRequest) (RunOutcome, error) {
+	return g.RunWithDiscovery(ctx, req, nil, nil)
+}
+
+// DiscoveryInstructions returns the instructions for the synchronous globals.
+func (g *GojaExecutor) DiscoveryInstructions() string { return gojaDiscoveryInstructions }
+
+// RunWithDiscovery runs with the supplied catalog and execution-bound ranker.
+func (g *GojaExecutor) RunWithDiscovery(ctx context.Context, req RunRequest, catalog []DiscoveryTool, rank DiscoveryRank) (outcome RunOutcome, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			outcome = RunOutcome{Failure: &Failure{
@@ -137,10 +145,10 @@ func (g *GojaExecutor) Run(ctx context.Context, req RunRequest) (outcome RunOutc
 			err = nil
 		}
 	}()
-	return g.run(ctx, req)
+	return g.run(ctx, req, catalog, rank)
 }
 
-func (g *GojaExecutor) run(_ context.Context, req RunRequest) (RunOutcome, error) {
+func (g *GojaExecutor) run(_ context.Context, req RunRequest, catalog []DiscoveryTool, rank DiscoveryRank) (RunOutcome, error) {
 	if len(req.Source) > req.Limits.SourceBytes {
 		return RunOutcome{Failure: &Failure{Kind: FailureScript, Message: fmt.Sprintf("source is %d bytes, over the %d-byte limit", len(req.Source), req.Limits.SourceBytes)}}, nil
 	}
@@ -164,10 +172,10 @@ func (g *GojaExecutor) run(_ context.Context, req RunRequest) (RunOutcome, error
 	vm.installConsole(global)
 	vm.installOutput(global)
 	vm.installTools(global)
-
-	if len(req.Tools) == 0 {
-		// still register an (empty) tools object so scripts fail loudly on
-		// access rather than on a missing global
+	if catalog != nil {
+		if !vm.installDiscovery(global, catalog, rank) || req.Control.StopRequested() {
+			return RunOutcome{}, nil
+		}
 	}
 
 	wrapped := "(async () => {\n" + req.Source + "\n})()"

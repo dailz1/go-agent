@@ -402,24 +402,25 @@ func TestBackgroundSharedDescriptionBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := []Option{WithBackground(ctx), WithToolName(strings.Repeat("a", 64)), WithWaitToolName(strings.Repeat("b", 64))}
-	cfg := Config{YieldAfter: time.Duration(1<<63 - 1).Truncate(time.Millisecond)}
+	cfg := Config{YieldAfter: time.Duration(1<<63 - 1).Truncate(time.Millisecond), DescriptionBudget: 20000}
 	f, err := Connect(ctx, src, model, cfg, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wait, _ := model.Get(f.bg.wait.name)
 	total := utf8.RuneCountInString(f.ToolInfo().Description) + utf8.RuneCountInString(wait.Info().Description)
+	head := total - utf8.RuneCountInString(f.owned.gen.docs.Declarations)
 	if raw, err := json.Marshal(wait.Info().Parameters); err != nil || len(raw) > 2048 || wait.Info().RequiresApproval {
 		t.Fatalf("invalid wait surface: %s (%v)", raw, err)
 	}
 	f.Close()
-	for _, offset := range []int{0, -1} {
+	for _, budget := range []int{total, total - 1, head, head - 1} {
 		if err := src.Replace(h); err != nil {
 			t.Fatal(err)
 		}
-		cfg.DescriptionBudget = total + offset
+		cfg.DescriptionBudget = budget
 		mode, err := Connect(ctx, src, model, cfg, opts...)
-		if offset == -1 {
+		if budget < head {
 			if err == nil || len(model.List()) != 0 {
 				t.Fatalf("over-budget Connect registered wrappers: %v", err)
 			}
@@ -427,6 +428,13 @@ func TestBackgroundSharedDescriptionBudget(t *testing.T) {
 		}
 		if err != nil {
 			t.Fatal(err)
+		}
+		want := "0 listed, 1 omitted"
+		if budget == total {
+			want = "1 listed, 0 omitted"
+		}
+		if !strings.Contains(mode.ToolInfo().Description, want) {
+			t.Fatalf("budget %d missing %q", budget, want)
 		}
 		t.Cleanup(mode.Close)
 		oldWait, _ := model.Get(mode.bg.wait.name)
@@ -440,13 +448,14 @@ func TestBackgroundSharedDescriptionBudget(t *testing.T) {
 		if err := src.Replace(&more); err != nil {
 			t.Fatal(err)
 		}
-		if err := mode.Refresh(); err == nil {
-			t.Fatal("Refresh exceeded combined budget by one rune")
+		if err := mode.Refresh(); err != nil {
+			t.Fatalf("refresh must omit the grown declaration: %v", err)
 		}
 		gotRun, _ := model.Get(mode.Name())
 		gotWait, _ := model.Get(mode.bg.wait.name)
-		if gotRun != oldRun || gotWait != oldWait || mode.CatalogVersion() != oldGen {
-			t.Fatal("failed Refresh changed a wrapper or generation")
+		if gotRun == oldRun || gotWait != oldWait || mode.CatalogVersion() == oldGen ||
+			!strings.Contains(mode.ToolInfo().Description, "0 listed, 1 omitted") {
+			t.Fatal("refresh must replace only the run wrapper and omit the declaration")
 		}
 		mode.Close()
 	}

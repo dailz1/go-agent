@@ -954,7 +954,10 @@ func TestEndToEndScriptFlow(t *testing.T) {
 	if !strings.Contains(desc, "// \"applyTag\"") {
 		t.Fatalf("run_code description missing applyTag name fallback: %q", desc)
 	}
-	if n := len([]rune(desc)); n > 4096 {
+	if !strings.Contains(desc, "0 omitted") {
+		t.Fatalf("expected all declarations inline: %q", desc)
+	}
+	if n := len([]rune(desc)); n > DefaultDescriptionBudget {
 		t.Fatalf("run_code description over default budget: %d runes", n)
 	}
 	res := runScript(t, wrapper, `const r1 = await tools["listIssues"]({projectId: "P1"});
@@ -1256,32 +1259,34 @@ func TestDescriptionBudgetBoundary(t *testing.T) {
 		"integer",
 		"1 schema constructs are degraded",
 		"Executes a JavaScript (ECMAScript subset; no Node APIs) script against the business tools",
-		"Declarations follow.",
+		"1 listed, 0 omitted",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Fatalf("assembled description missing %q: %q", want, desc)
 		}
 	}
 	r := len([]rune(desc))
-	if r >= 4096 {
-		t.Fatalf("reference pool must fit the default budget, got %d runes", r)
-	}
 	// A budget exactly equal to the assembled size succeeds (the check is
-	// strictly greater-than); one rune under fails hard.
+	// strictly greater-than); one rune under omits the whole declaration.
 	_, eq, err := connectCjk(t, r)
 	if err != nil {
 		t.Fatalf("budget equal to the assembled size must succeed: %v", err)
 	}
-	if len([]rune(eq.gen.description)) != r {
+	if eq.gen.description != desc {
 		t.Fatalf("assembled description must be identical across fresh connects")
 	}
-	_, _, err = connectCjk(t, r-1)
-	if err == nil {
-		t.Fatalf("budget one rune under the assembled size must fail")
+	head := r - len([]rune(big.gen.docs.Declarations))
+	for _, budget := range []int{r - 1, head} {
+		_, omitted, err := connectCjk(t, budget)
+		if err != nil || !strings.Contains(omitted.gen.description, "0 listed, 1 omitted") || omitted.gen.docs.Declarations != "" {
+			t.Fatalf("budget %d must omit whole declaration: %v", budget, err)
+		}
+		assertDiscoveryDetail(t, omitted, big.gen.tools[0], big.gen.tools[0].Description)
 	}
-	if !strings.Contains(err.Error(), fmt.Sprintf("needs %d runes, over the %d-rune budget", r, r-1)) ||
-		!strings.Contains(err.Error(), "WithToolFilter") {
-		t.Fatalf("budget error must name size, budget and host levers: %v", err)
+	_, _, err = connectCjk(t, head-1)
+	want := fmt.Sprintf("codemode description head needs %d runes, over the %d-rune budget (increase DescriptionBudget)", head, head-1)
+	if err == nil || err.Error() != want {
+		t.Fatalf("head budget error = %v, want %s", err, want)
 	}
 }
 
@@ -1313,18 +1318,17 @@ func TestConnectBudgetOverflowAndLevers(t *testing.T) {
 	}
 
 	m, err := Connect(context.Background(), source, model, Config{})
-	if err == nil {
-		m.Close()
-		t.Fatalf("default budget must reject a 10000-rune description")
+	if err != nil {
+		t.Fatalf("default budget must omit a 10000-rune description: %v", err)
 	}
-	msg := err.Error()
-	for _, want := range []string{fmt.Sprintf("needs %d runes", total), "over the 4096-rune budget", "WithToolFilter", "DescriptionBudget"} {
-		if !strings.Contains(msg, want) {
-			t.Fatalf("error must mention %q: %v", want, err)
-		}
+	if got := m.ToolInfo().Description; !strings.Contains(got, "0 listed, 1 omitted") || strings.Contains(got, long) {
+		t.Fatalf("long declaration was not wholly omitted: %q", got)
 	}
-	if n := len(model.List()); n != 0 {
-		t.Fatalf("failed connect must register nothing, got %d entries", n)
+	head := len([]rune(m.ToolInfo().Description))
+	m.Close()
+	if _, err := Connect(context.Background(), source, model, Config{DescriptionBudget: head - 1}); err == nil ||
+		!strings.Contains(err.Error(), "description head needs") || len(model.List()) != 0 {
+		t.Fatalf("fixed-head overflow must fail before registering: %v", err)
 	}
 
 	// WithToolFilter keeps the short tool only: catalog and allow-set both
@@ -1358,7 +1362,7 @@ func TestConnectBudgetOverflowAndLevers(t *testing.T) {
 	// The catalog counts exactly one exposed tool, and the filtered-out
 	// tool is unreachable from the script: its name resolves to no function
 	// and the tool never executes.
-	if !strings.Contains(wrapper3.gen.description, "Tools exposed: 1.") {
+	if !strings.Contains(wrapper3.gen.description, "Tools exposed: 1 (1 listed, 0 omitted)") {
 		t.Fatalf("filtered catalog must expose exactly one tool: %q", wrapper3.gen.description)
 	}
 	res2 := runScript(t, wrapper3, `try { return await tools["查数据"]({q: 1}); } catch (e) { return "caught"; }`)
@@ -1370,13 +1374,13 @@ func TestConnectBudgetOverflowAndLevers(t *testing.T) {
 	}
 }
 
-func TestRefreshBudgetOverflowKeepsOldGeneration(t *testing.T) {
+func TestRefreshDeclarationGrowthPublishes(t *testing.T) {
 	source := tool.NewRegistry()
 	model := tool.NewRegistry()
 	if err := source.Register(&cjkTool{desc: "短用途"}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	m, err := Connect(context.Background(), source, model, Config{})
+	m, err := Connect(context.Background(), source, model, Config{DescriptionBudget: 3500})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -1385,26 +1389,26 @@ func TestRefreshBudgetOverflowKeepsOldGeneration(t *testing.T) {
 	wrapper := current.(*runCodeTool)
 	before, vBefore := wrapper.gen.description, wrapper.gen.version
 
-	// Same name and schema, now a description that cannot fit: refresh
-	// must fail before publication and keep the old generation.
+	// Same name and schema, now a declaration that cannot fit.
 	if err := source.Replace(&cjkTool{desc: strings.Repeat("长", 5000)}); err != nil {
 		t.Fatalf("replace: %v", err)
 	}
-	if err := m.Refresh(); err == nil {
-		t.Fatalf("refresh must fail over budget")
-	} else if !strings.Contains(err.Error(), "over the 4096-rune budget") {
-		t.Fatalf("refresh error must name the budget: %v", err)
+	if err := m.Refresh(); err != nil {
+		t.Fatalf("refresh should publish the omitted declaration: %v", err)
 	}
 	current2, _ := model.Get(m.Name())
-	if wrapper2, ok := current2.(*runCodeTool); !ok || wrapper2 != wrapper {
-		t.Fatalf("failed refresh must keep the published wrapper")
+	wrapper2 := current2.(*runCodeTool)
+	if wrapper2 == wrapper || !strings.Contains(wrapper2.gen.description, "0 listed, 1 omitted") {
+		t.Fatalf("refresh did not publish a new wrapper with an omission")
 	}
 	if wrapper.gen.version != vBefore || wrapper.gen.description != before {
 		t.Fatalf("old wrapper must keep its published generation")
 	}
-	res := runScript(t, wrapper, `return (await tools["查数据"]({q: 1})).value;`)
-	if res.IsError() {
-		t.Fatalf("old wrapper must still run after a failed refresh: %s", res.Content)
+	for _, tc := range []struct {
+		w    *runCodeTool
+		want string
+	}{{wrapper, "短用途"}, {wrapper2, strings.Repeat("长", 5000)}} {
+		assertDiscoveryDetail(t, tc.w, wrapper.gen.tools[0], tc.want)
 	}
 }
 

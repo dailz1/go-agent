@@ -58,7 +58,7 @@ epoch 是宿主为每次 Run 生成的随机 128-bit 标识，seq 每个方向�
 | 方向与 kind | body | 完成条件 |
 | --- | --- | --- |
 | 宿主→`hello`；子→`ready` | `{"engine_version":string}` | 版本、引擎、epoch、generation 全匹配，引擎版本要求精确相等 |
-| 宿主→`init` | `{"source","tools","limits"}` | 子进程校验后安装代理，调用原 goja Run；init 发出前没有脚本运行 |
+| 宿主→`init` | `{"source","tools","limits","discovery"?,"search_corpus"?}` | 子进程校验后安装代理；启用发现时在 cgroup 内重建声明和索引，再启动脚本 |
 | 子→`submit`；宿主→`submitted` | 请求 `{"name","args"}`；应答 `{"failure","stopped"}` | 宿主调真实 Submit；`stopped` 取自调用后的真实 `StopRequested()`，是子进程唯一可据此 interrupt 的信号，绝不从 FailureKind 推断 |
 | 子→`reserve`；宿主→`reply` | 成功 `{"ok":true,"value"}`；失败 `{"ok":true,"failure"}`，失败载荷只在 `failure.value` 放一份；无预留 `{"ok":false}` | 宿主成功 Reserve 后先把 CallID 记入 open 集合，再发送 |
 | 子→`finish`；宿主→`finished` | 均为 `{}` | 宿主做一次 open→closed 转换并调用一次 `FinishDelivery`；子进程收到确认后才继续下一次 Reserve |
@@ -67,6 +67,8 @@ epoch 是宿主为每次 Run 生成的随机 128-bit 标识，seq 每个方向�
 | 子→`done`；宿主→`exit` | `{"value","value_omitted","images","failure"}`；`{}` | done 只是候选：`failure.kind` 只允许 script、result_encoding、internal，internal 立即触发 `ExecutorFailed`；宿主接受后登记 expected-exit 再发 exit |
 
 单未应答请求规则由 reader 在短锁内登记、writer 完整写出应答后解除；若上一个应答仍在写入时收到新请求，reader 等待那次写入完成再判定，防止把"子进程刚读到应答就发下一请求"误报成错序。
+
+发现使用 wire v2，宿主和 guest 须同版升级；旧版在握手中拒绝，不发送 `init`。`search_corpus` 由宿主从绑定代提取，与 `tools` 同下标。spawn 前对实际待发的 `init` 做 `PreflightInit`，发现字段合计另计固定 40 字节，每份语料另计 `4 + 6*len(text)`；溢出或超 16 MiB 拒绝启动。省略广告中的声明不会缩小 `init`。
 
 发送前的预算预检由 `wire.Preflight` 完成，三组公式均在发送 init 前验证，乘加带溢出检查：标准失败 reply 为 `1024 + 12·HostResultBytes + 128·(MaxImages+1) + 6·512`，默认值下等于 12,588,160 字节；每个工具名的 submit 为 `1024 + (6·len(name)+2) + 6·ArgsBytes`；done 空图片基础载荷为 `1024 + 6·OutputBytes + 6·512`。默认预算下 1 MiB 控制字符 Content 的合法 tool_error 完整传递且可被脚本 catch；线上若再次携带第二份 ToolValue，`ValidateReply` 拒绝。重复图片引用的次数没有 MaxImages 上界，足够大的合法数组仍可能超帧并以 internal 中断轮次，这是已披露的后端差异。child 侧 done 的处理分两步：保守估算（每字节按六倍计）在帧内时直接发送；估算超出时改为精确编码一次再判定，只拒绝确实放不下的载荷——这一步的工作内存由 child 的 cgroup 配额约束，超限载荷会被 OOM kill 按 internal 结束，不会无界增长；这是对原设计"不构造超大缓冲"的已披露偏差。宿主侧 reply 在任何 IPC 缓冲构造之前按已编码字节的实际长度检查（桥先把 ToolValue 限制在 HostResultBytes 内，含非标准 Status 字符串），超限按 internal 结束。
 
