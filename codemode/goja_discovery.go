@@ -2,6 +2,7 @@ package codemode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -154,6 +155,9 @@ func (vm *gojaVM) installDiscovery(global *goja.Object, catalog []DiscoveryTool,
 		for n := 0; ; n++ {
 			r, _, err := reader.ReadRune()
 			if err != nil {
+				if errors.Is(err, goja.InvalidRuneError) {
+					invalid("searchTools query contains an unpaired surrogate")
+				}
 				break
 			}
 			if n == maxRunes {

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	goja "github.com/dop251/goja"
 	"github.com/dop251/goja/parser"
@@ -307,7 +308,10 @@ func writeConsoleString(control Control, arg goja.Value) {
 		for {
 			r, _, err := reader.ReadRune()
 			if err != nil {
-				break
+				if !errors.Is(err, goja.InvalidRuneError) {
+					break
+				}
+				r = utf8.RuneError
 			}
 			chunk = append(chunk, r)
 			if len(chunk) == cap(chunk) {
@@ -417,7 +421,7 @@ func (vm *gojaVM) submitBinding(name string, call goja.FunctionCall) goja.Value 
 				encErr = &Failure{Kind: FailureArgsInvalid, Message: "arguments could not be encoded"}
 			}
 		}()
-		enc := newBoundedEncoder(rt, vm.req.Limits.ProjectionDepth, vm.req.Limits.ProjectionElements, vm.req.Limits.ArgsBytes)
+		enc := newBoundedEncoder(rt, vm.req.Limits.ProjectionDepth, vm.req.Limits.ProjectionElements, vm.req.Limits.ArgsBytes, rejectUnpairedSurrogates)
 		r, ferr := enc.encode(argsVal)
 		return r, ferr, enc.over
 	}()
@@ -609,7 +613,7 @@ func (vm *gojaVM) buildOutcome() RunOutcome {
 		}
 	}
 	budget := vm.req.Limits.OutputBytes - outputMarkerReserve
-	enc := newBoundedEncoder(vm.rt, vm.req.Limits.ProjectionDepth, vm.req.Limits.ProjectionElements, budget)
+	enc := newBoundedEncoder(vm.rt, vm.req.Limits.ProjectionDepth, vm.req.Limits.ProjectionElements, budget, replaceUnpairedSurrogates)
 	raw, encErr := enc.encode(value)
 	if encErr != nil {
 		return RunOutcome{Failure: encErr}
@@ -635,27 +639,40 @@ func truncateMessage(s string) string {
 	return cutAtRuneBoundary(s, cap)
 }
 
+// surrogatePolicy selects what writeStringValue does when Goja's reader
+// reports an unpaired UTF-16 surrogate (a code unit in D800–DFFF without its
+// pair, e.g. half of an astral character left by slice). The reader reports
+// it after consuming that unit, so replacing the unit loses nothing else.
+type surrogatePolicy uint8
+
+const (
+	rejectUnpairedSurrogates surrogatePolicy = iota
+	replaceUnpairedSurrogates
+)
+
 // boundedEncoder walks a goja.Value incrementally into a fixed-capacity
 // JSON writer: no full Stringify-then-truncate, no full Export of the whole
 // tree. Property access may run script getters; that stays on the
 // owner goroutine inside the execution deadline.
 type boundedEncoder struct {
-	rt          *goja.Runtime
-	buf         []byte
-	budget      int
-	over        bool
-	depth       int
-	maxDepth    int
-	elements    int
-	maxElements int
-	seen        map[*goja.Object]bool
+	rt              *goja.Runtime
+	buf             []byte
+	budget          int
+	over            bool
+	depth           int
+	maxDepth        int
+	elements        int
+	maxElements     int
+	seen            map[*goja.Object]bool
+	surrogatePolicy surrogatePolicy
 }
 
-func newBoundedEncoder(rt *goja.Runtime, maxDepth, maxElements, budget int) *boundedEncoder {
+func newBoundedEncoder(rt *goja.Runtime, maxDepth, maxElements, budget int, policy surrogatePolicy) *boundedEncoder {
 	return &boundedEncoder{
 		rt: rt, budget: budget,
 		maxDepth: maxDepth, maxElements: maxElements,
-		seen: make(map[*goja.Object]bool),
+		seen:            make(map[*goja.Object]bool),
+		surrogatePolicy: policy,
 	}
 }
 
@@ -690,8 +707,7 @@ func (enc *boundedEncoder) value(v goja.Value, depth int) *Failure {
 	}
 	switch {
 	case goja.IsString(v):
-		enc.writeStringValue(v)
-		return nil
+		return enc.writeStringValue(v)
 	case goja.IsNumber(v):
 		if !finiteJSONNumber(v) {
 			return &Failure{Kind: FailureEncoding, Message: "value contains a non-finite number"}
@@ -858,28 +874,39 @@ func (enc *boundedEncoder) forEachOwnKey(obj *goja.Object, visit func(key string
 
 // writeStringValue streams the string through goja's RuneReader instead of
 // materializing the whole Go string first: a guest-built large UTF-16
-// string never lands as one host allocation.
-func (enc *boundedEncoder) writeStringValue(v goja.Value) {
+// string never lands as one host allocation. An unpaired surrogate is
+// rejected or written as U+FFFD according to enc.surrogatePolicy.
+func (enc *boundedEncoder) writeStringValue(v goja.Value) *Failure {
 	if enc.over || !enc.write(`"`) {
-		return
+		return nil
 	}
 	sv, ok := v.(goja.String)
 	if !ok {
 		enc.writeStringJSON(v.String())
-		return
+		return nil
 	}
 	reader := sv.Reader()
 	for {
 		if enc.over {
-			return
+			return nil
 		}
 		r, _, err := reader.ReadRune()
 		if err != nil {
-			break
+			if !errors.Is(err, goja.InvalidRuneError) {
+				break
+			}
+			if enc.surrogatePolicy != replaceUnpairedSurrogates {
+				return &Failure{
+					Kind:    FailureEncoding,
+					Message: "argument string contains an unpaired surrogate; call toWellFormed() if replacement is intended",
+				}
+			}
+			r = utf8.RuneError
 		}
 		enc.writeJSONRune(r)
 	}
 	enc.write(`"`)
+	return nil
 }
 
 // writeStringJSON escapes an already-materialized Go string rune by rune

@@ -177,13 +177,91 @@ func TestDiscoveryQueryAstralBoundary(t *testing.T) {
 	}
 	got, err := rt.RunString(`
 		if (searchTools(s).length !== 0) throw Error("expected empty rank");
-		try { searchTools("𐐀".repeat(257)); } catch (e) { e.kind; }
+		try { searchTools("𐐀".repeat(257)); } catch (e) { e.kind + ":" + e.message; }
 	`)
-	if err != nil || got.String() != "args_invalid" {
-		t.Fatalf("astral boundary: %v, %v", got, err)
+	if want := "args_invalid:searchTools query exceeds 256 runes"; err != nil || got.String() != want {
+		t.Fatalf("astral boundary: %v, %q (want %q)", err, got, want)
 	}
 	if len([]rune(ranked)) != 256 || len(ranked) != 1024 {
 		t.Fatalf("ranked query has %d runes and %d bytes", len([]rune(ranked)), len(ranked))
+	}
+}
+
+func TestDiscoveryQueryLoneSurrogateRejected(t *testing.T) {
+	for _, expr := range []string{
+		`"\uDC00read files"`,
+		`("read files \uD800in the workspace").repeat(5)`,
+		`("read files \uD800in the workspace").repeat(50)`,
+	} {
+		rt := goja.New()
+		vm := &gojaVM{rt: rt, req: RunRequest{Control: nopControl{}}}
+		ranked := 0
+		vm.installDiscovery(rt.GlobalObject(), nil, func(string, int) ([]DiscoveryMatch, *Failure, bool) {
+			ranked++
+			return nil, nil, false
+		})
+		query := flatFixture(t, rt, expr)
+		if err := rt.Set("q", query); err != nil {
+			t.Fatal(err)
+		}
+		got, err := rt.RunString(`(() => { try { searchTools(q); return "ranked"; } catch (e) { return e.kind + ":" + e.message; } })()`)
+		if err != nil {
+			t.Fatalf("%s: %v", expr, err)
+		}
+		if want := "args_invalid:searchTools query contains an unpaired surrogate"; got.String() != want {
+			t.Fatalf("%s: got %q, want %q", expr, got.String(), want)
+		}
+		if ranked != 0 {
+			t.Fatalf("%s: rank reached %d times", expr, ranked)
+		}
+	}
+}
+
+func TestDiscoveryQueryLoneSurrogatePriority(t *testing.T) {
+	rt := goja.New()
+	vm := &gojaVM{rt: rt, req: RunRequest{Control: nopControl{}}}
+	var ranked string
+	calls := 0
+	vm.installDiscovery(rt.GlobalObject(), nil, func(q string, _ int) ([]DiscoveryMatch, *Failure, bool) {
+		ranked, calls = q, calls+1
+		return nil, nil, false
+	})
+	search := func(q goja.Value) string {
+		t.Helper()
+		if err := rt.Set("q", q); err != nil {
+			t.Fatal(err)
+		}
+		got, err := rt.RunString(`(() => { try { searchTools(q); return "ranked"; } catch (e) { return e.message; } })()`)
+		if err != nil {
+			t.Fatalf("searchTools: %v", err)
+		}
+		return got.String()
+	}
+	cases := []struct{ expr, want string }{
+		{`["x".repeat(256), "\uDC00"].join("")`, "searchTools query contains an unpaired surrogate"},
+		{`["x".repeat(257), "\uDC00"].join("")`, "searchTools query exceeds 256 runes"},
+	}
+	for _, c := range cases {
+		if got := search(flatFixture(t, rt, c.expr)); got != c.want {
+			t.Fatalf("%s: got %q, want %q", c.expr, got, c.want)
+		}
+	}
+	rope, err := rt.RunString(`(() => { let q = "read files in the workspace and list the names\uD800"; return q + " and more"; })()`)
+	if err != nil || !isConcatString(rope.(goja.String)) {
+		t.Fatalf("fixture must be a rope, got %T (%v)", rope, err)
+	}
+	if err := rt.Set("r", rope); err != nil {
+		t.Fatal(err)
+	}
+	got, err := rt.RunString(`(() => { try { searchTools(r); return "ranked"; } catch (e) { return e.message; } })()`)
+	if err != nil || got.String() != "searchTools requires a plain string query; concatenated strings are rejected, write the query as one string literal" {
+		t.Fatalf("rope: %v, %q", err, got)
+	}
+	if calls != 0 {
+		t.Fatalf("rank reached %d times for refused queries", calls)
+	}
+	if got := search(flatFixture(t, rt, `"read \uFFFD files"`)); got != "ranked" || ranked != "read \uFFFD files" || calls != 1 {
+		t.Fatalf("literal U+FFFD query: %q ranked %q calls %d", got, ranked, calls)
 	}
 }
 
