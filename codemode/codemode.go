@@ -104,30 +104,70 @@ var toolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // values are rejected by Connect. GuestSteps/GuestMemoryBytes are capability
 // gates: setting them on a backend whose Profile does not declare the
 // corresponding domain is a hard error, never a silent no-op.
+//
+// YieldAfter, ResultRetention and MaxRunRecords exist only with
+// WithBackground; setting any of them without it is rejected by Connect.
 type Config struct {
+	// WallClock bounds one execution from admission to stop; each nested
+	// approval phase extends it by its own duration. Default 60s.
 	WallClock time.Duration
-	// ApprovalWaitTimeout bounds each nested approval, including slot queueing.
+	// ApprovalWaitTimeout bounds each nested approval, including slot queueing;
+	// expiry settles the call as denied. Default 2m.
 	ApprovalWaitTimeout time.Duration
-	YieldAfter          time.Duration
-	ResultRetention     time.Duration
-	MaxRunRecords       int
-	VMExitTimeout       time.Duration
-	HostDrainTimeout    time.Duration
-	MaxLiveRuns         int
-	MaxCalls            int
-	MaxHostConcurrency  int
-	SourceBytes         int
-	ArgsBytes           int
-	HostResultBytes     int
-	HostDataBytes       int
-	MaxImages           int
-	StdoutBytes         int
-	OutputBytes         int
-	ProjectionDepth     int
-	ProjectionElements  int
-	DescriptionBudget   int
-	GuestSteps          uint64
-	GuestMemoryBytes    uint64
+	// YieldAfter is how long a background run may hold its first response
+	// before continuing unobserved, and the ceiling and default of wait_ms.
+	// Whole milliseconds only. Default 10s.
+	YieldAfter time.Duration
+	// ResultRetention is how long an unread terminal result of a background
+	// run stays retrievable through wait_code. Default 10m.
+	ResultRetention time.Duration
+	// MaxRunRecords caps the run records a background instance retains; it
+	// must be at least MaxLiveRuns. Default 32.
+	MaxRunRecords int
+	// VMExitTimeout is how long a stop waits for the VM to exit. Default 1s.
+	VMExitTimeout time.Duration
+	// HostDrainTimeout is how long a stop waits for host workers; the
+	// response waits at most the larger of it and VMExitTimeout. Default 5s.
+	HostDrainTimeout time.Duration
+	// MaxLiveRuns caps the executions admitted at once per instance; with
+	// WithBackground zero means DefaultBackgroundMaxLiveRuns. Default 2.
+	MaxLiveRuns int
+	// MaxCalls caps the nested tool calls one execution may make. Default 64.
+	MaxCalls int
+	// MaxHostConcurrency is the per-execution host worker pool size. Default 4.
+	MaxHostConcurrency int
+	// SourceBytes caps the script source. Default 64 KiB.
+	SourceBytes int
+	// ArgsBytes caps the encoded arguments of one nested call. Default 64 KiB.
+	ArgsBytes int
+	// HostResultBytes caps one tool result bridged into the script. Default 1 MiB.
+	HostResultBytes int
+	// HostDataBytes caps the cumulative payload bridged into one execution.
+	// Default 8 MiB.
+	HostDataBytes int
+	// MaxImages caps the images one execution may select. Default 8.
+	MaxImages int
+	// StdoutBytes caps captured console output per execution. Default 64 KiB.
+	StdoutBytes int
+	// OutputBytes caps the final output; WithBackground requires at least
+	// 4 KiB. Default 1 MiB.
+	OutputBytes int
+	// ProjectionDepth caps the nesting depth of a script value projected to
+	// JSON. Default 32.
+	ProjectionDepth int
+	// ProjectionElements caps the number of elements of a script value
+	// projected to JSON. Default 100000.
+	ProjectionElements int
+	// DescriptionBudget caps the run_code (and wait_code) description, in
+	// runes. Default 8192.
+	DescriptionBudget int
+	// GuestSteps is the interpreter step limit per execution, accepted only
+	// by an executor whose Profile declares GuestStepLimit; no built-in does.
+	GuestSteps uint64
+	// GuestMemoryBytes is the guest memory limit per execution, accepted only
+	// by an executor whose Profile declares GuestMemoryBytes (the subprocess
+	// backend, whose own default is DefaultGuestMemory).
+	GuestMemoryBytes uint64
 }
 
 // resolvedConfig is a validated Config with defaults applied.
