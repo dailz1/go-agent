@@ -1209,19 +1209,19 @@ func (a *Agent) applyToolResultLimit(call *llm.ToolUseBlock, result *tool.ToolRe
 	return limitedResult
 }
 
-func (a *Agent) executeTool(ctx context.Context, call *llm.ToolUseBlock) (result *tool.ToolResult, err error) {
+func (a *Agent) admitTool(ctx context.Context, call *llm.ToolUseBlock) (t tool.Tool, result *tool.ToolResult, err error) {
 	t, ok := a.registry.Get(call.Name)
 	if !ok {
-		return tool.NewErrorResult("tool %q not found", call.Name), nil
+		return nil, tool.NewErrorResult("tool %q not found", call.Name), nil
 	}
 
 	info, err := toolInfoAtPlannerBoundary(t)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if info.RequiresApproval {
 		if a.approvalFn == nil {
-			return tool.NewErrorResult("tool %q requires approval but no approval callback is configured", call.Name), nil
+			return nil, tool.NewErrorResult("tool %q requires approval but no approval callback is configured", call.Name), nil
 		}
 		a.logger.Warn("tool requires approval",
 			"tool_name", call.Name,
@@ -1229,18 +1229,18 @@ func (a *Agent) executeTool(ctx context.Context, call *llm.ToolUseBlock) (result
 		)
 		approved, err := a.approveAtPlannerBoundary(info, call.Input)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !approved {
 			a.logger.Warn("tool execution rejected",
 				"tool_name", call.Name,
 				"tool_call_id", call.ID,
 			)
-			return tool.NewErrorResult("tool %q execution rejected by user", call.Name), nil
+			return nil, tool.NewErrorResult("tool %q execution rejected by user", call.Name), nil
 		}
 	}
 
-	return a.executeToolHandle(ctx, call, t)
+	return t, nil, nil
 }
 
 func messageText(msg *llm.Message) string {

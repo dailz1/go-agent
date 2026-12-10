@@ -20,10 +20,11 @@ const (
 )
 
 type toolSlot struct {
-	state  toolSlotState
-	result *tool.ToolResult
-	err    error
-	tool   tool.Tool
+	state           toolSlotState
+	result          *tool.ToolResult
+	err             error
+	tool            tool.Tool
+	errHasCallScope bool
 }
 
 type toolRound struct {
@@ -78,32 +79,63 @@ func (r *toolRound) observeAll() {
 // executeToolRound keeps the default lazy serial path separate from the
 // opt-in planner while both paths share ordered settlement.
 func (a *Agent) executeToolRound(ctx context.Context, iteration int, calls []*llm.ToolUseBlock, history *[]llm.Message, sess *persistence, yield func(AgentEvent, error) bool, w int) bool {
-	if a.toolConcurrency == 1 {
+	if a.toolRoundIsSerial() {
 		return a.executeToolRoundSerial(ctx, iteration, calls, history, sess, yield, w)
 	}
 	return a.executeToolRoundParallel(ctx, iteration, calls, history, sess, yield, w)
 }
 
 func (a *Agent) executeToolRoundSerial(ctx context.Context, iteration int, calls []*llm.ToolUseBlock, history *[]llm.Message, sess *persistence, yield func(AgentEvent, error) bool, w int) bool {
-	round := newToolRound(ctx, ctx, iteration, calls, history, sess, yield, w)
+	r := newToolRound(ctx, ctx, iteration, calls, history, sess, yield, w)
+	round, thread := iteration+sessionRoundBase(sess), threadOf(sess)
 	for index, call := range calls {
 		if ctx.Err() != nil {
-			round.slots[index].state = toolSlotMissing
-			round.observe(index)
-			return round.settle(index + 1)
+			return r.settleMissing(index)
 		}
-		result, err := a.executeTool(ctx, call)
+		t, result, err := a.admitTool(ctx, call)
+		slot := &r.slots[index]
+		if t != nil {
+			if a.toolExecutionHook != nil {
+				pre := ToolHookCall{
+					Phase: ToolHookPre, ThreadID: thread, Round: round,
+					CallID: call.ID, Name: call.Name, Args: bytes.Clone(call.Input),
+				}
+				refusal, hookErr := a.callToolExecutionHook(ctx, pre)
+				switch {
+				case hookErr != nil:
+					err = fmt.Errorf("iteration %d: tool %q pre hook: %w", iteration, call.Name, hookErr)
+					slot.errHasCallScope = true
+				case refusal != "":
+					result = tool.NewErrorResult("%s", refusal)
+				case ctx.Err() != nil:
+					return r.settleMissing(index)
+				}
+			}
+			if result == nil && err == nil {
+				result, err = a.executeToolHandle(ctx, call, t)
+			}
+		}
 		if err != nil {
-			round.slots[index] = toolSlot{state: toolSlotHardError, err: err}
+			slot.state, slot.err = toolSlotHardError, err
 		} else {
-			round.slots[index] = toolSlot{state: toolSlotResolved, result: a.applyToolResultLimit(call, result, round.window)}
+			*slot = toolSlot{state: toolSlotResolved, result: a.applyToolResultLimit(call, result, r.window)}
 		}
-		round.observe(index)
-		if !round.settle(index + 1) {
+		r.observe(index)
+		if !r.settle(index + 1) {
 			return false
 		}
 	}
 	return true
+}
+
+func (r *toolRound) settleMissing(index int) bool {
+	r.slots[index].state = toolSlotMissing
+	r.observe(index)
+	return r.settle(index + 1)
+}
+
+func (r *toolRound) callError(index int, err error) error {
+	return fmt.Errorf("iteration %d: tool %q: %w", r.iteration, r.calls[index].Name, err)
 }
 
 // settle is the sole history/event/commit path. Terminal errors always stop
@@ -147,7 +179,12 @@ func (r *toolRound) settle(frontier int) bool {
 		}
 	}
 	if r.hardIndex >= 0 && r.hardIndex < frontier {
-		r.yield(nil, fmt.Errorf("iteration %d: tool %q: %w", r.iteration, r.calls[r.hardIndex].Name, r.slots[r.hardIndex].err))
+		slot := r.slots[r.hardIndex]
+		err := slot.err
+		if !slot.errHasCallScope {
+			err = r.callError(r.hardIndex, err)
+		}
+		r.yield(nil, err)
 		return false
 	}
 	if r.missingIndex >= 0 && r.missingIndex < frontier {

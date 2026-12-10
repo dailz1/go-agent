@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/dailz1/go-agent/tool"
 )
@@ -38,4 +39,20 @@ func WithToolExecutionHook(fn ToolExecutionHook) Option {
 
 func (a *Agent) toolRoundIsSerial() bool {
 	return a.toolConcurrency == 1 || a.toolExecutionHook != nil
+}
+
+func threadOf(sess *persistence) string {
+	if sess == nil {
+		return ""
+	}
+	return sess.thread
+}
+
+func (a *Agent) callToolExecutionHook(ctx context.Context, call ToolHookCall) (refusal string, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("hook panicked: %v", recovered)
+		}
+	}()
+	return a.toolExecutionHook(ctx, call)
 }
