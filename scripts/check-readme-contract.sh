@@ -13,6 +13,8 @@ check_readme() {
 	grep -Fq "Go $go_version" "$file"
 	grep -Fq 'agenttool.New' "$file"
 	grep -Fq 'mcpbridge.Connect' "$file"
+	grep -Fq 'WithToolExecutionHook' "$file"
+	grep -Fq 'SyncThreadRecord' "$file"
 	grep -Fqx 'git clone https://github.com/dailz1/go-agent.git' "$file"
 	grep -Fqx 'cd go-agent' "$file"
 	grep -Fqx "export OPENAI_API_KEY='...'" "$file"

@@ -50,6 +50,12 @@ After settlement, `ResumeThread` returns `Cancelled=true` with detached canonica
 
 Upgrade notes: consumers must check `RunResult.Cancelled` on successful Resume; `RunInterruptedError` now carries `Settlement`. Custom Stores must support Schema 2. New cancellation records and checkpoints use Schema 2 (checkpoints also carry `codec_version:2`); old logs remain readable without migration, but old binaries cannot read the new format. The seven-event set and nonpersistent history entry points are unchanged.
 
+## Tool execution hook and durability confirmation
+
+`agent.WithToolExecutionHook` installs one synchronous callback and the kernel calls it at two fixed timings: Pre before an admitted tool executes, Post after its execution returns. Installing it forces serial dispatch even when `WithToolConcurrency` is configured higher, and it adds no new events and writes no session-log records; the seven-event set is unchanged. A Pre refusal becomes a soft error result for the model; Post cannot rewrite the returned result. The hook only sees tools this Agent dispatches directly: codemode in-script calls, child agents behind `agenttool`, and background side effects that keep running after the tool returns are not covered.
+
+`(*store.JSONLStore).SyncThreadRecord` confirms that one already-appended record reached disk. It appends nothing: it verifies the record at `want.Seq` (ID, Kind, Schema, Payload), reports a missing thread or record as an error without creating one, reports a content mismatch as `ErrRecordMismatch`, then syncs the thread file and its parent directories. The `Store` interface is unchanged; the method lives only on `*JSONLStore`, and backends without it must not unfreeze a thread after a settled redirect or evict a queued switch notification.
+
 ## Optional tool and approval observation
 
 The quickstart includes a simple echo tool. Ask explicitly for it, but treat model tool selection as best-effort manual observation. For deterministic allow/reject behavior, run:

@@ -50,6 +50,12 @@ module path 是 `github.com/dailz1/go-agent`，本仓库要求 Go 1.26.1。将�
 
 升级说明：调用者须检查成功 Resume 的 `RunResult.Cancelled`；`RunInterruptedError` 新增 `Settlement`。自定义 Store 必须支持 Schema 2。新取消记录和 checkpoint 使用 Schema 2（checkpoint 另带 `codec_version:2`）；旧日志无需迁移仍可读取，但旧二进制不能读取新格式。七种事件与非持久 history 入口不变。
 
+## 工具执行 hook 与落盘确认
+
+`agent.WithToolExecutionHook` 安装一个同步回调，内核在两个固定时机调用它：Pre 在获准的工具执行前，Post 在工具执行返回后。装了它即强制串行派发，`WithToolConcurrency` 配置更高也按串行；不新增事件、不写会话日志，七种事件不变。Pre 拒绝的文字以 soft error result 交给模型；Post 不能改写已返回的结果。回调只看到本 Agent 直接派发的工具：codemode 脚本内调用、`agenttool` 包装的 child agent、以及工具返回后仍在运行的后台副作用都不在覆盖范围内。
+
+`(*store.JSONLStore).SyncThreadRecord` 确认一条已追加的记录确实落盘。它不追加任何记录：在 `want.Seq` 位置比对记录（ID、Kind、Schema、Payload），线程或记录缺失按错误返回且不创建，内容不符返回 `ErrRecordMismatch`，然后同步线程文件及其父目录。`Store` 接口不变，该方法只存在于 `*JSONLStore`；没有该方法的后端不得解冻已结算改向的线程，也不得出箱清除排队的切换通知。
+
 ## 可选的工具与审批观察
 
 quickstart 包含一个简单的 echo tool。请明确要求使用它，但将模型的工具选择视为 best-effort 的手工观察。要获得确定性的 allow/reject 行为，请运行：
