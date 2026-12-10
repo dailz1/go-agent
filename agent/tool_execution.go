@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -113,6 +114,27 @@ func (a *Agent) executeToolRoundSerial(ctx context.Context, iteration int, calls
 			}
 			if result == nil && err == nil {
 				result, err = a.executeToolHandle(ctx, call, t)
+				if a.toolExecutionHook != nil {
+					post := ToolHookCall{
+						Phase: ToolHookPost, ThreadID: thread, Round: round,
+						CallID: call.ID, Name: call.Name, Args: bytes.Clone(call.Input), Err: err,
+					}
+					if result != nil {
+						post.Result = cloneToolResult(result)
+					}
+					// Post finalizes the call even when execution cancelled ctx.
+					refusal, postErr := a.callToolExecutionHook(ctx, post)
+					if postErr == nil && refusal != "" {
+						postErr = errors.New(refusal)
+					}
+					if postErr != nil {
+						postErr = fmt.Errorf("iteration %d: tool %q post hook: %w", iteration, call.Name, postErr)
+						if err != nil {
+							postErr = errors.Join(r.callError(index, err), postErr)
+						}
+						err, slot.errHasCallScope = postErr, true
+					}
+				}
 			}
 		}
 		if err != nil {
