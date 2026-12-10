@@ -52,6 +52,8 @@ type JSONLStore struct {
 	threads   map[string]*jsonlThread
 	drainDone chan struct{} // closed after the drain and unregister complete
 	drainErr  error         // the first closer's drain result
+	syncFile  func(*os.File) error
+	syncDirFn func(string) error
 }
 
 type jsonlThread struct {
@@ -89,7 +91,13 @@ func NewJSONL(dir string) (*JSONLStore, error) {
 	if existing := jsonlRegistry.dirs[abs]; existing != nil {
 		return nil, fmt.Errorf("store: jsonl store already open for %s", abs)
 	}
-	s := &JSONLStore{dir: abs, threads: make(map[string]*jsonlThread), drainDone: make(chan struct{})}
+	s := &JSONLStore{
+		dir:       abs,
+		threads:   make(map[string]*jsonlThread),
+		drainDone: make(chan struct{}),
+		syncFile:  (*os.File).Sync,
+		syncDirFn: syncDir,
+	}
 	jsonlRegistry.dirs[abs] = s
 	return s, nil
 }

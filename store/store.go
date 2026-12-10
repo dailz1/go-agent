@@ -79,6 +79,9 @@ var (
 	// (empty ID, missing required payload, malformed payload JSON, duplicate
 	// or already-used record ID).
 	ErrInvalidRecord = errors.New("store: invalid record")
+	// ErrRecordMismatch is returned when durability confirmation finds
+	// different content at the requested sequence.
+	ErrRecordMismatch = errors.New("store: record mismatch")
 )
 
 // Record is one durable entry in a thread's log. Seq and RecordedAt are
@@ -194,8 +197,7 @@ func planAppend(log []Record, expected int64, batch []Record) (apply []Record, h
 	for i := 0; i < k; i++ {
 		applied := log[int(expected)+i]
 		want := batch[i]
-		if applied.ID != want.ID || applied.Kind != want.Kind ||
-			applied.Schema != want.Schema || !bytes.Equal(applied.Payload, want.Payload) {
+		if !recordContentMatches(applied, want) {
 			return nil, 0, ErrRevisionConflict
 		}
 	}
@@ -216,6 +218,11 @@ func planAppend(log []Record, expected int64, batch []Record) (apply []Record, h
 		head = int64(len(log))
 	}
 	return apply, head, nil
+}
+
+func recordContentMatches(applied, want Record) bool {
+	return applied.ID == want.ID && applied.Kind == want.Kind &&
+		applied.Schema == want.Schema && bytes.Equal(applied.Payload, want.Payload)
 }
 
 func validateRecord(r *Record) error {
