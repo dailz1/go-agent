@@ -164,6 +164,7 @@ type Agent struct {
 	retryCfgSet                bool
 	store                      store.Store
 	toolConcurrency            int
+	toolExecutionHook          ToolExecutionHook
 	dynamicTools               bool
 	roundContextProvider       RoundContextProvider
 	finishRound                func(ctx context.Context, fc FinishRoundContext) (FinishRoundDecision, error)
