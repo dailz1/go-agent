@@ -213,6 +213,8 @@ context_recovery / history_replaced 仍恰为 schema=4，新上限不放开任�
 kind/schema 组合；旧 reader 对 schema=5 记录与 codec=5 checkpoint 必须报兼容性
 错误，不得静默跳过用量边界语义。
 
+（issue #41，契约先于实现）JSONL 后端新增落盘确认方法，签名 `func (s *JSONLStore) SyncThreadRecord(ctx context.Context, thread string, want Record) error`。它填的是"记录在文件里"与"已经落盘"之间的缝：`Append` 的幂等重试在发现同序号记录与批次完全一致时直接返回成功，不重新 `Sync`；`EnqueueInputWithID` 的同键确认可以不经过 `Append`。这两条路径都可能在一次结果不明的 `Sync` 之后，把"页缓存里有"当成"已经落盘"。该方法不追加任何记录：持有该线程的锁，读取并核验日志的有效前缀，在 `want.Seq` 位置比对 ID、Kind、Schema 与 Payload 全文；线程或该序号的记录缺失返回错误（不创建线程、不写记录），记录存在但内容不符返回哨兵 `ErrRecordMismatch`。比对通过后对现存线程文件执行 `Sync`，再把日志目录及可能新建的父目录逐级同步到已知已持久的祖先（实现可以无条件逐级同步到根目录来满足本条）；任一步失败都返回包裹底层错误的错误，只有页缓存命中不得跳过同步。结构损坏沿用 `ErrCorruptLog`，未封口的尾行按既有规则先截断修复再比对。该方法挂在 `*JSONLStore` 上，不扩 `store.Store` 接口，不改记录种类、schema 与 codec；跨进程排他仍由宿主持有的 Store 进程所有权保证。没有该方法的后端，调用方不得推进依赖该确认的状态：取消改向结算之后的解冻，以及切换通知投递后的出箱清除。
+
 #### 父子线程的取消结算
 
 SettleThread 非递归，仅结算指定 Agent/Store 中原 token 绑定的 run。
@@ -350,7 +352,7 @@ provider 热切换与降级契约（本批）：切换通道即 `SetThreadConfig
 
 新记录 kind：`input_queued`（schema=2，payload `{input}`，逐字节保留）为意图记录，不改 history；`input_consumed`（schema=2，payload `{inputs:[{id,input}]}`）为 D1 drain 的消费记录，必须逐项匹配当前队列 FIFO 前缀（ID+文本），消费项作为 role=user 消息按位置插入 canonical history。
 
-新 API：`(*Agent).EnqueueInputWithID(ctx, thread, idempotencyKey, input) (QueuedInputID, error)`（注：实现为 Agent 方法而非设计稿早期的包级函数，以获取 contextWindow 语义与 Store 绑定）。幂等键由调用方提供，**操作身份 = 调用意图**：同键重试跨重启、跨 checkpoint 确认（含 ErrInvalidRecord 时全量日志回查），不产生重复注入；不同键同文本是两条消息。哨兵：`ErrNoStore` / `ErrEmptyInput`（空 input 或空键）/ `ErrInputTooLarge`（超过序列化硬限制——有效窗口 W 或 canonical cap，把物理不可行的超长输入挡在承诺之前）。准入顺序（issue #17，2026-11-20）：幂等确认先于准入——同键已落库（含位于 checkpoint 之前的记录，即 ErrInvalidRecord 全量日志回查路径）先确认成功；新输入的准入上限从当前线程配置快照派生的 W 计算（入队路径读取日志尾并折叠配置），追加冲突后按新 head 重算再准入。缩窗后队首永久装不下时保留延期语义：配置切回更大窗口即解锁（文档化修复出口，不新增 API）。
+新 API：`(*Agent).EnqueueInputWithID(ctx, thread, idempotencyKey, input) (QueuedInputID, error)`（注：实现为 Agent 方法而非设计稿早期的包级函数，以获取 contextWindow 语义与 Store 绑定）。幂等键由调用方提供，**操作身份 = 调用意图**：同键重试跨重启、跨 checkpoint 确认（含 ErrInvalidRecord 时全量日志回查），不产生重复注入；不同键同文本是两条消息。哨兵：`ErrNoStore` / `ErrEmptyInput`（空 input 或空键）/ `ErrInputTooLarge`（超过序列化硬限制——有效窗口 W 或 canonical cap，把物理不可行的超长输入挡在承诺之前）。准入顺序（issue #17，2026-11-20）：幂等确认先于准入——同键已落库（含位于 checkpoint 之前的记录，即 ErrInvalidRecord 全量日志回查路径）先确认成功；新输入的准入上限从当前线程配置快照派生的 W 计算（入队路径读取日志尾并折叠配置），追加冲突后按新 head 重算再准入。缩窗后队首永久装不下时保留延期语义：配置切回更大窗口即解锁（文档化修复出口，不新增 API）。同键命中只确认操作身份，不证明该记录已经落盘；宿主在别的日志里记下"已投递"之前（例如版本卫星的通知出箱），须先用 `SyncThreadRecord` 确认该 `input_queued` 记录落盘（见「取消结算与日志兼容性」，issue #41）。
 
 drain 点全循环唯一：每轮顶部顺序 = 读配置 → 压缩 → **drain** → 预算检查 → 请求；drain 以单条 `input_consumed` 记录原子落库后注入。run 结束时残留队列由下一 run 首轮消费（follow-up 语义）。吸收白名单扩展：runner 写点冲突与轮顶扫描同步吸收 `input_queued`（并入队列投影）；`input_consumed` 仅 runner 自写，不在白名单。checkpoint 快照新增队列投影（含未消费项），旧快照回退规则同①。匿名（无 store）run 不支持 steering。恢复周期不重新 drain（issue #18，2026-11-20）：已消费并落库的 steering 属于历史，恢复期间新排队的输入保留到下一逻辑轮。
 
@@ -512,6 +514,7 @@ agenttest 可依赖 llm/codex/auth 和 llm/codex，内核不得反向依赖。
 ### P2 扩展面
 - `Tool` / `Provider` 中间件（包装器模式）——已落地（P2-1，docs+example，见 `examples/middleware`；不加内核类型或链式 API）
 - 工具并行执行（默认串行保证确定性；历史按调用顺序追加，完成可乱序靠 ID 配对）——已落地（P2-2，冻结契约见下）
+- 工具执行 hook（工具派发前后各一个固定时机的同步回调，执行前可拒绝）——契约先于实现（issue #41，冻结契约见下）
 - 公开测试替身包（脚本化 Provider、录制回放），让使用者零成本测试自己的 agent——已落地（P2-3，冻结契约见下）
 #### 工具并行执行（P2-2 冻结契约）
 
@@ -532,6 +535,44 @@ round_result 写失败立即通过错误通道终止；失败槽位不入 histor
 hardError 优先于 missing。`n=1` 每完成一个槽位即走共享 settlement，以保留 c1 在 c2 派发前 materialize 的旧时序；`n>1` 停止派发并排空已启动任务后才结算。并行调度使用最多 `min(n, len(calls))` 个 worker；每调用在 dispatch 前检查 ctx，取消停止派发、把 ctx 传给已启动工具并排空。排空没有人为上界：工具必须 honor ctx，内核不以泄漏 goroutine 伪造终止。
 
 TC-first 与 materialization：普通轮的全部 TC 连续宣布后才执行；break 在 TC/TR 期间停止后续 materialization，不自动写 round_committed，线程仍可 resume。已交付 TR 的 round_result 必已落库，恢复保留已记录前缀并仅补未记录调用的 unknown；全部结果已记录但未关闭的轮只补关闭。非持久运行保持原 history/TR 时序。maxIter terminal skip round 是唯一已知结局的例外：无 planner/approval/worker/Execute，先整体 durable close（Store）或构造完整 terminal history（non-Store），再同步 TC → skipped TR → Done。其 break/cancel 规则见 P1。
+
+#### 工具执行 hook（冻结契约，issue #41；契约先于实现）
+
+`WithToolExecutionHook(fn ToolExecutionHook) Option` 为这个 Agent 设置一个可选的同步回调，内核在自己派发工具调用的唯一执行入口前后各调用它一次。回调只认工具调用，不认文件、版本或任何卫星的概念。类型定义：
+
+```go
+type ToolHookPhase int
+
+const (
+	ToolHookPre ToolHookPhase = iota
+	ToolHookPost
+)
+
+// ToolHookCall 是一次工具调用在固定时机交给回调的事实。Args 与 Result 是隔离副本，
+// 回调改写不影响执行与入史。Post 时工具正常返回则 Result 非 nil、Err 为 nil；
+// 工具返回 Go error 则 Err 非 nil、Result 为 nil。
+type ToolHookCall struct {
+	Phase    ToolHookPhase
+	ThreadID string          // 临时运行为空
+	Round    int             // 零基逻辑轮号，与 RoundContextRequest.Round 同口径
+	CallID   string          // 模型给出的调用 ID，不作跨运行的持久操作 ID
+	Name     string
+	Args     json.RawMessage
+	Result   *tool.ToolResult // 仅 Post
+	Err      error            // 仅 Post
+}
+
+type ToolExecutionHook func(context.Context, ToolHookCall) (refusal string, err error)
+```
+
+回调为空时，串行与并行的原行为逐字不变：取消检查、审批、派发、结果限额与结算都照 P2-2 既有契约。装了回调时有效并发度为 1（`WithToolConcurrency` 配置大于 1 也按串行），走逐项审批与执行路径，不启动并行 planner 或 worker。找到且获准的工具在共享执行入口先调用 Pre；未知工具、审批拒绝与迭代上限跳过的调用不进 hook。Pre 返回非空拒绝文字时，内核产出带该文字的软结果交给模型，工具不执行；Pre 返回 Go error 时按工具硬错处理，走 P2-2 的 hardError 结算。Pre 成功后内核再查一次原执行 ctx 的取消状态，已取消则不执行，也不发 Post。
+
+`Execute` 只由内核调用，用原执行 ctx 恰好调用一次；回调拿不到工具句柄、续执行函数或替换上下文的入口，所以不能改参、重试、推迟到回调返回之后执行，也不能绕开原取消链。执行返回或工具 panic 展开之后，内核立即同步调用 Post 一次，原 ctx 已取消时同样调用；工具 panic 与空成功沿用现有规则转成非空软结果，工具 Go error 的原因保留。Post 不能改写结果，也不能拒绝一次已经发生的调用；Post 返回非空拒绝文字、回调 panic 或回调 Go error 都算硬错，与已有工具硬错按最低声明索引合并。需要在取消之后收尾的回调自行派生有界的收尾 ctx，工具始终使用原取消链。
+
+Post 返回后进入原结果限额与结算：持久运行先记单项 `round_result`，再交付 `ToolResultEvent`。break 语义沿用 TC-first 规则：普通工具声明批次内 break 不执行本轮工具；装了 hook 的串行路径在单项结果处 break 时，该项的 Post 已经完成，后续项不启动。未装 hook 的并行模式按本节原有顺序派发与排空。恢复运行时 Pre 与 Post 携带的轮号是 `i + sessionRoundBase(sess)`，内核不再把这个值叠加到持久记录的轮号上。
+
+`ToolHookCall` 是回调入参，不新增 `AgentEvent`，不写会话日志，七种事件不变。接口没有回调链、优先级或按工具名匹配的配置；它只覆盖这个 Agent 直接派发的工具，不传播到其他 Agent：codemode 脚本内的调用、`agenttool` 起的子 Agent、工具返回后仍在运行的后台副作用，由各自的宿主或卫星接线。
+
 - 公开测试替身包（脚本化 Provider、录制回放），让使用者零成本测试自己的 agent
 
 #### 公开测试替身（P2-3 冻结契约）
@@ -628,6 +669,8 @@ error DTO 依次编码和重建 `context.Canceled`/`DeadlineExceeded`、`llm.Err
 `skills/`（已落地）：stdlib-only 技能加载卫星——目录扫描 + SKILL.md 扁平 frontmatter 子集 + opencode 形态分发工具；契约见 skills/README.md；内核 diff 零。
 
 `modelmeta/`：models.dev 派生的模型窗口数据卫星，提供随包快照和显式刷新；普通 provider 取 v1，Codex OAuth 的 `openai-codex` 取显式加入的实验 v2，合并为一份目录，首版包含该专用目录。窗口表交给宿主构造 provider，名字解释仍由 provider 负责。依赖从卫星指向 `llm` 公开接口，内核不导入卫星。两源都成功才更新，目录年龄取成功取得并验证结构的两个时间中的较早者；宿主把同一目录的 Guard 结果接入 Agent 后，每次窗口查询检查年龄，默认 30 天且可调整，到期返回未声明；已开始轮次的预算保持不变。详细契约见 [modelmeta/README.md](../modelmeta/README.md)，内核代码改动为零。
+
+`fileversion/`（设计中，issue #41）：工作区文件版本卫星，管理自己的内容寻址存储、版本日志、分线、恢复与回收，为 agent 修改过的文件提供带分支的版本管理，用户和模型都能从任意旧版本接着做。宿主用 `agent.WithToolExecutionHook` 接入直接工具调用，自行管理运行时机、审批与会话绑定；脚本内调用、子 Agent 和工具返回后的后台副作用由各自的宿主或卫星接线。内核不导入该包；卫星有自己的追加日志，不复用会话日志（`store.Store` 的记录种类白名单不加节点种类）。内核为它新增的只有两处：P2-2 的工具执行 hook，与 JSONL 后端的 `SyncThreadRecord`；卫星交付时内核 diff 为零。详细契约随实现落在 fileversion/README.md；产品决定、放置设计与评审记录见 issue #41。
 
 ## 6. 关键调研结论（2026-09-09）
 
