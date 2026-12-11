@@ -20,8 +20,7 @@ const (
 	logName     = "log"
 )
 
-// Store is one open handle to a version repository. The project lock, the
-// reader gate and the node and line operations hang off it in later tasks.
+// Store is one open handle to a version repository.
 type Store struct {
 	fs   fsys
 	root string
@@ -29,6 +28,17 @@ type Store struct {
 
 	closeMu sync.Mutex
 	closed  bool
+
+	token         [holderTokenSize]byte
+	releaseHolder func()
+
+	// projectMu orders access to Go memory after flock has serialized
+	// project operations. It also keeps Close from releasing a live owner
+	// during one of those operations.
+	projectMu      sync.Mutex
+	refresh        func() error
+	tailConfirmed  bool
+	tailFrameStart int64
 }
 
 // Create initializes root as a version repository. Root must not exist or
@@ -117,11 +127,11 @@ func Create(ctx context.Context, root string, opts ...Option) (*Store, error) {
 	if err := writeMeta(o.fs, root, info); err != nil {
 		return nil, err
 	}
-	return &Store{fs: o.fs, root: root, info: info}, nil
+	return newStore(ctx, o.fs, root, info)
 }
 
-// Open opens the repository at root. It creates nothing and takes its
-// limits from the persisted meta. A missing or invalid meta means the
+// Open opens the repository at root. It creates only its holder file and
+// takes its limits from the persisted meta. A missing or invalid meta means the
 // directory is not an initialized repository (ErrNotInitialized); a meta
 // whose format is newer than this build understands is refused with
 // ErrUnsupportedFormat; lock files whose device and inode no longer match
@@ -145,20 +155,40 @@ func Open(ctx context.Context, root string, opts ...Option) (*Store, error) {
 	if err := checkPinned(o.fs, filepath.Join(root, readersName), info.readers); err != nil {
 		return nil, err
 	}
-	return &Store{fs: o.fs, root: root, info: info}, nil
+	return newStore(ctx, o.fs, root, info)
+}
+
+func newStore(ctx context.Context, f fsys, root string, info storeInfo) (*Store, error) {
+	s := &Store{fs: f, root: root, info: info}
+	if err := s.registerHolder(ctx); err != nil {
+		return nil, err
+	}
+	s.refresh = func() error {
+		if !s.confirmTail() {
+			// Full log takeover is wired here once the scanner and index exist.
+			s.invalidateTail()
+		}
+		return nil
+	}
+	return s, nil
 }
 
 // Close makes every later operation on this handle fail with ErrClosed
 // before it releases the handle's descriptors. It is idempotent.
 func (s *Store) Close() error {
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
 	s.closed = true
+	if s.releaseHolder != nil {
+		s.releaseHolder()
+		s.releaseHolder = nil
+	}
 	return nil
 }
 
-// checkClosed is the guard every later operation runs first: after Close,
-// it returns ErrClosed.
+// checkClosed guards access to a handle's closed state.
 func (s *Store) checkClosed() error {
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
@@ -166,6 +196,23 @@ func (s *Store) checkClosed() error {
 		return ErrClosed
 	}
 	return nil
+}
+
+func (s *Store) withProject(ctx context.Context, fn func() error) error {
+	release, err := s.lockExclusive(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
+	if err := s.checkClosed(); err != nil {
+		return err
+	}
+	if err := s.refresh(); err != nil {
+		return err
+	}
+	return fn()
 }
 
 func prepareRoot(f fsys, root string) error {
@@ -227,37 +274,6 @@ func syncDir(f fsys, dir string) error {
 		return err
 	}
 	return d.Close()
-}
-
-func writeMeta(f fsys, root string, info storeInfo) error {
-	data := metaBytes(info)
-	suffix, err := randHex(8)
-	if err != nil {
-		return err
-	}
-	tmp := filepath.Join(root, ".tmp-"+suffix)
-	file, err := f.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("fileversion: create %s: write meta: %w", root, err)
-	}
-	if _, err := file.WriteAt(data, 0); err != nil {
-		file.Close()
-		return fmt.Errorf("fileversion: create %s: write meta: %w", root, err)
-	}
-	if err := file.Sync(); err != nil {
-		file.Close()
-		return fmt.Errorf("fileversion: create %s: sync meta: %w", root, err)
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("fileversion: create %s: close meta: %w", root, err)
-	}
-	if err := f.Rename(tmp, filepath.Join(root, metaName)); err != nil {
-		return fmt.Errorf("fileversion: create %s: publish meta: %w", root, err)
-	}
-	if err := syncDir(f, root); err != nil {
-		return fmt.Errorf("fileversion: create %s: sync after meta: %w", root, err)
-	}
-	return nil
 }
 
 func randHex(n int) (string, error) {

@@ -151,7 +151,11 @@ func checkPinned(f fsys, path string, want devInode) error {
 }
 
 func validID(id string) bool {
-	if len(id) != 32 {
+	return isLowerHex(id, 32)
+}
+
+func isLowerHex(id string, length int) bool {
+	if len(id) != length {
 		return false
 	}
 	for _, c := range id {
@@ -160,4 +164,40 @@ func validID(id string) bool {
 		}
 	}
 	return true
+}
+
+// writeMeta syncs the replacement before publishing it and the directory
+// after publishing it. A directory sync failure is after the rename.
+func writeMeta(f fsys, root string, info storeInfo) error {
+	data := metaBytes(info)
+	suffix, err := randHex(8)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(root, ".tmp-"+suffix)
+	h, err := f.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("fileversion: write meta at %s: %w", root, err)
+	}
+	if n, err := h.WriteAt(data, 0); err != nil || n != len(data) {
+		h.Close()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return fmt.Errorf("fileversion: write meta at %s: %w", root, err)
+	}
+	if err := h.Sync(); err != nil {
+		h.Close()
+		return fmt.Errorf("fileversion: sync meta at %s: %w", root, err)
+	}
+	if err := h.Close(); err != nil {
+		return fmt.Errorf("fileversion: close meta at %s: %w", root, err)
+	}
+	if err := f.Rename(tmp, filepath.Join(root, metaName)); err != nil {
+		return fmt.Errorf("fileversion: publish meta at %s: %w", root, err)
+	}
+	if err := syncDir(f, root); err != nil {
+		return fmt.Errorf("fileversion: sync directory after meta at %s: %w", root, err)
+	}
+	return nil
 }
