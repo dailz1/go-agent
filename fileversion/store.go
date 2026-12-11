@@ -39,6 +39,9 @@ type Store struct {
 	refresh        func() error
 	tailConfirmed  bool
 	tailFrameStart int64
+	logFile        file
+	logEnd         int64
+	logReserved    int64
 }
 
 // Create initializes root as a version repository. Root must not exist or
@@ -86,7 +89,7 @@ func Create(ctx context.Context, root string, opts ...Option) (*Store, error) {
 	if err := makeDir(o.fs, tmpPath); err != nil {
 		return nil, err
 	}
-	if err := createEmptyFile(o.fs, logPath); err != nil {
+	if err := createLog(o.fs, logPath); err != nil {
 		return nil, err
 	}
 	for _, dir := range []string{tmpPath, objectsPath, holdersPath, root, filepath.Dir(root)} {
@@ -158,21 +161,6 @@ func Open(ctx context.Context, root string, opts ...Option) (*Store, error) {
 	return newStore(ctx, o.fs, root, info)
 }
 
-func newStore(ctx context.Context, f fsys, root string, info storeInfo) (*Store, error) {
-	s := &Store{fs: f, root: root, info: info}
-	if err := s.registerHolder(ctx); err != nil {
-		return nil, err
-	}
-	s.refresh = func() error {
-		if !s.confirmTail() {
-			// Full log takeover is wired here once the scanner and index exist.
-			s.invalidateTail()
-		}
-		return nil
-	}
-	return s, nil
-}
-
 // Close makes every later operation on this handle fail with ErrClosed
 // before it releases the handle's descriptors. It is idempotent.
 func (s *Store) Close() error {
@@ -184,6 +172,11 @@ func (s *Store) Close() error {
 	if s.releaseHolder != nil {
 		s.releaseHolder()
 		s.releaseHolder = nil
+	}
+	if s.logFile != nil {
+		f := s.logFile
+		s.logFile = nil
+		return f.Close()
 	}
 	return nil
 }
