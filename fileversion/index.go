@@ -135,25 +135,3 @@ func (idx *index) lookupReceipt(op, step, kind string, ask []byte) (receipt, err
 	found.ask, found.out = bytes.Clone(found.ask), bytes.Clone(found.out)
 	return found, nil
 }
-
-// appendRecord requires the project lock and the index of the confirmed log
-// prefix. On an append error the caller must recover that index from the log
-// before reuse: a complete frame may have reached disk despite the error.
-func (s *Store) appendRecord(idx *index, r record) (receipt, error) {
-	if prior, err := idx.lookupReceipt(r.Op, r.Step, r.Kind, r.Ask); err != nil || prior.seq != 0 {
-		return prior, err
-	}
-	update, err := idx.prepare(r)
-	if err != nil {
-		return receipt{}, err
-	}
-	body, err := encodeCanonical(r)
-	if err != nil {
-		return receipt{}, err
-	}
-	if _, err := s.appendFrame(body); err != nil {
-		return receipt{}, err
-	}
-	update()
-	return idx.lookupReceipt(r.Op, r.Step, r.Kind, r.Ask)
-}

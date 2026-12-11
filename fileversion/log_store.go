@@ -17,7 +17,7 @@ func newStore(ctx context.Context, f fsys, root string, info storeInfo) (*Store,
 		return nil, err
 	}
 	s.logFile = logFile
-	s.refresh = s.refreshLog
+	s.refresh = s.refreshTail
 	if err := s.withProject(ctx, func() error { return nil }); err != nil {
 		_ = s.Close()
 		return nil, err

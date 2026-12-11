@@ -36,7 +36,7 @@ func TestOpen_StaleCRCWithMissingSealIsTorn(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			s := logRepo(t, osFS{})
-			prefix := twoLogFrames(t)
+			prefix := append(frames(t, firstNode(t, s)), logFrame(t, logBody(2, "line_name", 1))...)
 			body := logBody(3, "line_name", 1)
 			// Retain the CRC for "next" while altering the body to "Next".
 			tail := logFrame(t, body)

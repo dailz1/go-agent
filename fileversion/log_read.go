@@ -55,31 +55,3 @@ func repairTail(f file, end int64) error {
 	}
 	return f.Sync()
 }
-
-// refreshLog is the framing-only refresh; takeover adds object and index
-// verification before confirming a new holder stamp.
-func (s *Store) refreshLog() error {
-	if s.confirmTail() {
-		return nil
-	}
-	s.invalidateTail()
-	return s.reconcile()
-}
-
-func (s *Store) reconcile() error {
-	scan, err := scanLog(s.logFile)
-	if err != nil {
-		return err
-	}
-	if scan.torn {
-		err = repairTail(s.logFile, scan.end)
-	} else {
-		err = s.logFile.Sync()
-	}
-	if err != nil {
-		return err
-	}
-	s.logEnd = scan.end
-	s.tailFrameStart = scan.lastStart
-	return nil
-}

@@ -29,6 +29,7 @@ type fsys interface {
 	Link(oldname, newname string) error
 	Rename(oldname, newname string) error
 	Stat(name string) (os.FileInfo, error)
+	Lstat(name string) (os.FileInfo, error)
 	ReadDir(name string) ([]os.DirEntry, error)
 	OpenDir(name string) (file, error)
 	// Fallocate reserves backing space for [off, off+length) without
@@ -62,6 +63,8 @@ func (osFS) Rename(oldname, newname string) error {
 func (osFS) Stat(name string) (os.FileInfo, error) {
 	return os.Stat(name)
 }
+
+func (osFS) Lstat(name string) (os.FileInfo, error) { return os.Lstat(name) }
 
 func (osFS) ReadDir(name string) ([]os.DirEntry, error) {
 	return os.ReadDir(name)

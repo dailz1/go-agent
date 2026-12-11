@@ -64,7 +64,7 @@ func TestStamp_InvalidatedOnWriteFailure(t *testing.T) {
 	f.armed = true
 	requireError(t, s.withProject(t.Context(), func() error { return s.stampTail(0) }), errInjectedIO)
 	f.armed = false
-	requireOK(t, s.withProject(t.Context(), func() error {
+	requireOK(t, s.underProject(t.Context(), func() error {
 		if s.confirmTail() {
 			t.Fatal("next acquisition accepted the old on-disk stamp after a write failure")
 		}

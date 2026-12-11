@@ -29,8 +29,11 @@ func (s *Store) openObject(h Hash, kind byte) (io.ReadCloser, error) {
 // A zero kind accepts either supported kind for verified reuse. The actual
 // kind is still validated and participates in the digest.
 func (s *Store) openObjectFile(h Hash, kind byte) (_ *objectReader, err error) {
-	path := s.objectPath(h)
-	info, err := s.fs.Stat(path)
+	return s.openObjectAt(s.objectPath(h), h, kind)
+}
+
+func (s *Store) openObjectAt(path string, h Hash, kind byte) (_ *objectReader, err error) {
+	info, err := s.fs.Lstat(path)
 	if err != nil {
 		return nil, objectOpenError(h, err)
 	}

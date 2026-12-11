@@ -42,6 +42,11 @@ type Store struct {
 	logFile        file
 	logEnd         int64
 	logReserved    int64
+	idx            *index // Last projection installed after successful takeover.
+	fault          error
+	known          map[Hash]int64
+	total          int64
+	live           int64 // -1 if a later node or delete invalidated the last mark
 }
 
 // Create initializes root as a version repository. Root must not exist or
@@ -189,23 +194,6 @@ func (s *Store) checkClosed() error {
 		return ErrClosed
 	}
 	return nil
-}
-
-func (s *Store) withProject(ctx context.Context, fn func() error) error {
-	release, err := s.lockExclusive(ctx)
-	if err != nil {
-		return err
-	}
-	defer release()
-	s.projectMu.Lock()
-	defer s.projectMu.Unlock()
-	if err := s.checkClosed(); err != nil {
-		return err
-	}
-	if err := s.refresh(); err != nil {
-		return err
-	}
-	return fn()
 }
 
 func prepareRoot(f fsys, root string) error {

@@ -20,13 +20,9 @@ func createLog(f fsys, path string) error {
 	return errors.Join(fd.Sync(), fd.Close())
 }
 
-// appendFrame runs with the project lock held, after refreshing the known
-// end. Callers publish an index and holder stamp only after success.
-func (s *Store) appendFrame(body []byte) (int64, error) {
-	frame, err := encodeFrame(body)
-	if err != nil {
-		return 0, err
-	}
+// appendFrame writes a frame prepared by encodeFrame. It requires the project
+// lock and a refreshed log end. Publish the index and stamp only after success.
+func (s *Store) appendFrame(frame []byte) (int64, error) {
 	st, err := s.logFile.Stat()
 	if err != nil {
 		return 0, err
@@ -54,7 +50,7 @@ func (s *Store) appendFrame(body []byte) (int64, error) {
 
 func (s *Store) appendFailed(action string, cause error) error {
 	err := fmt.Errorf("fileversion: %s log: %w", action, cause)
-	if recovery := s.reconcile(); recovery != nil {
+	if recovery := s.takeover(false); recovery != nil {
 		return errors.Join(err, fmt.Errorf("fileversion: reconcile log: %w", recovery))
 	}
 	return err

@@ -39,18 +39,7 @@ func (s *Store) publishObject(tmp string, h Hash) error {
 }
 
 func (s *Store) verifyReusableObject(path string, h Hash) (corrupt bool, err error) {
-	// The fs seam's Stat follows symlinks. Consult the directory entry so a
-	// symlink to otherwise valid content is not mistaken for an object file.
-	entries, err := s.fs.ReadDir(filepath.Dir(path))
-	if err != nil {
-		return false, fmt.Errorf("inspect existing object %s: %w", h, err)
-	}
-	for _, entry := range entries {
-		if entry.Name() == filepath.Base(path) && !entry.Type().IsRegular() {
-			return true, nil
-		}
-	}
-	r, err := s.openObjectFile(h, 0)
+	r, err := s.openObjectAt(path, h, 0)
 	if err != nil {
 		return errors.Is(err, ErrCorruptObject), err
 	}

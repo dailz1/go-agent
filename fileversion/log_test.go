@@ -95,7 +95,11 @@ func reopenLog(t *testing.T, s *Store) (*Store, error) {
 func TestAppend_ReopenReadsAll(t *testing.T) {
 	s := logRepo(t, osFS{})
 	for i := 1; i <= 3; i++ {
-		if _, err := s.appendFrame(logBody(i, "line_name", 1)); err != nil {
+		body := logBody(i, "line_name", 1)
+		if i == 1 {
+			body = indexJSON(t, firstNode(t, s))
+		}
+		if _, err := s.appendFrame(logFrame(t, body)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -112,7 +116,7 @@ func TestAppend_ReopenReadsAll(t *testing.T) {
 func TestAppend_SyncsBeforeReturn(t *testing.T) {
 	s, m := modelLogRepo(t)
 	body := logBody(1, "line_name", 1)
-	end, err := s.appendFrame(body)
+	end, err := s.appendFrame(logFrame(t, body))
 	if err != nil || end != int64(len(body)+17) {
 		t.Fatalf("append = %d, %v", end, err)
 	}
@@ -148,8 +152,8 @@ func TestAppend_SyncFailureReconciles(t *testing.T) {
 	s, m := modelLogRepo(t)
 	errSync := errors.New("injected sync error")
 	s.logFile = &logFaultFile{file: s.logFile, syncErr: errSync}
-	body := logBody(1, "line_name", 1)
-	if end, err := s.appendFrame(body); end != 0 || !errors.Is(err, errSync) {
+	body := indexJSON(t, firstNode(t, s))
+	if end, err := s.appendFrame(logFrame(t, body)); end != 0 || !errors.Is(err, errSync) {
 		t.Fatalf("append = %d, %v", end, err)
 	}
 	_ = s.Close()
@@ -162,7 +166,7 @@ func TestAppend_SyncFailureReconciles(t *testing.T) {
 func TestAppend_ShortWriteReconciles(t *testing.T) {
 	s, _ := modelLogRepo(t)
 	s.logFile = &logFaultFile{file: s.logFile, cut: 21}
-	if _, err := s.appendFrame(logBody(1, "line_name", 1)); !errors.Is(err, io.ErrShortWrite) {
+	if _, err := s.appendFrame(logFrame(t, logBody(1, "line_name", 1))); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("append error: %v", err)
 	}
 	if got := logBytes(t, s); len(got) != 0 {
@@ -172,7 +176,7 @@ func TestAppend_ShortWriteReconciles(t *testing.T) {
 
 func TestOpen_TruncatesTornTailAndSyncs(t *testing.T) {
 	s, m := modelLogRepo(t)
-	first := logFrame(t, logBody(1, "line_name", 1))
+	first := frames(t, firstNode(t, s))
 	second := logFrame(t, logBody(2, "line_name", 1))
 	data := append(bytes.Clone(first), second[:len(second)/2]...)
 	injectLog(t, s, data)

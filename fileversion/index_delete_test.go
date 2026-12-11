@@ -99,19 +99,26 @@ func TestReceipt_MismatchDetected(t *testing.T) {
 func TestAppend_OpIdempotentAndMismatch(t *testing.T) {
 	ctx := context.Background()
 	s := logRepo(t, osFS{})
-	idx := mustFold(t)
-	r := indexNode(t, 1, 1, 0, 1, "main", false, 0)
+	r := firstNode(t, s)
 	appendToLog := func(req record) (receipt, error) {
 		var got receipt
+		candidate := preparedRecord{record: req}
+		if req.Out != nil {
+			var err error
+			candidate, err = prepareRecord(req)
+			if err != nil {
+				return receipt{}, err
+			}
+		}
 		err := s.withProject(ctx, func() error {
 			var err error
-			got, err = s.appendRecord(idx, req)
+			got, err = s.commitRecord(candidate, nil, nil)
 			return err
 		})
 		return got, err
 	}
 	for _, rec := range []record{
-		r, indexNode(t, 2, 2, 1, 1, "", false, 0), indexDelete(t, 3, []NodeID{1}, nil),
+		r, rooted(t, indexNode(t, 2, 2, 1, 1, "", false, 0), emptyTreeHash), indexDelete(t, 3, []NodeID{1}, nil),
 	} {
 		got, err := appendToLog(rec)
 		if err != nil || got.seq != rec.Seq || !bytes.Equal(got.out, rec.Out) {
@@ -145,7 +152,6 @@ func TestAppend_OpIdempotentAndMismatch(t *testing.T) {
 	if err != nil || scan.torn || len(scan.records) != 3 {
 		t.Fatalf("reopened log: %+v, %v", scan, err)
 	}
-	idx = mustFold(t, scan.records...)
 	t.Run("reopened handle", checkRetry)
 }
 
