@@ -19,11 +19,14 @@ func TestFakeProgramReportsEveryState(t *testing.T) {
 	release := make(chan struct{})
 	seen := make(chan Barrier, 1)
 	registered := make(chan fileversion.OperationID, 4)
-	f := newProgramFixtureWith(t, BarrierAfterExport, FaultNone, func(at Barrier) {
-		seen <- at
-		<-release
-	}, func(op fileversion.OperationID, state string) {
-		registered <- op
+	f := newProgramFixtureWith(t, BarrierAfterExport, FaultNone, programHooks{
+		Barrier: func(at Barrier) {
+			seen <- at
+			<-release
+		},
+		Attempt: func(op fileversion.OperationID, state string) {
+			registered <- op
+		},
 	}, 2*time.Second)
 	ctx := t.Context()
 	// An attempt the program never started is unused.
@@ -174,7 +177,7 @@ func TestFakeProgramFaults(t *testing.T) {
 		}
 	})
 	t.Run("the receipt comes late", func(t *testing.T) {
-		f := newProgramFixtureWith(t, "", FaultLateReceipt, nil, nil, 200*time.Millisecond)
+		f := newProgramFixtureWith(t, "", FaultLateReceipt, programHooks{}, 200*time.Millisecond)
 		if _, err := f.program.Save(context.Background(), fileversion.SaveRequest{
 			Credential: saveCredential("op:save"), Mode: "export", ExportDir: f.export,
 		}); err == nil {

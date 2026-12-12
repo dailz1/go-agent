@@ -114,6 +114,11 @@ type ProgramConfig struct {
 	// the hook returns.
 	OnAttempt func(op fileversion.OperationID, state string)
 
+	// OnEvent is called by the program when it writes an event. The hook
+	// must not block: the program waits for its own protocol. The empty
+	// event means that the program closed the pipe of its events.
+	OnEvent func(event string)
+
 	// LoadedHash is the content hash the program has open. It is empty
 	// when the program accepts any target.
 	LoadedHash string
@@ -182,6 +187,7 @@ func NewProgram(cfg ProgramConfig) (*Program, error) {
 			Fault:      cfg.Fault,
 			Deadline:   cfg.Deadline,
 			LoadedHash: cfg.LoadedHash,
+			OnEvent:    cfg.OnEvent,
 		},
 		reader: bufio.NewReader(commandRead),
 	}

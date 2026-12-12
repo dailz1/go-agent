@@ -40,6 +40,10 @@ type programScript struct {
 	// LoadedHash is the content hash the program has open. It is empty
 	// when the program accepts any target.
 	LoadedHash string
+
+	// OnEvent is called when the program writes an event. The empty event
+	// means that the program closed the pipe of its events.
+	OnEvent func(event string)
 }
 
 // programProcess is the program side of one exchange.
@@ -62,6 +66,7 @@ type programProcess struct {
 // The loop reads one command at a time. A barrier stops the loop until the
 // adapter answers GO, and a fault ends the loop early.
 func (p *programProcess) run() error {
+	defer p.closeEvents()
 	for {
 		line, err := p.readCommand()
 		if err != nil {
@@ -93,7 +98,7 @@ func (p *programProcess) run() error {
 // files, and the faults end the program before it answers.
 func (p *programProcess) export(dir string, inPlace bool) error {
 	if p.Script.Fault == FaultProcessLost {
-		return p.Events.Close()
+		return p.closeEvents()
 	}
 	if inPlace && p.Script.Barrier == BarrierBeforeReplace {
 		if err := p.barrier(BarrierBeforeReplace); err != nil {
@@ -121,7 +126,7 @@ func (p *programProcess) export(dir string, inPlace bool) error {
 		}
 	}
 	if p.Script.Fault == FaultCrash {
-		return p.Events.Close()
+		return p.closeEvents()
 	}
 	if p.Script.Fault == FaultLateReceipt {
 		return p.wait()
@@ -223,12 +228,33 @@ func (p *programProcess) readCommand() (string, error) {
 }
 
 // answer writes one event to the adapter.
+//
+// The event is published to the observer of the program as well, so a
+// caller can see what the program wrote while the adapter is busy.
 func (p *programProcess) answer(event string) error {
 	if err := p.Events.SetWriteDeadline(time.Now().Add(p.Script.Deadline)); err != nil {
 		return err
 	}
-	_, err := p.Events.WriteString(event + "\n")
+	if _, err := p.Events.WriteString(event + "\n"); err != nil {
+		return err
+	}
+	p.publish(event)
+	return nil
+}
+
+// closeEvents closes the pipe of the events and reports the end of the
+// stream.
+func (p *programProcess) closeEvents() error {
+	err := p.Events.Close()
+	p.publish("")
 	return err
+}
+
+// publish reports one event of the program to its observer.
+func (p *programProcess) publish(event string) {
+	if p.Script.OnEvent != nil {
+		p.Script.OnEvent(event)
+	}
 }
 
 // programContent is the content of one file of the program.

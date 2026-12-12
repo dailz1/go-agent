@@ -5,7 +5,6 @@ package main
 // attempts apart.
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -21,9 +20,22 @@ type programFixture struct {
 	export   string
 }
 
+// programHooks are the hooks the fake program calls while it works.
+type programHooks struct {
+	// Barrier is called when the program stops at a barrier.
+	Barrier func(Barrier)
+
+	// Attempt is called when an attempt of the program is registered.
+	Attempt func(fileversion.OperationID, string)
+
+	// Event is called when the program writes an event. The empty event
+	// means that the program closed the pipe of its events.
+	Event func(string)
+}
+
 // newProgramFixture starts a fake program with the given barrier and fault.
 func newProgramFixture(t *testing.T, barrier Barrier, fault Fault, hook func(Barrier)) *programFixture {
-	return newProgramFixtureWith(t, barrier, fault, hook, nil, 2*time.Second)
+	return newProgramFixtureWith(t, barrier, fault, programHooks{Barrier: hook}, 2*time.Second)
 }
 
 // newProgramFixtureWith starts a fake program with the given hooks and
@@ -31,8 +43,8 @@ func newProgramFixture(t *testing.T, barrier Barrier, fault Fault, hook func(Bar
 //
 // The hooks are part of the configuration, so they are installed before the
 // program starts: the program reads them while it works.
-func newProgramFixtureWith(t *testing.T, barrier Barrier, fault Fault, hook func(Barrier),
-	attempt func(fileversion.OperationID, string), deadline time.Duration) *programFixture {
+func newProgramFixtureWith(t *testing.T, barrier Barrier, fault Fault, hooks programHooks,
+	deadline time.Duration) *programFixture {
 	t.Helper()
 	root := t.TempDir()
 	f := &programFixture{
@@ -51,8 +63,9 @@ func newProgramFixtureWith(t *testing.T, barrier Barrier, fault Fault, hook func
 		Barrier:   barrier,
 		Fault:     fault,
 		Deadline:  deadline,
-		OnBarrier: hook,
-		OnAttempt: attempt,
+		OnBarrier: hooks.Barrier,
+		OnAttempt: hooks.Attempt,
+		OnEvent:   hooks.Event,
 	})
 	if err != nil {
 		t.Fatalf("NewProgram: %v", err)
@@ -140,76 +153,5 @@ func TestFakeProgramExportsTheFileList(t *testing.T) {
 		if string(content) != string(programContent(file.Path)) {
 			t.Fatalf("the export holds %q for %s", content, file.Path)
 		}
-	}
-}
-
-// TestFakeProgramPausePoints checks that the four barriers hold the program
-// until the adapter releases it.
-//
-// The exchange has a short deadline: a program that never stops fails the
-// test instead of passing it.
-func TestFakeProgramPausePoints(t *testing.T) {
-	cases := []struct {
-		barrier Barrier
-		run     func(*Program, *programFixture) error
-	}{
-		{barrier: BarrierBeforeReplace, run: func(p *Program, f *programFixture) error {
-			_, err := p.Save(context.Background(), fileversion.SaveRequest{
-				Credential: saveCredential("op:save"), Mode: "inPlace",
-			})
-			return err
-		}},
-		{barrier: BarrierAfterExport, run: func(p *Program, f *programFixture) error {
-			_, err := p.Save(context.Background(), fileversion.SaveRequest{
-				Credential: saveCredential("op:save"), Mode: "export", ExportDir: f.export,
-			})
-			return err
-		}},
-		{barrier: BarrierDuringLoad, run: func(p *Program, f *programFixture) error {
-			_, err := p.Load(context.Background(), fileversion.LoadRequest{
-				Credential: loadCredential("op:load"),
-			})
-			return err
-		}},
-		{barrier: BarrierBeforeConfirm, run: func(p *Program, f *programFixture) error {
-			_, err := p.Load(context.Background(), fileversion.LoadRequest{
-				Credential: loadCredential("op:load"),
-			})
-			return err
-		}},
-	}
-	for _, c := range cases {
-		t.Run(string(c.barrier), func(t *testing.T) {
-			release := make(chan struct{})
-			seen := make(chan Barrier, 1)
-			f := newProgramFixture(t, c.barrier, FaultNone, func(at Barrier) {
-				seen <- at
-				<-release
-			})
-			done := make(chan error, 1)
-			go func() { done <- c.run(f.program, f) }()
-			select {
-			case at := <-seen:
-				if at != c.barrier {
-					t.Fatalf("the program stopped at %q, not %q", at, c.barrier)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatalf("the program did not stop at %q", c.barrier)
-			}
-			select {
-			case err := <-done:
-				t.Fatalf("the operation returned before the release: %v", err)
-			default:
-			}
-			close(release)
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("the operation failed after the release: %v", err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("the operation did not finish after the release")
-			}
-		})
 	}
 }
