@@ -39,6 +39,8 @@ type stageProbeOp struct {
 	Data     string `json:"data"`
 	Announce string `json:"announce"`
 	Gate     string `json:"gate"`
+	ActGate  string `json:"actGate"`
+	InitGate string `json:"initGate"`
 }
 
 // stageProbeResult is what the payload reports.

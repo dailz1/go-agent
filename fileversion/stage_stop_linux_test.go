@@ -100,12 +100,46 @@ func stageArmRecord(t *testing.T, scope StageScope, launch string, init InitIden
 	}
 }
 
+// stageProofGrace is the time a proof gets to arrive on its own. A
+// proof that arrives inside it was granted while the init of the
+// namespace was still alive, and the writers inside it were still
+// there.
+const stageProofGrace = 150 * time.Millisecond
+
+// stageProofOutcome is what the proof reported.
+type stageProofOutcome struct {
+	seal ProducerSeal
+	err  error
+}
+
+// stageWaitWriterAct waits until the writer has written into the stage
+// or is gone. It reports whether the writer wrote.
+func stageWaitWriterAct(sentinel string, pidfd int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(sentinel); err == nil {
+			return true
+		}
+		if stagePidfdTerminal(pidfd) {
+			return false
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestStopReapsDetachedGrandchild checks that the proof ends a writer
 // that left the session of the command.
 //
-// The command forks twice and leaves its session, and the writer holds
-// a descriptor of the stage. The writer is watched through a pidfd, and
-// that pidfd has to be terminal before the first read of the stage.
+// The init holds the command and a writer that forked twice and left
+// the session. The writer holds a descriptor of the stage and does
+// nothing until the test says the proof is granted; if it is still
+// alive then, it writes into the stage and the test sees it.
+//
+// The proof is the reap of the init, so the writer is gone before the
+// first read of the stage.
 func TestStopReapsDetachedGrandchild(t *testing.T) {
 	fixture := stageFixtureFor(t)
 	stageRequireConfinement(t, fixture.base)
@@ -114,17 +148,24 @@ func TestStopReapsDetachedGrandchild(t *testing.T) {
 		t.Fatalf("the test executable cannot be named: %v", err)
 	}
 	// Inside the stage the workspace path names the copy, so the
-	// announcement and the gate are written into the copy and the host
+	// announcement and the gates are written into the copy and the host
 	// watches them there.
 	announce := filepath.Join(fixture.live, "writer.pid")
-	gate := filepath.Join(fixture.live, "writer.gate")
+	commandGate := filepath.Join(fixture.live, "command.gate")
+	actGate := filepath.Join(fixture.live, "act.gate")
+	initGate := filepath.Join(fixture.live, "init.gate")
 	hostAnnounce := filepath.Join(fixture.copyTree, "writer.pid")
-	hostGate := filepath.Join(fixture.copyTree, "writer.gate")
+	hostCommandGate := filepath.Join(fixture.copyTree, "command.gate")
+	hostActGate := filepath.Join(fixture.copyTree, "act.gate")
+	hostInitGate := filepath.Join(fixture.copyTree, "init.gate")
+	sentinel := filepath.Join(fixture.copyTree, "data.txt.writer")
 	probe, err := json.Marshal(stageProbe{Ops: []stageProbeOp{{
 		Kind:     "detach",
 		Path:     filepath.Join(fixture.live, "data.txt"),
 		Announce: announce,
-		Gate:     gate,
+		Gate:     commandGate,
+		ActGate:  actGate,
+		InitGate: initGate,
 	}}})
 	if err != nil {
 		t.Fatalf("the probe cannot be written: %v", err)
@@ -151,6 +192,7 @@ func TestStopReapsDetachedGrandchild(t *testing.T) {
 	if err := launcher.start(); err != nil {
 		t.Fatalf("the wrapper cannot be started: %v", err)
 	}
+	t.Cleanup(func() { launcher.command.Process.Kill() })
 	if err := launcher.awaitReady(context.Background()); err != nil {
 		t.Fatalf("the wrapper did not report a ready root: %v", err)
 	}
@@ -186,31 +228,73 @@ func TestStopReapsDetachedGrandchild(t *testing.T) {
 		t.Fatalf("the pidfd of the writer cannot be opened: %v", err)
 	}
 	defer syscall.Close(descriptor)
+	t.Cleanup(func() { syscall.Kill(writer, syscall.SIGKILL) })
 	if stagePidfdTerminal(descriptor) {
 		t.Fatalf("the writer %d is already gone before the command ended", writer)
 	}
-	if err := os.WriteFile(hostGate, []byte("go"), 0o600); err != nil {
-		t.Fatalf("the gate cannot be written: %v", err)
+	// The command returns. The init of the namespace stays alive, so a
+	// writer inside it is still there.
+	if err := os.WriteFile(hostCommandGate, []byte("go"), 0o600); err != nil {
+		t.Fatalf("the gate of the command cannot be written: %v", err)
 	}
-	seal, err := run.ProveStopped(context.Background())
-	if err != nil {
-		t.Fatalf("the stop proof failed: %v", err)
+	// The proof is asked for. It may only be granted once the init is
+	// reaped.
+	proof := make(chan stageProofOutcome, 1)
+	go func() {
+		seal, err := run.ProveStopped(context.Background())
+		proof <- stageProofOutcome{seal: seal, err: err}
+	}()
+	granted := false
+	var outcome stageProofOutcome
+	select {
+	case outcome = <-proof:
+		granted = true
+	case <-time.After(stageProofGrace):
 	}
-	if seal.Result() != ProducerResultClean {
-		t.Fatalf("the seal carries the result %q, want %q", seal.Result(), ProducerResultClean)
+	if !granted {
+		// The proof waits for the reap of the init, so the init is let
+		// to exit.
+		if err := os.WriteFile(hostInitGate, []byte("go"), 0o600); err != nil {
+			t.Fatalf("the gate of the init cannot be written: %v", err)
+		}
+		outcome = <-proof
 	}
+	if outcome.err != nil {
+		t.Fatalf("the stop proof failed: %v", outcome.err)
+	}
+	if outcome.seal.Result() != ProducerResultClean {
+		t.Fatalf("the seal carries the result %q, want %q", outcome.seal.Result(), ProducerResultClean)
+	}
+	// The proof is the reap of the init, so the process of the init is
+	// gone when the proof arrives. A signal that was sent is not a
+	// reap, and the check comes before anything else, because a reap
+	// that follows the proof a moment later is already too late.
+	var problems []string
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", init.PID)); err == nil {
+		problems = append(problems, fmt.Sprintf("the init %d was not reaped when the proof was granted", init.PID))
+	}
+	// The proof is granted. A writer that is still alive may now write
+	// into the stage.
+	if err := os.WriteFile(hostActGate, []byte("act"), 0o600); err != nil {
+		t.Fatalf("the gate of the writer cannot be written: %v", err)
+	}
+	acted := stageWaitWriterAct(sentinel, descriptor, 500*time.Millisecond)
+	// The pidfd of the writer has to be terminal before the first read
+	// of the stage, so the writer may not touch the stage any more.
 	if !stageWaitPidfdTerminal(descriptor, 5*time.Second) {
-		state, readErr := os.ReadFile(fmt.Sprintf("/proc/%d/stat", writer))
-		t.Fatalf("the writer %d is still alive after the reap of the init (stat %q, err %v, exited %v)",
-			writer, strings.TrimSpace(string(state)), readErr, stagePidfdExited(descriptor))
+		problems = append(problems, fmt.Sprintf("the writer %d is still alive after the proof", writer))
 	}
-	// The first read of the stage comes after the proof, and the writer
-	// may not touch the stage any more.
+	if acted {
+		problems = append(problems, "the writer wrote into the stage after the proof")
+	}
 	content, err := os.ReadFile(filepath.Join(fixture.copyTree, "data.txt"))
 	if err != nil {
 		t.Fatalf("the stage cannot be read: %v", err)
 	}
 	if string(content) != "staged bytes" {
-		t.Fatalf("the stage holds %q, want the staged bytes", content)
+		problems = append(problems, fmt.Sprintf("the stage holds %q, want the staged bytes", content))
+	}
+	if len(problems) > 0 {
+		t.Fatalf("the stop proof did not hold: %s", strings.Join(problems, "; "))
 	}
 }

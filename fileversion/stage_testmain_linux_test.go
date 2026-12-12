@@ -22,9 +22,13 @@ const stageYieldArgument = "--fileversion-stage-yield"
 // binary that it runs as the helper the observer watches.
 const stageHelperArgument = "--fileversion-observer-helper"
 
-// stageHolderArgument is the argument that tells a re-executed test
+// stageCommandArgument is the argument that tells a re-executed test
+// binary that it runs as the command the init of the stage holds.
+const stageCommandArgument = "--fileversion-stage-command"
+
+// stageWriterArgument is the argument that tells a re-executed test
 // binary that it runs as the detached writer of the stage.
-const stageHolderArgument = "--fileversion-stage-holder"
+const stageWriterArgument = "--fileversion-stage-writer"
 
 // stageHolderProgram is the path the detached writer runs itself as.
 // It is the approved runtime file of the payload.
@@ -41,8 +45,11 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == stageHelperArgument {
 		os.Exit(runObserverHelper(os.Args[2:]))
 	}
-	if len(os.Args) > 1 && os.Args[1] == stageHolderArgument {
-		os.Exit(runStageHolder(os.Args[2:]))
+	if len(os.Args) > 1 && os.Args[1] == stageCommandArgument {
+		os.Exit(runStageCommand(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == stageWriterArgument {
+		os.Exit(runStageWriter(os.Args[2:]))
 	}
 	if os.Getenv(EnvRoleMarker) == string(RoleWrapper) {
 		for _, argument := range os.Args {
