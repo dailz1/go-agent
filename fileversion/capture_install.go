@@ -43,7 +43,19 @@ type captureInstall struct {
 func (w *Workspace) installCapture(ctx context.Context, req CapturePostRequest, observed map[string]FileState,
 	window ScanWindow, writes []captureWrite) (CaptureResult, error) {
 	handle := req.Handle
-	paths := capturePaths(handle, observed, writes)
+	// A directory control step creates the approved ancestor and never
+	// belongs to the file difference of a tool: the tool wrote no file
+	// there, and the state of a directory names no content object. The
+	// receipt of the control step stays durable and verifiable, and the
+	// proof still covers its ordinal.
+	difference := make([]captureWrite, 0, len(writes))
+	for _, write := range writes {
+		if write.control {
+			continue
+		}
+		difference = append(difference, write)
+	}
+	paths := capturePaths(handle, observed, difference)
 	pre, err := w.captureStates(handle.PreTree, paths)
 	if err != nil {
 		return CaptureResult{}, err
@@ -54,7 +66,7 @@ func (w *Workspace) installCapture(ctx context.Context, req CapturePostRequest, 
 	}
 	verified := map[string]FileState{}
 	facts := map[string]any{}
-	for _, write := range writes {
+	for _, write := range difference {
 		verified[write.Path] = write.New
 		facts[write.Path] = captureFact{
 			Path: write.Path, Ordinal: write.Ordinal, Old: write.Old, New: write.New,
@@ -63,7 +75,7 @@ func (w *Workspace) installCapture(ctx context.Context, req CapturePostRequest, 
 	twrite := captureMerge(pre, verified)
 	fseen := captureMerge(pre, observed)
 	install := captureInstall{
-		Classes: captureClasses(pre, base, twrite, fseen, writes),
+		Classes: captureClasses(pre, base, twrite, fseen, difference),
 		Facts:   facts,
 		PreTree: handle.PreTree,
 	}

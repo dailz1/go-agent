@@ -18,12 +18,13 @@ import (
 
 // stageImportFixture is one admitted call with a staged change.
 type stageImportFixture struct {
-	f      *captureFixture
-	scope  StageScope
-	handle CaptureHandle
-	seal   ProducerSeal
-	grant  Grant
-	limits CaptureLimits
+	f             *captureFixture
+	scope         StageScope
+	handle        CaptureHandle
+	seal          ProducerSeal
+	grant         Grant
+	limits        CaptureLimits
+	candidateTree string
 }
 
 // newStageImportFixture admits an unknown write set over the whole scope.
@@ -65,7 +66,9 @@ func (s *stageImportFixture) plan(t *testing.T, made *stageMaterialized, tree st
 	if len(blocked) != 0 {
 		t.Fatalf("the plan holds blocked paths: %v", blocked)
 	}
-	requireOK(t, s.f.workspace.syncWritePlan(t.Context(), s.handle, seal, *plan, s.grant, rows, blocked))
+	candidateTree, err := s.f.workspace.syncWritePlan(t.Context(), s.handle, seal, *plan, s.grant, rows, blocked)
+	requireOK(t, err)
+	s.candidateTree = candidateTree
 	return plan, rows
 }
 
@@ -74,7 +77,7 @@ func (s *stageImportFixture) importPlan(t *testing.T, plan *Plan, rows []PlanRow
 	t.Helper()
 	return s.f.workspace.importStagePlan(t.Context(), s.scope, StageImportRequest{
 		Seat: s.f.seat, Plan: plan, Rows: rows, Seal: s.seal,
-		Grant: s.grant, Limits: s.limits,
+		Grant: s.grant, Limits: s.limits, CandidateTree: s.candidateTree,
 	})
 }
 

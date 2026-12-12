@@ -47,6 +47,11 @@ type StageImportRequest struct {
 
 	// Limits are the bounds of the import.
 	Limits CaptureLimits
+
+	// CandidateTree names the tree of the candidate objects of the plan.
+	// The tree is a published object, so the stop proof can name it when
+	// no write of the plan installed a content object of its own.
+	CandidateTree string
 }
 
 // ImportOutcome is the outcome of one import of a sealed staged plan.
@@ -295,7 +300,15 @@ func stageStopProof(scope StageScope, req StageImportRequest, receipts []WriteRe
 		}
 	}
 	if blob == "" {
-		blob = req.Plan.Digest()
+		// A plan of control steps installs no content object of its
+		// own, so the proof names the tree of the candidate objects: it
+		// is a published object and it names the exact plan that was
+		// imported. The proof never names a name that no object holds.
+		blob = req.CandidateTree
+	}
+	if blob == "" {
+		return StopProof{}, fmt.Errorf(
+			"%w: the import names no receipt of the write-back", ErrInvalid)
 	}
 	return StopProof{
 		Stop: StopEvidence{

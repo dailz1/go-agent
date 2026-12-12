@@ -92,7 +92,8 @@ func (w *Workspace) ImportStaged(ctx context.Context, req CaptureImportRequest) 
 	if err != nil {
 		return ImportOutcome{}, err
 	}
-	if err := w.syncWritePlan(ctx, handle, seal, *plan, req.Grant, rows, blocked); err != nil {
+	candidateTree, err := w.syncWritePlan(ctx, handle, seal, *plan, req.Grant, rows, blocked)
+	if err != nil {
 		return ImportOutcome{}, err
 	}
 	scope := StageScope{
@@ -101,7 +102,7 @@ func (w *Workspace) ImportStaged(ctx context.Context, req CaptureImportRequest) 
 	}
 	return w.importStagePlan(ctx, scope, StageImportRequest{
 		Seat: req.Seat, Plan: plan, Rows: rows, Seal: seal,
-		Grant: req.Grant, Limits: req.Limits,
+		Grant: req.Grant, Limits: req.Limits, CandidateTree: candidateTree,
 	})
 }
 
@@ -169,7 +170,7 @@ func (w *Workspace) validateStagedPlan(handle CaptureHandle, plan Plan, grant Gr
 // sweep cannot take the candidate objects away between the seal and the
 // first live write.
 func (w *Workspace) syncWritePlan(ctx context.Context, handle CaptureHandle, seal ProducerSeal, plan Plan,
-	grant Grant, rows []PlanRow, blocked []string) error {
+	grant Grant, rows []PlanRow, blocked []string) (string, error) {
 	candidates := map[string]Entry{}
 	for _, row := range rows {
 		if row.DesiredF == nil || row.DesiredF.Blob == nil {
@@ -177,13 +178,13 @@ func (w *Workspace) syncWritePlan(ctx context.Context, handle CaptureHandle, sea
 		}
 		hash, err := parseHash(*row.DesiredF.Blob)
 		if err != nil {
-			return err
+			return "", err
 		}
 		candidates[row.Path] = Entry{Hash: hash, Size: row.DesiredF.Size, Mode: row.DesiredF.Mode}
 	}
 	candidateTree, staged, err := w.captureObjectTree(candidates)
 	if err != nil {
-		return err
+		return "", err
 	}
 	// The candidates of the plan are published with this record, so they
 	// are rooted before the first live write and cannot be swept away
@@ -199,7 +200,7 @@ func (w *Workspace) syncWritePlan(ctx context.Context, handle CaptureHandle, sea
 		}
 		tree, objects, err := w.captureTree(leaves)
 		if err != nil {
-			return err
+			return "", err
 		}
 		blockerTree = tree
 		for hash, object := range objects {
@@ -220,7 +221,10 @@ func (w *Workspace) syncWritePlan(ctx context.Context, handle CaptureHandle, sea
 	err = w.withProject(ctx, func(idx *index) error {
 		return w.appendCaptureRecord(captureNodeOp(handle.Operation, "writeplan"), "write_plan", ask, out, staged)
 	})
-	return err
+	if err != nil {
+		return "", err
+	}
+	return candidateTree, nil
 }
 
 // captureBlocker is one leaf of the tree of blocked paths.

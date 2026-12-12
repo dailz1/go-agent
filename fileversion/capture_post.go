@@ -77,6 +77,12 @@ type captureWrite struct {
 
 	// New is the state the write installed.
 	New FileState
+
+	// control says the write was a directory control step: it created the
+	// approved ancestor and it never belongs to the file difference of a
+	// tool. The receipt of such a write stays durable and verifiable,
+	// but the tool wrote no file there.
+	control bool
 }
 
 // Post closes an admitted call.
@@ -215,6 +221,7 @@ func (w *Workspace) verifiedCapture(ctx context.Context, handle CaptureHandle) (
 			}
 			writes = append(writes, captureWrite{
 				Path: ask.Path, Ordinal: ref.ordinal, Old: ask.OldF, New: *ask.NewF,
+				control: ask.Action == writeActionEnsureParent,
 			})
 		}
 		return nil
