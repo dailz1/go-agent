@@ -107,6 +107,8 @@ func TestEstablishmentWithoutRunStartHook(t *testing.T) {
 	}
 	if _, err := run.WaitStart(t.Context()); err == nil {
 		t.Fatal("the run without a witness published a round-start result")
+	} else if !errors.Is(err, ErrStartScanFailed) {
+		t.Fatalf("the run without a witness failed with %v, want ErrStartScanFailed", err)
 	}
 	savepoint, err := run.WaitSaved(t.Context())
 	if err != nil {

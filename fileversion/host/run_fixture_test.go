@@ -11,9 +11,11 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"slices"
 	"sync"
 	"testing"
 
+	"github.com/dailz1/go-agent/agent"
 	"github.com/dailz1/go-agent/fileversion"
 	"github.com/dailz1/go-agent/llm"
 	"github.com/dailz1/go-agent/tool"
@@ -27,9 +29,10 @@ type runProvider struct {
 	// entered is closed when the first call arrives.
 	entered chan struct{}
 
-	mu    sync.Mutex
-	calls int
-	once  sync.Once
+	mu       sync.Mutex
+	calls    int
+	messages []llm.Message
+	once     sync.Once
 }
 
 // newRunProvider builds the provider of the fixture.
@@ -41,9 +44,10 @@ func newRunProvider() *runProvider {
 func (p *runProvider) Name() string { return "host_run_test" }
 
 // Chat answers the call with one text message.
-func (p *runProvider) Chat(ctx context.Context, _ []llm.Message, _ []tool.ToolInfo, _ ...llm.Option) (*llm.Message, *llm.Usage, error) {
+func (p *runProvider) Chat(ctx context.Context, messages []llm.Message, _ []tool.ToolInfo, _ ...llm.Option) (*llm.Message, *llm.Usage, error) {
 	p.mu.Lock()
 	p.calls++
+	p.messages = slices.Clone(messages)
 	p.mu.Unlock()
 	p.once.Do(func() { close(p.entered) })
 	if p.gate != nil {
@@ -66,6 +70,13 @@ func (p *runProvider) callCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.calls
+}
+
+// lastMessages returns the messages of the last model call.
+func (p *runProvider) lastMessages() []llm.Message {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.messages)
 }
 
 // ptrMessage returns the address of one message.
@@ -94,12 +105,23 @@ type runFixture struct {
 // newRunFixture builds the fixture of the managed run.
 func newRunFixture(t *testing.T) *runFixture {
 	t.Helper()
+	return newRunFixtureWith(t)
+}
+
+// newRunFixtureWith builds the fixture of the managed run with the agent
+// options the caller hands in.
+//
+// The options of the caller are the options of the session: the mandatory
+// options of a managed session are installed after them.
+func newRunFixtureWith(t *testing.T, options ...agent.Option) *runFixture {
+	t.Helper()
 	f := newSessionFixture(t)
 	owned := f.ownStore(t, f.store)
 	provider := newRunProvider()
 	config := f.config(owned)
 	config.Provider = provider
 	config.Approval = func(tool.ToolInfo, json.RawMessage) bool { return true }
+	config.AgentOptions = options
 	session, err := Open(t.Context(), config)
 	if err != nil {
 		t.Fatalf("Open: %v", err)

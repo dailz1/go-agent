@@ -37,17 +37,25 @@ func TestBarrierCompletesOnceOnError(t *testing.T) {
 // TestOpeningBarrierIsSharedAndRetainsEdits checks that the approval and
 // the reader of the result wait for the published result, that they read
 // the same one, and that the edits the scan found survive in it.
+//
+// The order is built with channels: the scan reports that it settled, the
+// approval reports that it was answered, and the reader hands over the
+// result it read. The approval can only be answered with the decision of
+// the owner after the result was published, so an answer that arrives
+// earlier carries no published result at all.
 func TestOpeningBarrierIsSharedAndRetainsEdits(t *testing.T) {
 	f := newRunFixture(t)
 	// A manual edit outside the agent: the scan finds it.
 	writeRunFile(t, f.work, "b.txt", "manual")
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	events := make(chan string, 2)
 	restore := scanWorkspace
 	scanWorkspace = func(ctx context.Context, w *fileversion.Workspace, seat *fileversion.Seat, req fileversion.ScanRequest) (fileversion.ScanResult, error) {
 		result, err := restore(ctx, w, seat, req)
 		close(entered)
 		<-release
+		events <- "scan"
 		return result, err
 	}
 	t.Cleanup(func() { scanWorkspace = restore })
@@ -64,39 +72,31 @@ func TestOpeningBarrierIsSharedAndRetainsEdits(t *testing.T) {
 	}()
 	<-entered
 
-	// The approval must not be woken before the result is published.
+	// The approval is asked before the result is published: it waits for
+	// the publication and is answered with the decision of the owner.
 	approved := make(chan bool, 1)
 	go func() {
-		approved <- run.Approval(tool.ToolInfo{Name: "writer"}, json.RawMessage(`{}`))
+		value := run.Approval(tool.ToolInfo{Name: "writer"}, json.RawMessage(`{}`))
+		events <- "approval"
+		approved <- value
 	}()
-	select {
-	case value := <-approved:
-		t.Fatalf("the approval was woken before the result was published: %v", value)
-	case <-time.After(time.Second):
-	}
 	// The reader of the result waits for the same publication.
 	read := make(chan StartResult, 1)
 	go func() {
 		result, _ := run.WaitStart(t.Context())
 		read <- result
 	}()
-	select {
-	case result := <-read:
-		t.Fatalf("the reader saw the result %v before it was published", result)
-	case <-time.After(time.Second):
-	}
 
 	<-f.provider.entered
 	close(release)
-	select {
-	case <-approved:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the approval was never woken")
+	first, second := awaitEvent(t, events), awaitEvent(t, events)
+	if first != "scan" || second != "approval" {
+		t.Fatalf("the approval was answered before the scan settled: %q then %q", first, second)
 	}
-	result, err := run.WaitStart(t.Context())
-	if err != nil {
-		t.Fatalf("WaitStart: %v", err)
+	if !awaitApproval(t, approved) {
+		t.Fatal("the approval was answered with the refusal of the host")
 	}
+	result := awaitStart(t, read)
 	if result.Node == 0 {
 		t.Fatal("the published result carries no node")
 	}
@@ -104,6 +104,42 @@ func TestOpeningBarrierIsSharedAndRetainsEdits(t *testing.T) {
 		t.Fatalf("the published result lost the edits of the scan: %v", result.Manual)
 	}
 	<-started
+}
+
+// awaitEvent waits for the next event of the order.
+func awaitEvent(t *testing.T, events <-chan string) string {
+	t.Helper()
+	select {
+	case event := <-events:
+		return event
+	case <-time.After(30 * time.Second):
+		t.Fatal("the order of the run never arrived")
+		return ""
+	}
+}
+
+// awaitApproval waits for the answer of the approval.
+func awaitApproval(t *testing.T, approved <-chan bool) bool {
+	t.Helper()
+	select {
+	case value := <-approved:
+		return value
+	case <-time.After(30 * time.Second):
+		t.Fatal("the approval was never answered")
+		return false
+	}
+}
+
+// awaitStart waits for the result the reader of the barrier read.
+func awaitStart(t *testing.T, read <-chan StartResult) StartResult {
+	t.Helper()
+	select {
+	case result := <-read:
+		return result
+	case <-time.After(30 * time.Second):
+		t.Fatal("the reader of the result never got one")
+		return StartResult{}
+	}
 }
 
 // writeRunFile writes one file of the managed root.

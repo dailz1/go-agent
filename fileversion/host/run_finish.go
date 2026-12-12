@@ -90,7 +90,12 @@ func (r *Run) dutyEstablished(ctx context.Context) (bool, error) {
 	if duty.Obligation == "" {
 		return false, nil
 	}
-	ledger, err := r.session.ledger.ReadLedger(ctx)
+	var ledger fileversion.LedgerState
+	err := r.session.withProject(func() error {
+		var err error
+		ledger, err = r.session.ledger.ReadLedger(ctx)
+		return err
+	})
 	if err != nil {
 		return false, err
 	}

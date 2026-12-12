@@ -40,6 +40,11 @@ type StartResult struct {
 	Manual []string
 
 	// Unknown are the paths the scan could not attribute to the agent.
+	// The round-start scan attributes every difference it finds to the
+	// manual list: the agent has written nothing yet, and the capture
+	// lane classifies the write set of a tool call later. The list of the
+	// round start is therefore empty, and it is published as an empty
+	// list rather than as a missing one.
 	Unknown []string
 }
 

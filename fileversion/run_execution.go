@@ -239,8 +239,11 @@ type OpeningRecord struct {
 	// Window is the observation window of the attempt that settled.
 	Window ScanWindow
 
-	// Attempts are the windows of every attempt, in order.
-	Attempts []ScanWindow
+	// Manual are the paths the opening changed outside the agent.
+	Manual []string
+
+	// Generation is the generation of the copy the opening ran against.
+	Generation uint64
 }
 
 // CommittedOpening returns the opening one duty already committed.
@@ -266,11 +269,16 @@ func (w *Workspace) CommittedOpening(ctx context.Context, obligation ObligationI
 		if ask.Status != "ok" {
 			return nil
 		}
+		manual, err := w.store.changedPaths(ask.BaseV.NodeID, result.Node)
+		if err != nil {
+			return err
+		}
 		out = OpeningRecord{
-			Node:     result.Node,
-			Line:     result.Line,
-			Window:   result.Window,
-			Attempts: ask.AttemptWindows,
+			Node:       result.Node,
+			Line:       result.Line,
+			Window:     result.Window,
+			Manual:     manual,
+			Generation: ask.Copy.Generation,
 		}
 		found = true
 		return nil

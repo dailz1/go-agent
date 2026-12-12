@@ -46,11 +46,6 @@ var (
 	// session at all.
 	ErrInvalidConfig = errors.New("fileversion/host: invalid configuration")
 
-	// ErrMandatoryOptionConflict is returned when managed execution would
-	// override a mandatory agent option. The mandatory options are
-	// installed last.
-	ErrMandatoryOptionConflict = errors.New("fileversion/host: mandatory option conflict")
-
 	// ErrRunAlreadyStarted is returned when a run is executed twice. The
 	// iterator of a run is one-shot.
 	ErrRunAlreadyStarted = errors.New("fileversion/host: run already started")
