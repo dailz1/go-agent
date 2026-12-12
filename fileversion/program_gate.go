@@ -242,6 +242,11 @@ func (w *Workspace) ProgramAttempt(ctx context.Context, obligation ObligationID,
 		}
 		receiptBlob = attempt.receiptBlob
 		out.State = programAttemptVerified
+		// The paired commit closes the duty: the attempt is paired and
+		// its old receipt is the answer.
+		if duty, ok := idx.ext.obligations[string(attempt.obligation)]; ok && duty.Finished {
+			out.State = programAttemptPaired
+		}
 		return nil
 	})
 	if err != nil {
@@ -292,6 +297,9 @@ type programAttemptState struct {
 	// receiptBlob is the content object of the receipt of the verified
 	// save.
 	receiptBlob string
+
+	// obligation is the duty the attempt belongs to.
+	obligation ObligationID
 }
 
 // attemptOf returns the folded state of the attempt a credential names.
@@ -344,6 +352,7 @@ func (idx *index) attemptOf(credentialID string) (programAttemptState, bool) {
 			}
 			found.verified = key.op
 			found.receiptBlob = ask.ReceiptBlob
+			found.obligation = ask.Obligation
 			seen = true
 		}
 	}

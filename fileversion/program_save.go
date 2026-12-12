@@ -383,7 +383,7 @@ func (s *Seat) saveProgramExport(ctx context.Context, req ManagedSaveRequest, cr
 			tree, verified.ActualHash, ErrSaveUnconfirmed)
 	}
 	verified.ActualHash = tree
-	return w.commitVerifiedSave(ctx, req, credential, verified, files, objects, nil)
+	return w.commitVerifiedSave(ctx, req, credential, verified, files, objects, nil, nil)
 }
 
 // saveProgramInPlace runs the qualified in-place replacement of one save.
@@ -465,7 +465,7 @@ func (s *Seat) saveProgramInPlace(ctx context.Context, req ManagedSaveRequest, c
 			Step: writePurposeReceipt,
 		})
 	}
-	return w.commitVerifiedSave(ctx, req, credential, verified, nil, nil, refs)
+	return w.commitVerifiedSave(ctx, req, credential, verified, nil, nil, refs, writes)
 }
 
 // prepareInPlace captures the pre-image of every approved path.
@@ -819,7 +819,8 @@ func checkProgramReceipt(receipt ProgramReceipt, credential ProgramCredential, m
 // with the record that names them. The record clears no dirty version and
 // advertises no node: the paired commit does that.
 func (w *Workspace) commitVerifiedSave(ctx context.Context, req ManagedSaveRequest, credential ProgramCredential,
-	receipt ProgramReceipt, files []programExportFile, objects []programTreeObject, writeRefs []RecordRef) (ProgramExport, error) {
+	receipt ProgramReceipt, files []programExportFile, objects []programTreeObject, writeRefs []RecordRef,
+	writes []WriteReceipt) (ProgramExport, error) {
 	var out ProgramExport
 	err := w.withProject(ctx, func(idx *index) error {
 		staged := map[Hash]stagedObject{}
@@ -858,6 +859,7 @@ func (w *Workspace) commitVerifiedSave(ctx context.Context, req ManagedSaveReque
 			Receipt: receipt,
 			Files:   programFileList(files),
 			Tree:    receipt.ActualHash,
+			Writes:  writes,
 		}
 		return nil
 	})
