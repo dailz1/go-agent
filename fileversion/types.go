@@ -162,10 +162,12 @@ type NodeResult struct {
 type DeleteRequest struct {
 	Nodes []NodeID
 
-	// IncludeNamed allows deleting named points. A named point may only be
+	// IncludeNamed lists the named points among Nodes that the caller
+	// selected explicitly. It must be a subset of Nodes. A named point in
+	// Nodes that is missing here is refused, and a named point may only be
 	// deleted when every surviving node citing it as provenance target is
 	// deleted in the same request.
-	IncludeNamed bool
+	IncludeNamed []NodeID
 }
 
 // DeleteResult reports which deletions committed and how many bytes the
@@ -176,10 +178,11 @@ type DeleteResult struct {
 }
 
 // DeleteEstimate answers a would-be deletion without performing it: Refused
-// lists the requested IDs deletion would refuse, Reclaimable counts the
-// bytes the deletable remainder would free once swept.
+// lists the requested IDs deletion would refuse, each with its reason, and
+// Reclaimable counts the bytes the deletable remainder would free once
+// swept. A request with any refusal frees nothing, so Reclaimable is zero.
 type DeleteEstimate struct {
-	Refused     []NodeID
+	Refused     []DeleteRefusal
 	Reclaimable int64
 }
 
