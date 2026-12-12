@@ -23,6 +23,7 @@ File-version storage core of the go-agent runtime, a satellite in the root modul
 | Queries | node_query.go — `Lines` :19, `Node` :35, `Manifest` :50; timeline.go — `Timeline` :18, `History` :51; line.go — `RenameLine` :18; describe.go — `Describe` :25 | the tree reads happen inside the project lock |
 | Diff | diff.go — `Diff` :85, `diffSideOf` :142, `readDiffSide` :171; diff_text.go — `MaxDiffBytes` :10, `MaxDiffLines` :14 | 4 MiB and 200000 lines per side; over the limits the file counts as wholly replaced |
 | Errors | errors.go — the sentinels, `ErrQuotaExceeded`, `*QuotaError` | `errors.Is` for the class, `errors.As` for the detail |
+| Confined staging area | stage.go — `Mode` :37, `Capability` :169, `ProducerSeal` :504, `OperationStop` :569, `Stager` :862; stage_linux_amd64.go — `Probe` :56, `Create` :403; uapi_linux_amd64.go — the frozen numbers :25 | the entries hang off a seat-scoped service, so none of them shares a name with `Create`; the producer seal and the whole-operation stop stay separate, and the frozen numbers are checked against the kernel's own table |
 
 ## CONVENTIONS (differs from parent)
 - Two locks, two jobs: the project lock (`lock`) serializes writes, the reader gate (`readers.lock`) keeps a sweep away from live readers. A sweep that cannot take the gate gives up with `ErrBusy` instead of waiting.
