@@ -70,7 +70,7 @@ func (s *stageImportFixture) plan(t *testing.T, made *stageMaterialized, tree st
 }
 
 // importPlan imports the rows of the plan through the write service.
-func (s *stageImportFixture) importPlan(t *testing.T, plan *Plan, rows []PlanRow) (StageImportResult, error) {
+func (s *stageImportFixture) importPlan(t *testing.T, plan *Plan, rows []PlanRow) (ImportOutcome, error) {
 	t.Helper()
 	return s.f.workspace.importStagePlan(t.Context(), s.scope, StageImportRequest{
 		Seat: s.f.seat, Plan: plan, Rows: rows, Seal: s.seal,

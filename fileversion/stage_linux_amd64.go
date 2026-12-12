@@ -24,12 +24,16 @@ import (
 // no writer inside the namespace.
 const stopMethodNamespaceInitReap = "namespace-init-reap"
 
-// stageLauncherHandle holds the handle on the trusted launcher of the
-// operation. The handle is the platform's own: a platform without a
-// launcher has none.
-type stageLauncherHandle struct {
+// stagePlatform holds what the platform of the stage keeps: the handle
+// on the trusted launcher and the identity of the slot the copy lives on.
+type stagePlatform struct {
 	// launcher is the trusted launcher of the operation.
 	launcher *Launcher
+
+	// slot is the identity of the slot the copy was materialized on. It
+	// is read again before the copy is read, so a slot whose mount was
+	// swapped is refused.
+	slot stageSlotIdentity
 }
 
 // Probe reports the strongest mode this executable, service identity,
@@ -148,7 +152,7 @@ func (s *Stager) materialize(ctx context.Context, p Preimage, want Mode) (*Stage
 	if s.cfg.Workspace == nil {
 		return nil, fmt.Errorf("%w: the stage has no repository to materialize from", ErrInvalid)
 	}
-	base, err := s.stageBase(want)
+	base, identity, err := s.stageBase(want)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +162,7 @@ func (s *Stager) materialize(ctx context.Context, p Preimage, want Mode) (*Stage
 	}); err != nil {
 		return nil, err
 	}
-	return &Stage{
+	stage := &Stage{
 		scope:    s.scope,
 		mode:     want,
 		cfg:      s.cfg,
@@ -166,7 +170,9 @@ func (s *Stager) materialize(ctx context.Context, p Preimage, want Mode) (*Stage
 		tree:     tree,
 		control:  filepath.Join(base, "control"),
 		repo:     s.cfg.Workspace,
-	}, nil
+	}
+	stage.platform.slot = identity
+	return stage, nil
 }
 
 // stageBase returns the directory the stage of the given mode lives in.
@@ -175,29 +181,29 @@ func (s *Stager) materialize(ctx context.Context, p Preimage, want Mode) (*Stage
 // records of the operation survive a restart. The read-only stage lives
 // in a private directory, because it holds no candidate that has to
 // survive.
-func (s *Stager) stageBase(want Mode) (string, error) {
+func (s *Stager) stageBase(want Mode) (string, stageSlotIdentity, error) {
 	if want == ModeWritable {
 		if s.cfg.StageSlot == "" {
-			return "", fmt.Errorf("%w: the host provides no bounded stage slot", ErrConfinementUnavailable)
+			return "", stageSlotIdentity{}, fmt.Errorf("%w: the host provides no bounded stage slot", ErrConfinementUnavailable)
 		}
 		identity, err := stageSlotObserver(s.cfg.StageSlot)
 		if err != nil {
-			return "", fmt.Errorf("%w: the stage slot %s cannot be read: %v",
+			return "", stageSlotIdentity{}, fmt.Errorf("%w: the stage slot %s cannot be read: %v",
 				ErrConfinementUnavailable, s.cfg.StageSlot, err)
 		}
 		if err := verifyStageSlot(identity, s.cfg.ServiceUID); err != nil {
-			return "", err
+			return "", stageSlotIdentity{}, err
 		}
-		return identity.Path, nil
+		return identity.Path, identity, nil
 	}
 	if s.cfg.ControlDir != "" {
-		return s.cfg.ControlDir, nil
+		return s.cfg.ControlDir, stageSlotIdentity{}, nil
 	}
 	base, err := os.MkdirTemp("", "fileversion-stage-")
 	if err != nil {
-		return "", fmt.Errorf("the private stage directory cannot be created: %w", err)
+		return "", stageSlotIdentity{}, fmt.Errorf("the private stage directory cannot be created: %w", err)
 	}
-	return base, nil
+	return base, stageSlotIdentity{}, nil
 }
 
 // Reopen attaches to an existing operation for recovery. It never

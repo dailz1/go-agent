@@ -160,12 +160,19 @@ func TestStageMaterializationRefusesWhatItCannotCopy(t *testing.T) {
 	}); err == nil {
 		t.Fatal("a tree that is already there was materialized again")
 	}
-	missing := preimage
+	// A pre-image whose content object is gone is refused, and no
+	// copy is left behind.
+	hash, err := parseHash(contentHash([]byte("two")).String())
+	requireOK(t, err)
+	requireOK(t, os.Remove(f.store.objectPath(hash)))
+	gone := filepath.Join(t.TempDir(), "tree")
 	if _, err := materializePreimage(t.Context(), materializeRequest{
-		scope: scope, preimage: missing, tree: filepath.Join(t.TempDir(), "tree"),
-		repo: f.workspace,
-	}); err != nil {
-		t.Fatalf("the materialization of the fixture failed: %v", err)
+		scope: scope, preimage: preimage, tree: gone, repo: f.workspace,
+	}); err == nil {
+		t.Fatal("a pre-image with a missing object was materialized")
+	}
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Fatal("the refused copy left a tree behind")
 	}
 }
 

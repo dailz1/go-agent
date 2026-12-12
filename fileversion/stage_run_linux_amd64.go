@@ -71,7 +71,7 @@ func (s *Stage) Run(ctx context.Context, cmd Command) (Outcome, error) {
 	}
 	s.mu.Lock()
 	s.launchID = launchID
-	s.launcher.launcher = launcher
+	s.platform.launcher = launcher
 	s.mu.Unlock()
 	if err := launcher.AwaitReady(ctx); err != nil {
 		return Outcome{}, err
@@ -150,6 +150,28 @@ func (s *Stage) ProveStopped(ctx context.Context) (ProducerSeal, error) {
 	}); err != nil {
 		return ProducerSeal{}, err
 	}
+	// The copy may only be imported once its content and its directory
+	// chain are synced, so the sync happens here and the record that
+	// says so is made afterwards. The digest of the content is taken
+	// over the copy alone, so the records of the operation do not change
+	// it.
+	digest, _, err := stageSlotDigest(s.tree)
+	if err != nil {
+		return ProducerSeal{}, fmt.Errorf("the digest of the stage cannot be computed: %w", err)
+	}
+	device, inode, err := stageSlotIdentityOf(s.tree)
+	if err != nil {
+		return ProducerSeal{}, fmt.Errorf("the identity of the stage cannot be read: %w", err)
+	}
+	if err := ledger.SealImportable(ImportableSeal{
+		Operation:  s.scope.Operation,
+		SealID:     seal.SealID(),
+		SlotPath:   s.tree,
+		SlotDevice: device,
+		SlotInode:  inode,
+	}, s.tree, digest); err != nil {
+		return ProducerSeal{}, fmt.Errorf("the stage cannot be sealed importable: %w", err)
+	}
 	return seal, nil
 }
 
@@ -162,6 +184,9 @@ func (s *Stage) ExtractPlan(ctx context.Context, seal ProducerSeal) (*Plan, erro
 	}
 	if s.repo == nil {
 		return nil, fmt.Errorf("%w: the stage has no repository to pin the plan in", ErrInvalid)
+	}
+	if err := s.verifyStageSeal(seal); err != nil {
+		return nil, err
 	}
 	plan, err := extractStagePlan(ctx, extractRequest{
 		scope: s.scope, preimage: s.preimage, tree: s.tree, repo: s.repo,
@@ -181,8 +206,8 @@ func (s *Stage) Cleanup(ctx context.Context, stop OperationStop, end Disposition
 	if err := end.Validate(s.scope); err != nil {
 		return err
 	}
-	if s.launcher.launcher != nil {
-		_ = s.launcher.launcher.Close()
+	if s.platform.launcher != nil {
+		_ = s.platform.launcher.Close()
 	}
 	return nil
 }

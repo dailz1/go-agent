@@ -33,9 +33,17 @@ import (
 	"syscall"
 )
 
-// stagePathBytesCap is the total of the lengths of the relative paths the
-// stage may hold. The paths are stored, so they are counted like bytes.
+// stagePathBytesCap is the total of the lengths of the relative paths
+// the stage may hold. The paths are stored, so they are counted as bytes.
 const stagePathBytesCap = 1 << 20
+
+// stageDirectoryMode is the mode of the directories of the copy.
+//
+// The manifest of the pre-image records the mode of an ordinary file and
+// no mode of a directory, so the directories of the copy carry one mode
+// of their own. A directory that carries another mode was changed by the
+// tool, and the change is reported instead of dropped.
+const stageDirectoryMode = 0o755
 
 // stageLink is one symbolic link of the pre-image.
 type stageLink struct {
@@ -136,98 +144,6 @@ func materializePreimage(ctx context.Context, req materializeRequest) (result ma
 	}, nil
 }
 
-// stageTreePlan is what the pre-image holds, measured before anything is
-// written.
-type stageTreePlan struct {
-	// entries is the number of entries the pre-image holds.
-	entries int
-
-	// logical is the total of the logical lengths of its files.
-	logical int64
-
-	// pathBytes is the total of the lengths of its relative paths.
-	pathBytes int
-
-	// depth is the depth of its deepest entry.
-	depth int
-}
-
-// measureStageTree measures the tree of the pre-image.
-//
-// The measurement is a walk over the committed tree, so the bounds are
-// known before the first file is created.
-func measureStageTree(read treeReader, root Hash, links map[string]stageLink) (stageTreePlan, error) {
-	plan := stageTreePlan{}
-	var walk func(hash Hash, prefix string, depth int) error
-	walk = func(hash Hash, prefix string, depth int) error {
-		entries, err := read.load(hash)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			name := entry.Name
-			if prefix != "" {
-				name = prefix + "/" + entry.Name
-			}
-			plan.entries++
-			plan.pathBytes += len(name)
-			if len(name) > stagePathCap {
-				return fmt.Errorf("%w: the path %q is %d bytes, over the %d byte cap",
-					ErrInvalid, name, len(name), stagePathCap)
-			}
-			if entry.Dir {
-				if depth+1 > plan.depth {
-					plan.depth = depth + 1
-				}
-				if depth+1 > stageDepthCap {
-					return fmt.Errorf("%w: the pre-image is %d levels deep, over the %d cap",
-						ErrInvalid, depth+1, stageDepthCap)
-				}
-				if err := walk(entry.Hash, name, depth+1); err != nil {
-					return err
-				}
-				continue
-			}
-			plan.logical += int64(entry.Size)
-			if int64(entry.Size) > stageFileCap {
-				return fmt.Errorf("%w: the file %q is %d bytes, over the %d byte cap",
-					ErrInvalid, name, entry.Size, int64(stageFileCap))
-			}
-		}
-		return nil
-	}
-	if err := walk(root, "", 0); err != nil {
-		return stageTreePlan{}, err
-	}
-	for path := range links {
-		plan.entries++
-		plan.pathBytes += len(path)
-	}
-	return plan, nil
-}
-
-// admitStagePlan refuses a pre-image that is over the bounds of the
-// stage. A pre-image over the bounds is not admitted: no run can bring it
-// back under.
-func admitStagePlan(plan stageTreePlan) error {
-	if err := stageAdmitPreImage(plan.logical); err != nil {
-		return err
-	}
-	if plan.entries > stageEntriesCap {
-		return fmt.Errorf("%w: the pre-image holds %d entries, over the %d cap",
-			ErrInvalid, plan.entries, stageEntriesCap)
-	}
-	if plan.depth > stageDepthCap {
-		return fmt.Errorf("%w: the pre-image is %d levels deep, over the %d cap",
-			ErrInvalid, plan.depth, stageDepthCap)
-	}
-	if plan.pathBytes > stagePathBytesCap {
-		return fmt.Errorf("%w: the paths of the pre-image hold %d bytes, over the %d byte cap",
-			ErrInvalid, plan.pathBytes, stagePathBytesCap)
-	}
-	return nil
-}
-
 // materializeStageTree writes the entries of the pre-image into the stage.
 //
 // Every entry becomes a new inode: a directory is created, a file is
@@ -250,8 +166,13 @@ func materializeStageTree(ctx context.Context, req materializeRequest, read tree
 			}
 			path := filepath.Join(req.tree, filepath.FromSlash(name))
 			if entry.Dir {
-				if err := os.Mkdir(path, 0o755); err != nil {
+				if err := os.Mkdir(path, stageDirectoryMode); err != nil {
 					return fmt.Errorf("the stage directory %q cannot be created: %w", name, err)
+				}
+				// The mode of a directory is given explicitly, so the
+				// mask of the process cannot hide a change of it.
+				if err := os.Chmod(path, stageDirectoryMode); err != nil {
+					return fmt.Errorf("the stage directory %q cannot be given its mode: %w", name, err)
 				}
 				if err := walk(entry.Hash, name); err != nil {
 					return err

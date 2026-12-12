@@ -538,7 +538,7 @@ type Stage struct {
 	mu       sync.Mutex
 	admitted bool
 	fenced   bool
-	launcher stageLauncherHandle
+	platform stagePlatform
 }
 
 // Scope returns the scope the stage serves.

@@ -158,21 +158,24 @@ func TestUnknownSetTwoLiveScansAndUnknownProvenance(t *testing.T) {
 		MaxNewBytes: 1 << 20,
 	}}
 	stage := f.newStage(t, rows)
-	receipts, err := f.workspace.ImportStaged(t.Context(), CaptureImportRequest{
+	outcome, err := f.workspace.ImportStaged(t.Context(), CaptureImportRequest{
 		Seat: f.seat, Handle: handle, Stage: stage,
 		Command: Command{Path: "/bin/true", Args: []string{"true"}},
 		Grant:   f.copyBackGrant(t, stage.plan.Digest()),
 		Limits:  CaptureLimits{MaxPaths: 8, MaxWrites: 8, MaxFileBytes: 1 << 20},
 	})
 	requireOK(t, err)
-	if len(receipts) != 1 || !receipts[0].Verified() {
-		t.Fatalf("the import wrote %d rows, want one verified write", len(receipts))
+	if len(outcome.Receipts) != 1 || !outcome.Receipts[0].Verified() {
+		t.Fatalf("the import wrote %d rows, want one verified write", len(outcome.Receipts))
+	}
+	if outcome.Proof.LastWriteOrdinal == 0 || outcome.Proof.SealID == "" {
+		t.Fatalf("the import carried no whole-operation stop proof: %+v", outcome.Proof)
 	}
 	if got := f.read(t, "a.txt"); got != "K" {
 		t.Fatalf("the live file holds %q, want the imported bytes", got)
 	}
 	result, err := f.workspace.Post(t.Context(), CapturePostRequest{
-		Seat: f.seat, Handle: handle, Proof: f.proof(1, receipts[0]), Outcome: "completed",
+		Seat: f.seat, Handle: handle, Proof: outcome.Proof, Outcome: "completed",
 	})
 	requireOK(t, err)
 	if len(scans) != 2 || scans[1] != ScanUnknownPost {
@@ -262,15 +265,15 @@ func TestUnknownWriterConfinedBoundedAndApproved(t *testing.T) {
 		t.Fatalf("the live file holds %q, want the untouched bytes", got)
 	}
 	blocked := f.newStage(t, outside)
-	receipts, err := f.workspace.ImportStaged(t.Context(), CaptureImportRequest{
+	outcome, err := f.workspace.ImportStaged(t.Context(), CaptureImportRequest{
 		Seat: f.seat, Handle: handle, Stage: blocked,
 		Command: Command{Path: "/bin/true", Args: []string{"true"}},
 		Grant:   f.copyBackGrant(t, blocked.plan.Digest()),
 		Limits:  CaptureLimits{MaxPaths: 8, MaxWrites: 8, MaxFileBytes: 1 << 20},
 	})
 	requireOK(t, err)
-	if len(receipts) != 1 {
-		t.Fatalf("the import wrote %d rows, want the row inside the scope", len(receipts))
+	if len(outcome.Receipts) != 1 {
+		t.Fatalf("the import wrote %d rows, want the row inside the scope", len(outcome.Receipts))
 	}
 	if got := f.read(t, "a.txt"); got != "K" {
 		t.Fatalf("the live file holds %q, want the imported bytes", got)

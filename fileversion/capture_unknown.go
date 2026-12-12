@@ -63,33 +63,46 @@ type CaptureImportRequest struct {
 // output is read, the net plan is validated against the pre-image and the
 // bounds, and the rows are imported one at a time through the write
 // service.
-func (w *Workspace) ImportStaged(ctx context.Context, req CaptureImportRequest) ([]WriteReceipt, error) {
+//
+// Every row is checked against the live tree before the first file is
+// touched, and the missing parents of a new path are created as writes of
+// their own. The outcome carries the whole-operation stop proof: it is
+// made after the last write ordinal became durable, and it is what opens
+// the live post-read, the release of the seat and the cleanup.
+func (w *Workspace) ImportStaged(ctx context.Context, req CaptureImportRequest) (ImportOutcome, error) {
 	handle := req.Handle
 	if req.Stage == nil {
-		return nil, fmt.Errorf("fileversion: the import has no staging area: %w", ErrInvalid)
+		return ImportOutcome{}, fmt.Errorf("fileversion: the import has no staging area: %w", ErrInvalid)
 	}
 	if _, err := req.Stage.Run(ctx, req.Command); err != nil {
-		return nil, fmt.Errorf("fileversion: run the work in the staging area: %w", err)
+		return ImportOutcome{}, fmt.Errorf("fileversion: run the work in the staging area: %w", err)
 	}
 	seal, err := req.Stage.ProveStopped(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fileversion: seal the producer: %w", err)
+		return ImportOutcome{}, fmt.Errorf("fileversion: seal the producer: %w", err)
 	}
 	plan, err := req.Stage.ExtractPlan(ctx, seal)
 	if err != nil {
-		return nil, fmt.Errorf("fileversion: extract the net plan: %w", err)
+		return ImportOutcome{}, fmt.Errorf("fileversion: extract the net plan: %w", err)
 	}
 	if plan == nil {
-		return nil, fmt.Errorf("fileversion: the staging area sealed no net plan: %w", ErrInvalid)
+		return ImportOutcome{}, fmt.Errorf("fileversion: the staging area sealed no net plan: %w", ErrInvalid)
 	}
 	rows, blocked, err := w.validateStagedPlan(handle, *plan, req.Grant, req.Limits)
 	if err != nil {
-		return nil, err
+		return ImportOutcome{}, err
 	}
 	if err := w.syncWritePlan(ctx, handle, seal, *plan, req.Grant, rows, blocked); err != nil {
-		return nil, err
+		return ImportOutcome{}, err
 	}
-	return w.importRows(ctx, req, rows)
+	scope := StageScope{
+		Operation: handle.Operation, Copy: handle.Copy,
+		Root: w.registration.CanonicalPath,
+	}
+	return w.importStagePlan(ctx, scope, StageImportRequest{
+		Seat: req.Seat, Plan: plan, Rows: rows, Seal: seal,
+		Grant: req.Grant, Limits: req.Limits,
+	})
 }
 
 // validateStagedPlan checks the sealed plan against the pre-image, the
@@ -208,61 +221,6 @@ func (w *Workspace) syncWritePlan(ctx context.Context, handle CaptureHandle, sea
 		return w.appendCaptureRecord(captureNodeOp(handle.Operation, "writeplan"), "write_plan", ask, out, staged)
 	})
 	return err
-}
-
-// importRows imports the rows of the sealed plan through the write
-// service, one row at a time.
-//
-// The rows keep their order, and every row is a write of its own: a
-// refused row stops the import and leaves the earlier rows in place.
-func (w *Workspace) importRows(ctx context.Context, req CaptureImportRequest, rows []PlanRow) ([]WriteReceipt, error) {
-	handle := req.Handle
-	receipts := make([]WriteReceipt, 0, len(rows))
-	for index, row := range rows {
-		read, err := w.ReadForUpdate(ctx, req.Seat, UpdateRequest{Path: row.Path, Copy: handle.Copy})
-		if err != nil {
-			return receipts, err
-		}
-		write := WriteRequest{
-			Operation: captureNodeOp(handle.Operation, "writeplan"),
-			Ordinal:   uint64(index + 1),
-			Row:       row,
-			Read:      read.Credential,
-			Grant:     req.Grant,
-			Limits:    req.Limits,
-		}
-		if row.DesiredF != nil {
-			write.Mode = row.DesiredF.Mode
-		}
-		if row.DesiredF == nil || row.DesiredF.Type == fileTypeAbsent {
-			receipt, err := w.Delete(ctx, req.Seat, write)
-			if err != nil {
-				return receipts, err
-			}
-			receipts = append(receipts, receipt)
-			continue
-		}
-		if row.DesiredF.Blob == nil {
-			return receipts, fmt.Errorf("fileversion: the row of %q names no content object: %w",
-				row.Path, ErrInvalid)
-		}
-		data, err := w.captureBlob(*row.DesiredF.Blob)
-		if err != nil {
-			return receipts, err
-		}
-		write.Data = data
-		var receipt WriteReceipt
-		if row.ExpectedF.Type == fileTypeAbsent {
-			receipt, err = w.Create(ctx, req.Seat, write)
-		} else {
-			receipt, err = w.Replace(ctx, req.Seat, write)
-		}
-		if err != nil {
-			return receipts, err
-		}
-		receipts = append(receipts, receipt)
-	}
-	return receipts, nil
 }
 
 // captureBlocker is one leaf of the tree of blocked paths.

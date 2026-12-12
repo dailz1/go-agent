@@ -23,6 +23,7 @@ package fileversion
 import (
 	"context"
 	"fmt"
+	"slices"
 )
 
 // StageImportRequest is one import of a sealed plan.
@@ -48,14 +49,17 @@ type StageImportRequest struct {
 	Limits CaptureLimits
 }
 
-// StageImportResult is the outcome of one import.
-type StageImportResult struct {
+// ImportOutcome is the outcome of one import of a sealed staged plan.
+//
+// The proof is the whole-operation stop proof of the operation: it is
+// made after the last write ordinal became durable, and it is what opens
+// the live post-read, the release of the seat and the cleanup.
+type ImportOutcome struct {
 	// Receipts are the receipts of the writes, in the order they were
 	// made.
 	Receipts []WriteReceipt
 
-	// Proof is the whole-operation stop proof. It is made after the last
-	// ordinal became durable.
+	// Proof is the whole-operation stop proof.
 	Proof StopProof
 }
 
@@ -82,6 +86,11 @@ func stageWriteSteps(rows []PlanRow) []stageWriteStep {
 	steps := []stageWriteStep{}
 	ordinal := uint64(0)
 	for _, row := range rows {
+		if slices.Contains(row.AllowedActions, "ensureParent") {
+			ordinal++
+			steps = append(steps, stageWriteStep{ordinal: ordinal, row: row, parent: true})
+			continue
+		}
 		for _, parent := range row.AllowedNewParents {
 			ordinal++
 			steps = append(steps, stageWriteStep{
@@ -109,40 +118,44 @@ func stageWriteSteps(rows []PlanRow) []stageWriteStep {
 // import and leaves the earlier rows in place: the successful prefix
 // stays recoverable.
 func (w *Workspace) importStagePlan(ctx context.Context, scope StageScope,
-	req StageImportRequest) (StageImportResult, error) {
+	req StageImportRequest) (ImportOutcome, error) {
 	if req.Plan == nil {
-		return StageImportResult{}, fmt.Errorf("%w: the import has no plan", ErrInvalid)
+		return ImportOutcome{}, fmt.Errorf("%w: the import has no plan", ErrInvalid)
 	}
 	if err := req.Plan.Validate(scope); err != nil {
-		return StageImportResult{}, err
+		return ImportOutcome{}, err
 	}
 	if err := req.Seal.Validate(scope); err != nil {
-		return StageImportResult{}, err
+		return ImportOutcome{}, err
 	}
 	if req.Seat == nil {
-		return StageImportResult{}, fmt.Errorf("%w: the import has no seat", ErrInvalid)
+		return ImportOutcome{}, fmt.Errorf("%w: the import has no seat", ErrInvalid)
 	}
 	rows := req.Rows
 	if rows == nil {
 		rows = req.Plan.Rows()
 	}
 	if len(rows) == 0 {
-		return StageImportResult{}, fmt.Errorf("%w: the import has no rows", ErrInvalid)
+		return ImportOutcome{}, fmt.Errorf("%w: the import has no rows", ErrInvalid)
 	}
 	operation := captureNodeOp(scope.Operation, "writeplan")
 	steps := stageWriteSteps(rows)
 	if err := w.preflightStageRows(ctx, req, scope, operation, steps); err != nil {
-		return StageImportResult{}, err
+		return ImportOutcome{}, err
 	}
 	receipts, err := w.importStageSteps(ctx, req, scope, operation, steps)
 	if err != nil {
-		return StageImportResult{Receipts: receipts}, err
+		return ImportOutcome{Receipts: receipts}, err
 	}
-	proof, err := stageStopProof(scope, req, receipts)
+	ordinal := uint64(0)
+	if len(steps) > 0 {
+		ordinal = steps[len(steps)-1].ordinal
+	}
+	proof, err := stageStopProof(scope, req, receipts, ordinal)
 	if err != nil {
-		return StageImportResult{Receipts: receipts}, err
+		return ImportOutcome{Receipts: receipts}, err
 	}
-	return StageImportResult{Receipts: receipts, Proof: proof}, nil
+	return ImportOutcome{Receipts: receipts, Proof: proof}, nil
 }
 
 // preflightStageRows checks every write of the import against the live
@@ -270,8 +283,8 @@ func (w *Workspace) importStageSteps(ctx context.Context, req StageImportRequest
 // says that the write-back side finished. The receipt blob names the
 // content the last write installed, or the digest of the plan when the
 // last write installed none.
-func stageStopProof(scope StageScope, req StageImportRequest, receipts []WriteReceipt) (StopProof, error) {
-	if len(receipts) == 0 {
+func stageStopProof(scope StageScope, req StageImportRequest, receipts []WriteReceipt, ordinal uint64) (StopProof, error) {
+	if len(receipts) == 0 || ordinal == 0 {
 		return StopProof{}, fmt.Errorf("%w: the import wrote nothing, so it has no ordinal", ErrInvalid)
 	}
 	blob := ""
@@ -296,7 +309,7 @@ func stageStopProof(scope StageScope, req StageImportRequest, receipts []WriteRe
 		},
 		Disposition:      DispositionJoined,
 		SealID:           req.Seal.SealID(),
-		LastWriteOrdinal: uint64(len(receipts)),
+		LastWriteOrdinal: ordinal,
 		ReceiptBlob:      blob,
 	}, nil
 }

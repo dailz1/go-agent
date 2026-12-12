@@ -164,6 +164,7 @@ func compareStageEntries(ctx context.Context, req extractRequest,
 	slices.Sort(paths)
 	staged := map[Hash]stagedObject{}
 	rows := []PlanRow{}
+	created := map[string]bool{}
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return nil, staged, err
@@ -184,6 +185,16 @@ func compareStageEntries(ctx context.Context, req extractRequest,
 			})
 		case !inPreimage && inStage:
 			if newer.Dir {
+				// A directory only the stage holds is a creation. The
+				// write service creates a directory as a control step,
+				// and the row names the component it may create.
+				rows = append(rows, PlanRow{
+					Path: path, AllowedActions: []string{"ensureParent"},
+					ExpectedF:         FileState{Type: fileTypeAbsent},
+					DesiredF:          &FileState{Type: fileTypeDirectory, Mode: newer.Mode},
+					AllowedNewParents: []string{path},
+				})
+				created[path] = true
 				continue
 			}
 			desired, err := stageCandidate(req, newer, staged)
@@ -194,13 +205,24 @@ func compareStageEntries(ctx context.Context, req extractRequest,
 				Path: path, AllowedActions: []string{"create"},
 				ExpectedF: FileState{Type: fileTypeAbsent}, DesiredF: desired,
 				MaxNewBytes:       newer.Size,
-				AllowedNewParents: missingParents(path, before),
+				AllowedNewParents: missingParents(path, before, created),
 			})
 		default:
 			if old.Dir != newer.Dir {
 				return nil, staged, fmt.Errorf("%w: the path %q changed its kind", ErrUnsupportedPathType, path)
 			}
 			if old.Dir {
+				// The pre-image records no mode of a directory, so the
+				// mode of the copy is the only one there is to
+				// compare. A directory that carries another mode was
+				// changed by the tool, and the write service changes
+				// no directory's mode, so the plan is refused instead
+				// of dropping the change.
+				if newer.Mode != stageDirectoryMode {
+					return nil, staged, fmt.Errorf(
+						"%w: the directory %q changed its permission bits; the write service changes no directory's mode",
+						ErrUnsupportedPathType, path)
+				}
 				continue
 			}
 			if old.Hash == newer.Hash && old.Mode == newer.Mode {
@@ -229,11 +251,14 @@ func fileStateOf(entry stageEntry) FileState {
 // missingParents returns the ancestor directories of a path that the
 // pre-image does not hold. They are derived explicitly, so the import
 // creates exactly the components the approval names.
-func missingParents(path string, before map[string]stageEntry) []string {
+func missingParents(path string, before map[string]stageEntry, created map[string]bool) []string {
 	segments := splitStagePath(path)
 	missing := []string{}
 	for index := 1; index < len(segments); index++ {
 		parent := joinStagePath(segments[:index])
+		if created[parent] {
+			continue
+		}
 		entry, known := before[parent]
 		if !known || !entry.Dir {
 			missing = append(missing, parent)

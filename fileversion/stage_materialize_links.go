@@ -9,6 +9,11 @@ package fileversion
 // with the target bytes the pre-image recorded, and it never resolves a
 // target on the host: a link that points outside the stage is a link, not
 // a path the host follows.
+//
+// The sidecar is the seam for the capture that records links: a host that
+// captures symbolic links publishes the sidecar and binds it to the
+// pre-image with NewPreimageWithLinks. The capture lane of this build
+// records no links yet, so the sidecar is empty in every run it makes.
 
 import (
 	"encoding/json"

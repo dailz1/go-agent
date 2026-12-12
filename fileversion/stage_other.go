@@ -16,9 +16,10 @@ import (
 	"fmt"
 )
 
-// stageLauncherHandle holds the handle on the trusted launcher of the
-// operation. A platform without a launcher has none.
-type stageLauncherHandle struct{}
+// stagePlatform holds what the platform of the stage keeps: the handle
+// on the trusted launcher and the identity of the slot. A platform
+// without a launcher keeps none.
+type stagePlatform struct{}
 
 // Probe reports the strongest mode this executable, service identity,
 // target and requested tool can reach on this machine.

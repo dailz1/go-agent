@@ -31,7 +31,7 @@ func TestThreeStopEvidencesGateSeparately(t *testing.T) {
 		MaxNewBytes: 1 << 20,
 	}}
 	stage := f.newStage(t, rows)
-	receipts, err := f.workspace.ImportStaged(t.Context(), CaptureImportRequest{
+	outcome, err := f.workspace.ImportStaged(t.Context(), CaptureImportRequest{
 		Seat: f.seat, Handle: handle, Stage: stage,
 		Command: Command{Path: "/bin/true", Args: []string{"true"}},
 		Grant:   f.copyBackGrant(t, stage.plan.Digest()),
@@ -66,7 +66,7 @@ func TestThreeStopEvidencesGateSeparately(t *testing.T) {
 	}
 	// The whole-operation stop opens the post-read.
 	result, err := f.workspace.Post(t.Context(), CapturePostRequest{
-		Seat: f.seat, Handle: handle, Proof: f.proof(1, receipts[0]), Outcome: "completed",
+		Seat: f.seat, Handle: handle, Proof: outcome.Proof, Outcome: "completed",
 	})
 	requireOK(t, err)
 	if result.Node == 0 {
