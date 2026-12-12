@@ -97,6 +97,33 @@ func TestDescriptionsUseVerifiedNetAndUserWins(t *testing.T) {
 			t.Fatalf("the description names no observed edit: %v", description.Observed)
 		}
 	})
+
+	t.Run("the round leaves its description on the node it installed", func(t *testing.T) {
+		f := newHookFixture(t)
+		run := f.startRun(t, t.Context())
+		if _, err := run.Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		savepoint, err := run.WaitSaved(t.Context())
+		if err != nil {
+			t.Fatalf("WaitSaved: %v", err)
+		}
+		handle, err := fileversion.Open(t.Context(), f.repo)
+		if err != nil {
+			t.Fatalf("fileversion.Open: %v", err)
+		}
+		defer handle.Close()
+		info, err := handle.Node(t.Context(), savepoint.Node)
+		if err != nil {
+			t.Fatalf("Node: %v", err)
+		}
+		if info.Desc.By != fileversion.ByAuto {
+			t.Fatalf("the description of the node is %+v, want an automatic revision", info.Desc)
+		}
+		if !strings.Contains(info.Desc.Text, "done") {
+			t.Fatalf("the description of the node is %q, want the first sentence of the reply", info.Desc.Text)
+		}
+	})
 }
 
 // TestDescriptionFromTruncatedInputPlusFirstSentence checks the input of
