@@ -291,6 +291,10 @@ type approvalMachine struct {
 	// same-round guard the approval needs.
 	armed bool
 
+	// closed reports that the run is over. Every credential of the run
+	// died with it.
+	closed bool
+
 	// switched reports that the reply in flight switched lines.
 	switched bool
 
@@ -344,6 +348,19 @@ func (m *approvalMachine) destroy() {
 	defer m.mu.Unlock()
 	m.pending = nil
 	m.state = approvalEmpty
+}
+
+// lapse forgets everything the run issued.
+//
+// The end of the run is the end of its credentials: the pending grant and
+// every read credential of the run die with it. A credential of a run
+// that is over stands for bytes nobody may act on any more.
+func (m *approvalMachine) lapse() {
+	m.destroy()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reads = make(map[string]fileversion.ReadCredential)
+	m.closed = true
 }
 
 // switchedNow reports that the reply in flight switched lines.
@@ -466,6 +483,9 @@ func (m *approvalMachine) issueRead(credential fileversion.ReadCredential) {
 func (m *approvalMachine) checkRead(credential fileversion.ReadCredential, generation uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return fmt.Errorf("fileversion/host: the run is over: %w", ErrStaleRead)
+	}
 	if m.switched {
 		return fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrSwitched)
 	}
@@ -1088,6 +1108,11 @@ func (s *Session) registrationOf(name string) (Registration, bool) {
 // the write runs unapproved. A registration that announces read-only and
 // carries a write gate is refused as well: the authority it holds is not
 // the one its category names.
+//
+// The check is temporary: it stands in the Pre of the run until task 32
+// owns the Pre and moves it into the gate of the frozen registrations,
+// where the policy checks of the call live. It has no test of its own
+// yet.
 func CheckApprovalDeclaration(registration Registration) error {
 	if registration.Tool == nil {
 		return fmt.Errorf("fileversion/host: the registration %q has no tool: %w", registration.ID, ErrInvalidConfig)

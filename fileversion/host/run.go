@@ -223,6 +223,8 @@ func (r *Run) ToolHook(ctx context.Context, call agent.ToolHookCall) (string, er
 	if err := r.checkStartContext(ctx, result); err != nil {
 		return "", err
 	}
+	// The declaration check is temporary: task 32 owns the Pre and moves
+	// it into the gate of the frozen registrations.
 	if registration, ok := r.session.registrationOf(call.Name); ok {
 		if err := CheckApprovalDeclaration(registration); err != nil {
 			return "", err

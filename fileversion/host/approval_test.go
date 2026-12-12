@@ -134,6 +134,15 @@ type approvalFixture struct {
 	// registration is the frozen registration of the writer.
 	registration Registration
 
+	// node is the committed version the copy shows.
+	node fileversion.NodeID
+
+	// line is the line the copy shows.
+	line fileversion.LineID
+
+	// done is closed when the run of the fixture is over.
+	done chan struct{}
+
 	mu        sync.Mutex
 	previews  []Preview
 	approvals int
@@ -230,6 +239,8 @@ func newApprovalFixture(t *testing.T, policy Policy, gate bool) *approvalFixture
 		},
 	}, &fileversion.BindOut{AtUTCns: 3, Generation: 1})
 	writeRunFile(t, f.work, "a.txt", "one")
+	fixture.node = first.ID
+	fixture.line = first.Line
 	return fixture
 }
 
@@ -270,6 +281,7 @@ func (f *approvalFixture) startRun(t *testing.T) *Run {
 		t.Fatalf("NewRun: %v", err)
 	}
 	done := make(chan struct{})
+	f.done = done
 	go func() {
 		defer close(done)
 		for range run.Stream(t.Context()) {
@@ -283,6 +295,40 @@ func (f *approvalFixture) startRun(t *testing.T) *Run {
 		t.Fatalf("WaitStart: %v", err)
 	}
 	return run
+}
+
+// moveGeneration moves the copy of the fixture to another line, so the
+// generation of the copy changes.
+func (f *approvalFixture) moveGeneration(t *testing.T) {
+	t.Helper()
+	handle, err := fileversion.Open(t.Context(), f.repo)
+	if err != nil {
+		t.Fatalf("fileversion.Open: %v", err)
+	}
+	defer handle.Close()
+	other := qaCommitNode(t, t.Context(), handle, "approval:node-2", fileversion.NodeRequest{
+		NewLine: "other", Parent: f.node,
+		Changes: []fileversion.Change{{Path: "a.txt", Src: fileversion.Source{Data: []byte("three")}}},
+	})
+	registry, err := fileversion.OpenRootRegistry(f.registry)
+	if err != nil {
+		t.Fatalf("fileversion.OpenRootRegistry: %v", err)
+	}
+	registration, ok := registry.LookupRoot(f.work)
+	if !ok {
+		t.Fatal("the managed directory is not registered")
+	}
+	if _, err := f.session.workspace.TransferBinding(t.Context(), fileversion.BindingTransfer{
+		Project: "proj-1", CopyID: "copy-1",
+		Thread:       fileversion.ThreadRef{StoreNamespace: "ns-1", ThreadID: "th-1"},
+		Cause:        fileversion.BindCauseLineSwitch,
+		Expectation:  fileversion.Expectation{CopyID: "copy-1", ExpectedLine: f.line, ExpectedGeneration: 1},
+		Registration: registration,
+		Version:      fileversion.VersionRef{LineID: other.Line, NodeID: other.ID},
+		Operation:    "approval:bind:switch",
+	}); err != nil {
+		t.Fatalf("TransferBinding: %v", err)
+	}
 }
 
 // writerCall returns the hook call of the writer.
@@ -640,5 +686,128 @@ func TestPreviewListsCapturedManualEdits(t *testing.T) {
 	}
 	if f.writer.runs() != 1 {
 		t.Fatalf("the writer ran %d times, want once", f.writer.runs())
+	}
+}
+
+// TestReadCredentialLapsesOnRunExit checks that a read credential dies
+// with the run that issued it.
+//
+// The credential stands for the bytes a trusted read witnessed. The run
+// is over, so nothing may act on them any more: the credential of the
+// finished run is stale.
+func TestReadCredentialLapsesOnRunExit(t *testing.T) {
+	f := newApprovalFixture(t, knownTargetsPolicy("a.txt"), true)
+	run := f.startRun(t)
+	read, err := run.ReadPath(t.Context(), "a.txt")
+	if err != nil {
+		t.Fatalf("ReadPath: %v", err)
+	}
+	if err := run.CheckRead(t.Context(), read.Credential); err != nil {
+		t.Fatalf("the fresh credential was refused: %v", err)
+	}
+	f.provider.release()
+	<-f.done
+	if err := run.CheckRead(t.Context(), read.Credential); !errors.Is(err, ErrStaleRead) {
+		t.Fatalf("the credential of the finished run returned %v, want ErrStaleRead", err)
+	}
+}
+
+// TestGrantIsBoundToSourceGeneration checks that a grant of another
+// generation is refused and destroyed.
+//
+// The grant is taken against the copy at one generation. A copy that
+// moved on leaves the grant describing a state nobody may act on, so
+// the Pre that presents it finds nothing.
+func TestGrantIsBoundToSourceGeneration(t *testing.T) {
+	f := newApprovalFixture(t, knownTargetsPolicy("a.txt"), true)
+	run := f.startRun(t)
+	args := json.RawMessage(`{"path":"a.txt"}`)
+	if !run.Approval(tool.ToolInfo{Name: "writer", RequiresApproval: true}, args) {
+		t.Fatal("the owner refused the approval")
+	}
+	operation := &Operation{Registration: f.registration}
+	// The copy moves to another line: its generation changes.
+	f.moveGeneration(t)
+	if _, err := run.ConsumeGrant(t.Context(), writerCall(args), operation); !errors.Is(err, fileversion.ErrGenerationChanged) {
+		t.Fatalf("the grant of another generation returned %v, want ErrGenerationChanged", err)
+	}
+	// The refused call destroyed the unused grant.
+	if _, err := run.ConsumeGrant(t.Context(), writerCall(args), operation); !errors.Is(err, ErrGrantMissing) {
+		t.Fatalf("the grant after the mismatch returned %v, want ErrGrantMissing", err)
+	}
+}
+
+// TestWriteServiceRefusesWithoutGrant checks that the write service
+// refuses a write that carries no grant of its own.
+//
+// The truth value of an approval is never a write authorization: the
+// version layer checks the grant itself, and a capture or a write
+// without one is refused before anything is read or written.
+func TestWriteServiceRefusesWithoutGrant(t *testing.T) {
+	f := newApprovalFixture(t, knownTargetsPolicy("a.txt"), true)
+	run := f.startRun(t)
+	args := json.RawMessage(`{"path":"a.txt"}`)
+	if !run.Approval(tool.ToolInfo{Name: "writer", RequiresApproval: true}, args) {
+		t.Fatal("the owner refused the approval")
+	}
+	operation := &Operation{Registration: f.registration}
+	consumed, err := run.ConsumeGrant(t.Context(), writerCall(args), operation)
+	if err != nil {
+		t.Fatalf("ConsumeGrant: %v", err)
+	}
+	seal, err := fileversion.SealPlanRows("plan-"+f.registration.ID, consumed.Rows)
+	if err != nil {
+		t.Fatalf("SealPlanRows: %v", err)
+	}
+	granted := fileversion.OperationID(string(run.obligation.Obligation) + ":granted")
+	bare := fileversion.OperationID(string(run.obligation.Obligation) + ":bare")
+	limits := fileversion.CaptureLimits{MaxPaths: 8, MaxWrites: 8, MaxFileBytes: 1 << 20}
+	stop := fileversion.StopEvidence{
+		Method: "test", IssuerID: "host", InstanceID: "test-1",
+		ExecutionDomain: "test", ArmID: "test", OperationID: granted,
+		Copy: consumed.Grant.SourceC,
+	}
+	window := fileversion.ScanWindow{Attempt: 1, StartUTCns: 1, EndUTCns: 2, ElapsedNS: 1}
+	request := func(operation fileversion.OperationID, grant fileversion.Grant) fileversion.CaptureRequest {
+		return fileversion.CaptureRequest{
+			Seat:        run.seatOf(),
+			Operation:   operation,
+			Obligation:  run.obligation.Obligation,
+			Copy:        consumed.Grant.SourceC,
+			Call:        consumed.Call,
+			Grant:       grant,
+			Base:        consumed.Grant.SourceV,
+			Targets:     consumed.Targets,
+			Rows:        consumed.Rows,
+			Plan:        seal,
+			Scope:       consumed.Scope,
+			Limits:      limits,
+			Stop:        stop,
+			Window:      window,
+			HostRunNo:   consumed.Grant.Request.HostRunNo,
+			Description: "the edit", DescriptionBy: "model",
+		}
+	}
+
+	// The capture that carries the grant of the approval is admitted.
+	if _, err := f.session.workspace.Prepare(t.Context(), request(granted, consumed.Grant)); err != nil {
+		t.Fatalf("the capture with the grant was refused: %v", err)
+	}
+	// The capture without a grant is refused by the write service itself.
+	if _, err := f.session.workspace.Prepare(t.Context(), request(bare, fileversion.Grant{})); !errors.Is(err, fileversion.ErrApprovalRequired) {
+		t.Fatalf("the capture without a grant returned %v, want ErrApprovalRequired", err)
+	}
+	// The write without a grant is refused as well.
+	if _, err := f.session.workspace.Replace(t.Context(), run.seatOf(), fileversion.WriteRequest{
+		Operation: granted,
+		Ordinal:   1,
+		Row:       consumed.Rows[0],
+		Read:      consumed.Reads[0],
+		Grant:     fileversion.Grant{},
+		Limits:    limits,
+		Data:      []byte("two"),
+		Mode:      0o644,
+	}); !errors.Is(err, fileversion.ErrApprovalRequired) {
+		t.Fatalf("the write without a grant returned %v, want ErrApprovalRequired", err)
 	}
 }

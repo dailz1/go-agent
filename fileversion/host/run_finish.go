@@ -162,9 +162,9 @@ func (r *Run) finish(ctx context.Context, class string) {
 	// The invocation is over: a scan that waits for an establishment that
 	// never comes gives up and publishes nothing.
 	close(r.over)
-	// The run is over: the approval of the run leaves nothing usable
-	// behind.
-	r.approvals.destroy()
+	// The run is over: the grant and every read credential of the run
+	// leave nothing usable behind.
+	r.approvals.lapse()
 	if !running {
 		// The scan never started: the barrier is completed here, so the
 		// waiters of the run are woken instead of waiting forever.
