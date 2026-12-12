@@ -252,12 +252,19 @@ func (r *Run) postHook(ctx context.Context, call agent.ToolHookCall) (string, er
 	}
 	err = r.session.withProject(func() error {
 		var err error
-		_, err = r.session.workspace.Post(work, fileversion.CapturePostRequest{
+		var result fileversion.CaptureResult
+		result, err = r.session.workspace.Post(work, fileversion.CapturePostRequest{
 			Seat:    pending.seat,
 			Handle:  pending.handle,
 			Proof:   proof,
 			Outcome: outcomeOf(call, ctx),
 		})
+		if err == nil {
+			// The nodes the capture installed belong to the round: the
+			// description of the round goes on them.
+			r.rememberRoundNode(result.Node)
+			r.rememberRoundNode(result.ToolNode)
+		}
 		return err
 	})
 	if err != nil {

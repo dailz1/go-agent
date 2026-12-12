@@ -57,13 +57,12 @@ func TestTheMandatoryOptionsSurviveManagedExecution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RoundContext: %v", err)
 	}
-	if overlaySeen(f.provider.lastMessages(), line) {
-		return
+	if !overlaySeen(f.provider.lastMessages(), line) {
+		if overlaySeen(f.provider.lastMessages(), "caller-overlay") {
+			t.Fatal("the model saw the round context of the caller")
+		}
+		t.Fatalf("the model saw no round context of the host: %v", f.provider.lastMessages())
 	}
-	if overlaySeen(f.provider.lastMessages(), "caller-overlay") {
-		t.Fatal("the model saw the round context of the caller")
-	}
-	t.Fatalf("the model saw no round context of the host: %v", f.provider.lastMessages())
 	records, err := foreign.History(t.Context(), "th-1", 0)
 	if err != nil {
 		t.Fatalf("History: %v", err)

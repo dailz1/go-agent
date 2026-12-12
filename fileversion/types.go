@@ -95,14 +95,21 @@ type Change struct {
 }
 
 // DescBy says who authored a description revision.
+//
+// The zero value is the host: a description nobody attributed belongs to
+// the host, and a node that was committed without a description carries
+// that automatic revision. A revision the user wrote is named ByUser and
+// keeps the node over every automatic one.
 type DescBy uint8
 
 const (
-	// ByUser marks a revision authored by the human user.
-	ByUser DescBy = iota
+	// ByAuto marks a revision authored by the host or model pipeline. It
+	// is the zero value, so a description nobody attributed is the
+	// host's.
+	ByAuto DescBy = iota
 
-	// ByAuto marks a revision authored by the host or model pipeline.
-	ByAuto
+	// ByUser marks a revision authored by the human user.
+	ByUser
 )
 
 // Description is one description revision. A node's effective description

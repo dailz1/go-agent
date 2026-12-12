@@ -194,9 +194,17 @@ func (m *roundMachine) environmentNow() (fileversion.ShortIdentity, bool) {
 // move under them.
 //
 // A short code that does not fit fails the request: the line is never
-// wrapped and it is never truncated. The line is shorter than the
-// truncation marker of the kernel, so a budget that cannot hold it
-// fails the request as well instead of sending half a fact.
+// wrapped and it is never truncated.
+//
+// The host measures no budget: the provider signature carries no window,
+// so the host cannot know how much room the kernel has. The kernel
+// refuses the request when the overlay does not fit and truncates an
+// overlay that is too long. The line is 27 characters and the smallest
+// overlay the kernel can build out of a truncated one holds the
+// truncation marker alone (34 characters), so the line is never cut into
+// a partial fact: a budget that cannot hold the whole line cannot hold
+// any truncated form of it either, and the request fails
+// (agent/round_context.go:131-176).
 func (r *Run) RoundContext(ctx context.Context, req agent.RoundContextRequest) (string, error) {
 	if line, ok := r.rounds.lineFor(req.Round); ok {
 		return line, nil

@@ -54,6 +54,11 @@ type Run struct {
 	// hand.
 	net netChange
 
+	// roundNodes are the nodes the round created: the nodes the captures
+	// installed and the node the round-end scan committed. The
+	// description of the round goes on them.
+	roundNodes []fileversion.NodeID
+
 	// gate is the policy gate of the frozen registrations. It admits a
 	// call under the policy that was frozen with its registration.
 	gate *Gate

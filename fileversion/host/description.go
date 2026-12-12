@@ -215,16 +215,17 @@ func joinDescription(parts ...string) string {
 
 // describeRound leaves the description of the round behind.
 //
-// The description goes on the node the run installed. The nodes the run
-// inherited keep the description they have: a round describes what it
-// made, not what it found.
+// The description goes on the nodes the round created: the opening node,
+// the nodes the captures installed and the node the round-end scan
+// committed. A node the round inherited keeps the description it has.
 func (r *Run) describeRound(ctx context.Context, class string) Description {
 	r.mu.Lock()
-	node := r.savepoint.Node
 	saved := r.savepoint.Saved
+	roundEnd := r.savepoint.Node
 	reply := r.reply
+	nodes := append([]fileversion.NodeID(nil), r.roundNodes...)
 	r.mu.Unlock()
-	if !saved || node == 0 {
+	if !saved {
 		return Description{}
 	}
 	start, err := r.barrier.wait(ctx)
@@ -247,8 +248,10 @@ func (r *Run) describeRound(ctx context.Context, class string) Description {
 	if description.Text == "" {
 		return description
 	}
-	if err := r.describeNode(ctx, node, description.Text); err != nil {
-		r.setSaveError(err)
+	for _, node := range append(nodes, start.Node, roundEnd) {
+		if err := r.describeNode(ctx, node, description.Text); err != nil {
+			r.setSaveError(err)
+		}
 	}
 	return description
 }
@@ -259,8 +262,18 @@ func (r *Run) describeRound(ctx context.Context, class string) Description {
 // The description is an automatic revision: the core keeps a user
 // revision over an automatic one, so a description the user wrote
 // survives the round.
+//
+// A node the round did not create is left alone: the description of the
+// round belongs to the nodes the round made, and the inherited nodes keep
+// the description they have.
 func (r *Run) describeNode(ctx context.Context, node fileversion.NodeID, text string) error {
 	if node == 0 || text == "" {
+		return nil
+	}
+	r.mu.Lock()
+	inherited := node <= r.base.NodeID
+	r.mu.Unlock()
+	if inherited {
 		return nil
 	}
 	operation := fileversion.OperationID(string(r.obligationOf()) + ":describe:" +
@@ -268,4 +281,20 @@ func (r *Run) describeNode(ctx context.Context, node fileversion.NodeID, text st
 	return r.session.withProject(func() error {
 		return r.session.workspace.Describe(ctx, operation, node, fileversion.ByAuto, text)
 	})
+}
+
+// rememberRoundNode records a node the round created.
+//
+// A node the round did not create is not remembered: the description of
+// the round goes on the nodes the round made.
+func (r *Run) rememberRoundNode(node fileversion.NodeID) {
+	if node == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if node <= r.base.NodeID {
+		return
+	}
+	r.roundNodes = append(r.roundNodes, node)
 }
