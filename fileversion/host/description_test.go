@@ -175,6 +175,9 @@ func TestRoundDescriptionLandsOnEveryNodeTheRoundInstalls(t *testing.T) {
 
 	t.Run("the node the round-end scan installed", func(t *testing.T) {
 		f := newHookFixture(t)
+		// The user edited a path by hand before the round started: the
+		// round-start scan installs a node of its own.
+		writeRunFile(t, f.work, "b.txt", "by hand")
 		restore := scanEndWorkspace
 		scanEndWorkspace = func(ctx context.Context, w *fileversion.Workspace, seat *fileversion.Seat, req fileversion.ScanRequest) (fileversion.ScanResult, error) {
 			// The user edited a path by hand while the round ran: the
@@ -194,7 +197,35 @@ func TestRoundDescriptionLandsOnEveryNodeTheRoundInstalls(t *testing.T) {
 		if savepoint.Node == 0 {
 			t.Fatal("the savepoint names no node")
 		}
+		if savepoint.Opening == 0 || savepoint.Opening == savepoint.Node {
+			t.Fatalf("the round installed one node of its own: opening %v, round end %v",
+				savepoint.Opening, savepoint.Node)
+		}
+		assertRoundDescription(t, f.repo, savepoint.Opening)
 		assertRoundDescription(t, f.repo, savepoint.Node)
+	})
+
+	t.Run("the node the round inherited keeps its description", func(t *testing.T) {
+		f := newRunFixture(t)
+		run, err := f.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-desc-inherited"})
+		if err != nil {
+			t.Fatalf("NewRun: %v", err)
+		}
+		if _, err := run.Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		handle, err := fileversion.Open(t.Context(), f.repo)
+		if err != nil {
+			t.Fatalf("fileversion.Open: %v", err)
+		}
+		defer handle.Close()
+		info, err := handle.Node(t.Context(), f.node)
+		if err != nil {
+			t.Fatalf("Node: %v", err)
+		}
+		if info.Desc.Text != "" {
+			t.Fatalf("the description of the inherited node is %q, want none", info.Desc.Text)
+		}
 	})
 }
 
