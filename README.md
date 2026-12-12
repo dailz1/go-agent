@@ -90,6 +90,8 @@ Its [M1 contract](harness/DESIGN.md) covers Linux-first streaming chat, code/she
 
 The [skills satellite](skills/README.md) is a stdlib-only loader that turns a skill directory (one subdir per `SKILL.md`) into a single distributor Tool — the model sees the catalog in the tool description and loads a skill body on demand via `skills.Load` + `Set.Tool()`; refresh is re-`Load` + `Registry.Replace`.
 
+The [fileversion satellite](fileversion/README.md) is the file-version storage core: content-addressed object store, checksummed node log, lines, descriptions, quota and reachability reclamation, bounded diff; workspace capture and version switching come later.
+
 ## Examples
 
 The gallery is ordered as a learning path. All tests are deterministic and make no network calls; entries marked **manual** require their stated external dependency.

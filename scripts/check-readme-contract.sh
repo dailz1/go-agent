@@ -15,6 +15,7 @@ check_readme() {
 	grep -Fq 'mcpbridge.Connect' "$file"
 	grep -Fq 'WithToolExecutionHook' "$file"
 	grep -Fq 'SyncThreadRecord' "$file"
+	grep -Fq 'content-addressed object store, checksummed node log, lines, descriptions, quota and reachability reclamation, bounded diff' "$file"
 	grep -Fqx 'git clone https://github.com/dailz1/go-agent.git' "$file"
 	grep -Fqx 'cd go-agent' "$file"
 	grep -Fqx "export OPENAI_API_KEY='...'" "$file"

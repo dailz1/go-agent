@@ -89,6 +89,8 @@ v1/v2/v3。APIError 新增字段要求外部无字段名的结构体字面量同
 
 [skills 卫星](skills/README.md) 是 stdlib-only 的技能目录加载器：把技能目录（每个子目录一个 `SKILL.md`）变成单个分发工具——模型在工具描述里看到目录，按需通过 `skills.Load` + `Set.Tool()` 加载技能正文；刷新 = 重新 `Load` + `Registry.Replace`。
 
+[fileversion 卫星](fileversion/README.md) 是文件版本存储核心：content-addressed object store, checksummed node log, lines, descriptions, quota and reachability reclamation, bounded diff；工作区捕获与版本切换在后。
+
 ## 示例
 
 gallery 按学习路径排序。所有测试均为确定性且不访问网络；标记为 **manual** 的项目需要其说明的外部依赖。
