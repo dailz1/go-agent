@@ -61,19 +61,6 @@ type OwnedStore struct {
 	lease *ownershipLease
 }
 
-// Registration is one tool registration frozen for a managed run: the
-// identity the run binds to, and the live handle it executes. The policy
-// that governs the registration's workspace access is frozen with it by
-// the policy layer, so a registration is never resolved from a reusable
-// tool name.
-type Registration struct {
-	// ID is the registration identity the run binds to.
-	ID string
-
-	// Tool is the live execution handle.
-	Tool tool.Tool
-}
-
 // ProgramAdapter is the host's handle on one resident modeling program.
 type ProgramAdapter interface {
 	// ProgramID names the program this adapter drives.
@@ -114,7 +101,9 @@ type Config struct {
 	// through managed execution.
 	AgentOptions []agent.Option
 
-	// Registrations are the tools the managed run may execute.
+	// Registrations are the tools the managed run may execute. The
+	// frozen registrations of a run carry the policy that governs
+	// their workspace access.
 	Registrations []Registration
 
 	// ProgramAdapters are the resident modeling programs this host

@@ -19,6 +19,12 @@ var (
 	// downgraded to read-only; it is never run unconfined.
 	ErrConfinementUnavailable = errors.New("fileversion/host: confinement unavailable")
 
+	// ErrStopUnconfirmed is returned when a policy grants a write and
+	// the host cannot prove that the writers of the operation stopped.
+	// The write is refused; a writer that may still be alive is never
+	// taken for a stopped one.
+	ErrStopUnconfirmed = errors.New("fileversion/host: stop unconfirmed")
+
 	// ErrSessionClosed is returned by every operation on a closed
 	// session.
 	ErrSessionClosed = errors.New("fileversion/host: session closed")
