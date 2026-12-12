@@ -149,6 +149,9 @@ type nestedChildTool struct {
 	// receipt holds the receipt of the write of the nested call.
 	receipt fileversion.WriteReceipt
 
+	// writeErr holds the failure of the write of the nested call.
+	writeErr error
+
 	// wrote reports that the nested call wrote its path.
 	wrote bool
 
@@ -193,6 +196,9 @@ func (t *nestedChildTool) Execute(ctx context.Context, _ json.RawMessage) (*tool
 	t.mu.Unlock()
 	receipt, err := op.Write.Write(ctx, "b.txt", []byte("nested"))
 	if err != nil {
+		t.mu.Lock()
+		t.writeErr = err
+		t.mu.Unlock()
 		return tool.NewErrorResult("the write of the nested call failed: %v", err), nil
 	}
 	if !receipt.Verified() {
@@ -223,6 +229,13 @@ func (t *nestedChildTool) seatFailure() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.seatErr
+}
+
+// writeFailure returns the failure of the write of the nested call.
+func (t *nestedChildTool) writeFailure() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.writeErr
 }
 
 // nestedReceipt returns the receipt of the write of the nested call.
@@ -275,10 +288,37 @@ type nestedFixture struct {
 // newNestedFixture builds the fixture of the nested execution.
 func newNestedFixture(t *testing.T) *nestedFixture {
 	t.Helper()
+	return newNestedFixtureWithChild(t, knownTargetsChildPolicy("b.txt"))
+}
+
+// knownTargetsChildPolicy returns the policy of a nested registration
+// that writes the paths it names under the operation it inherited.
+//
+// The stopping capability of the fixture is handed to the policy, so the
+// policy of a registration that grants a write carries one.
+func knownTargetsChildPolicy(paths ...string) func(Stopper) Policy {
+	return func(stopper Stopper) Policy {
+		return Policy{
+			Access:         KnownTargets,
+			Targets:        func(json.RawMessage) ([]string, error) { return paths, nil },
+			MaxOutputBytes: 1024,
+			Stopper:        stopper,
+			Writes:         &fakeWriteGate{},
+		}
+	}
+}
+
+// newNestedFixtureWithChild builds the fixture of the nested execution
+// with the policy of the nested registration the caller names.
+//
+// The nested tool of the fixture is the one of every fixture: it writes
+// one path under the operation it inherited.
+func newNestedFixtureWithChild(t *testing.T, policy func(Stopper) Policy) *nestedFixture {
+	t.Helper()
 	f := newSessionFixture(t)
 	owned := f.ownStore(t, f.store)
 	counter := &hookCounter{}
-	stopper := &hookStopper{counter: counter, receiptBlob: qaBlobHash([]byte("nested")).String()}
+	stopper := &hookStopper{counter: counter, receiptBlob: qaBlobHash([]byte("two")).String()}
 	parent := &nestedParentTool{counter: counter}
 	child := &nestedChildTool{counter: counter}
 	parentPolicy := Policy{
@@ -288,13 +328,7 @@ func newNestedFixture(t *testing.T) *nestedFixture {
 		Stopper:        stopper,
 		Writes:         &fakeWriteGate{},
 	}
-	childPolicy := Policy{
-		Access:         KnownTargets,
-		Targets:        func(json.RawMessage) ([]string, error) { return []string{"b.txt"}, nil },
-		MaxOutputBytes: 1024,
-		Stopper:        stopper,
-		Writes:         &fakeWriteGate{},
-	}
+	childPolicy := policy(stopper)
 	provider := &approvalProvider{name: "parent", args: json.RawMessage(`{"path":"a.txt"}`)}
 	fixture := &nestedFixture{
 		sessionFixture: f,

@@ -14,6 +14,12 @@ var (
 	// combination of access levels and capabilities.
 	ErrInvalidPolicy = errors.New("fileversion/host: invalid policy")
 
+	// ErrWriteNotGranted is returned when a call asks for a write its
+	// frozen policy grants no way. A registration that touches no path of
+	// the workspace, or one that only reads, writes through no grant: the
+	// grant of another call grants it nothing.
+	ErrWriteNotGranted = errors.New("fileversion/host: the policy grants no write")
+
 	// ErrConfinementUnavailable is returned when the confinement a policy
 	// requires cannot be established. The operation is refused or
 	// downgraded to read-only; it is never run unconfined.

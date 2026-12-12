@@ -8,7 +8,7 @@ package host
 // (codemode/bridge.go:438-468, agenttool/agenttool.go:80-96). The
 // wrapper is therefore the only place where a nested call is admitted.
 //
-// Four rules run through the file.
+// Five rules run through the file.
 //
 // The nested call inherits the operation of the call in flight. The
 // writes of the nested call belong to the operation of the parent, so
@@ -30,6 +30,15 @@ package host
 // operation to inherit is refused, and so is a nested call that names
 // another copy: the caller opens that root on its own and lets the run
 // lane capture it.
+//
+// The frozen policy of the nested registration decides whether the
+// nested call may write at all. The grant of the parent decides which
+// paths it may write, and the gate of the parent runs the write that
+// passes, so the write of the nested call keeps the operation, the
+// ordinal and the node of the parent. A registration whose policy grants
+// no write, one that touches no path of the workspace or one that only
+// reads, is refused every write whatever the grant of the parent
+// covers.
 
 import (
 	"bytes"
@@ -110,6 +119,10 @@ func (r *Run) ExecuteNested(ctx context.Context, id string, args json.RawMessage
 // The nested call prepares no capture of its own and takes no seat, so
 // the capture of the parent settles its writes and the node sequence of
 // the parent carries them.
+//
+// The frozen policy of the nested registration still binds the nested
+// call: a registration whose policy grants no write writes through no
+// grant of the parent, and every write of it is refused.
 func (r *Run) ExecuteNestedOn(ctx context.Context, req NestedRequest) (*tool.ToolResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("fileversion/host: the parent operation was cancelled: %w", err)
@@ -146,7 +159,11 @@ func (r *Run) ExecuteNestedOn(ctx context.Context, req NestedRequest) (*tool.Too
 	if err := r.nestedApproval(ctx, registration, parent, targets, req.Args); err != nil {
 		return nil, err
 	}
-	nested := &Operation{Registration: registration, Targets: targets, Write: parent}
+	nested := &Operation{
+		Registration: registration,
+		Targets:      targets,
+		Write:        nestedWriteGate{parent: parent, registration: registration},
+	}
 	ctx = WithOperation(ctx, nested)
 	ctx = WithDomain(ctx, Domain{Operation: parent.operation, Copy: parent.grant.SourceC})
 	result, err := registration.Tool.Execute(ctx, req.Args)
@@ -154,6 +171,44 @@ func (r *Run) ExecuteNestedOn(ctx context.Context, req NestedRequest) (*tool.Too
 		return nil, fmt.Errorf("fileversion/host: the nested call %q failed: %w", registration.ID, err)
 	}
 	return result, nil
+}
+
+// nestedWriteGate is the write gate of a nested call.
+//
+// Two authorities meet in the write of a nested call. The grant of the
+// parent decides which paths the nested call may write: the gate of the
+// parent carries that grant and the rows it covers. The frozen policy of
+// the nested registration decides whether the nested call may write at
+// all: a registration whose policy grants no write writes through no
+// grant of the parent, and every write of it is refused.
+//
+// The gate of the parent runs the write that passes, so the write of the
+// nested call keeps the operation, the ordinal and the node of the
+// parent.
+type nestedWriteGate struct {
+	// parent is the write gate of the call in flight.
+	parent *writeGate
+
+	// registration is the frozen registration of the nested call.
+	registration Registration
+}
+
+// Write runs one write of the nested call.
+//
+// The policy of the nested registration is asked first: a registration
+// that grants no write never reaches the grant of the parent.
+func (g nestedWriteGate) Write(ctx context.Context, path string, content []byte) (fileversion.WriteReceipt, error) {
+	switch g.registration.Policy.Access {
+	case NoWorkspace:
+		return fileversion.WriteReceipt{}, fmt.Errorf(
+			"fileversion/host: the registration %q touches no path of the workspace and grants no write of %q: %w",
+			g.registration.ID, path, ErrWriteNotGranted)
+	case ReadOnly:
+		return fileversion.WriteReceipt{}, fmt.Errorf(
+			"fileversion/host: the registration %q only reads the workspace and grants no write of %q: %w",
+			g.registration.ID, path, ErrWriteNotGranted)
+	}
+	return g.parent.Write(ctx, path, content)
 }
 
 // nestedParent returns the write gate of the call in flight.

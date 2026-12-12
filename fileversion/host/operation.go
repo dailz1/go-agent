@@ -32,7 +32,9 @@ type Operation struct {
 	Targets []string
 
 	// Write runs one approved write through the version layer's write
-	// service. It is nil when the policy grants no write.
+	// service. It is nil when the policy grants no write. A nested call
+	// carries the gate of its parent, and that gate refuses every write
+	// the frozen policy of the nested registration grants no way.
 	Write WriteGate
 }
 
