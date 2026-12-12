@@ -236,6 +236,20 @@ func (l *stageLauncher) kill() {
 // finish waits for the wrapper, checks what it built and lets the
 // command start.
 func (l *stageLauncher) finish(ctx context.Context) (Outcome, error) {
+	if err := l.awaitReady(ctx); err != nil {
+		return Outcome{}, l.failure(err)
+	}
+	if err := l.verifyMounts(); err != nil {
+		return Outcome{}, l.failure(err)
+	}
+	if err := l.releaseGo(); err != nil {
+		return Outcome{}, l.failure(err)
+	}
+	return l.awaitExit()
+}
+
+// awaitReady waits for the wrapper's report that its root is built.
+func (l *stageLauncher) awaitReady(ctx context.Context) error {
 	ready := make(chan error, 1)
 	go func() {
 		buffer := make([]byte, 1)
@@ -246,22 +260,27 @@ func (l *stageLauncher) finish(ctx context.Context) (Outcome, error) {
 	case err := <-ready:
 		l.ready.Close()
 		if err != nil {
-			return Outcome{}, l.failure(fmt.Errorf("the wrapper did not report a ready root: %w", err))
+			return fmt.Errorf("the wrapper did not report a ready root: %w", err)
 		}
+		return nil
 	case <-ctx.Done():
-		return Outcome{}, l.failure(ctx.Err())
+		return ctx.Err()
 	case <-time.After(stageStartWait):
-		return Outcome{}, l.failure(fmt.Errorf("%w: the wrapper did not report a ready root in time", ErrConfinementUnavailable))
+		return fmt.Errorf("%w: the wrapper did not report a ready root in time", ErrConfinementUnavailable)
 	}
-	if err := verifyStageMounts(l.command.Process.Pid, stageRequest{
+}
+
+// verifyMounts checks the mount table of the wrapper from the trusted
+// side.
+func (l *stageLauncher) verifyMounts() error {
+	return verifyStageMounts(l.command.Process.Pid, stageRequest{
 		Workspace: l.request.Workspace,
 		SlotTree:  l.request.SlotTree,
-	}); err != nil {
-		return Outcome{}, l.failure(err)
-	}
-	if err := l.releaseGo(); err != nil {
-		return Outcome{}, l.failure(err)
-	}
+	})
+}
+
+// awaitExit waits for the command to end and reports what it produced.
+func (l *stageLauncher) awaitExit() (Outcome, error) {
 	if err := l.command.Wait(); err != nil {
 		l.drains.Wait()
 		if l.output.overflow {

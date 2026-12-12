@@ -56,6 +56,7 @@ func (o *stageObserver) verdict() stageObservation {
 		Invalidated:     o.invalid,
 		LimitTouched:    o.limit,
 		ObservationLost: o.lost,
+		MainGone:        o.mainGone,
 		LogicalBytes:    o.total,
 		Syscalls:        o.calls,
 		ExitCode:        o.exitCode,

@@ -26,6 +26,14 @@ const stageYieldArgument = "--fileversion-stage-yield"
 // binary that it runs as the helper the observer watches.
 const stageHelperArgument = "--fileversion-observer-helper"
 
+// stageHolderArgument is the argument that tells a re-executed test
+// binary that it runs as the detached writer of the stage.
+const stageHolderArgument = "--fileversion-stage-holder"
+
+// stageHolderProgram is the path the detached writer runs itself as.
+// It is the approved runtime file of the payload.
+const stageHolderProgram = "/payload/stage.test"
+
 // TestMain dispatches the two roles the test binary can take. The
 // wrapper role is the host's early startup inside the namespaces; the
 // payload role is the command itself, which the wrapper execs as the
@@ -37,6 +45,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == stageHelperArgument {
 		os.Exit(runObserverHelper(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == stageHolderArgument {
+		os.Exit(runStageHolder(os.Args[2:]))
+	}
 	if os.Getenv(EnvRoleMarker) == string(RoleWrapper) {
 		for _, argument := range os.Args {
 			if argument == stageYieldArgument {
@@ -47,6 +58,13 @@ func TestMain(m *testing.M) {
 		if err := ServeWrapperRole(); err != nil {
 			fmt.Fprintf(os.Stderr, "fileversion: the wrapper role failed: %v\n", err)
 			os.Exit(70)
+		}
+		os.Exit(0)
+	}
+	if os.Getenv(EnvRoleMarker) == string(RoleLauncher) {
+		if err := ServeLauncherRole(); err != nil {
+			fmt.Fprintf(os.Stderr, "fileversion: the launcher role failed: %v\n", err)
+			os.Exit(71)
 		}
 		os.Exit(0)
 	}
@@ -73,13 +91,15 @@ type stageProbe struct {
 
 // stageProbeOp is one step of the probe.
 type stageProbeOp struct {
-	Kind string `json:"kind"`
-	Path string `json:"path"`
-	FD   int    `json:"fd"`
-	Dev  uint64 `json:"dev"`
-	Ino  uint64 `json:"ino"`
-	Name string `json:"name"`
-	Data string `json:"data"`
+	Kind     string `json:"kind"`
+	Path     string `json:"path"`
+	FD       int    `json:"fd"`
+	Dev      uint64 `json:"dev"`
+	Ino      uint64 `json:"ino"`
+	Name     string `json:"name"`
+	Data     string `json:"data"`
+	Announce string `json:"announce"`
+	Gate     string `json:"gate"`
 }
 
 // stageProbeResult is what the payload reports.
@@ -183,6 +203,10 @@ func stageRunProbeOp(op stageProbeOp) stageProbeOpResult {
 			}
 		}
 		result.OK = true
+	case "detach":
+		result = stageRunDetach(op)
+	case "wait":
+		result = stageRunWait(op)
 	}
 	return result
 }

@@ -101,6 +101,13 @@ func stageFixtureFor(t *testing.T) *stageFixture {
 	stageWriteFile(t, session, "session")
 	stageWriteFile(t, log, "log")
 	fixture.bait = append(fixture.bait, stageOpenBait(t, session), stageOpenBait(t, log))
+	// A harmless bait: an empty file that no writer can use. It is
+	// opened without the close-on-exec flag on purpose, so the run has
+	// to prove at the final exec boundary that it does not reach the
+	// command even though it could have.
+	harmless := filepath.Join(base, "harmless.txt")
+	stageWriteFile(t, harmless, "")
+	fixture.bait = append(fixture.bait, stageOpenBait(t, harmless))
 	return fixture
 }
 
@@ -440,6 +447,10 @@ func TestMountTableAndExecDescriptors(t *testing.T) {
 		if got.Open && got.Dev == bait.dev && got.Ino == bait.ino {
 			t.Fatalf("the descriptor of %s reaches the command", bait.path)
 		}
+	}
+	harmless := fixture.bait[len(fixture.bait)-1]
+	if got := result.Ops[len(result.Ops)-1]; got.Open && got.Dev == harmless.dev && got.Ino == harmless.ino {
+		t.Fatalf("the harmless descriptor of %s reaches the command", harmless.path)
 	}
 	for _, path := range []string{"/.old", "/proc", "/sys"} {
 		if got := stageOp(t, result, "exists", path); got.OK {

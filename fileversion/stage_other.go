@@ -63,3 +63,43 @@ func (s *Stage) ExtractPlan(ctx context.Context, seal ProducerSeal) (*Plan, erro
 func (s *Stage) Cleanup(ctx context.Context, stop OperationStop, end Disposition) error {
 	return fmt.Errorf("%w: the confined staging area exists only on linux/amd64", ErrUnsupported)
 }
+
+// stageCgroupEmpty reports whether a leaf holds no process. There is no
+// cgroup on this platform, so the answer is always an error: the
+// absence of the mechanism proves nothing.
+func stageCgroupEmpty(path string) (bool, error) {
+	return false, fmt.Errorf("%w: the confined staging area exists only on linux/amd64", ErrUnsupported)
+}
+
+// stageInitPresent reports whether the init is still on the machine.
+// There is no confinement on this platform, so nothing can be checked.
+func stageInitPresent(init InitIdentity) (bool, error) {
+	return false, fmt.Errorf("%w: the confined staging area exists only on linux/amd64", ErrUnsupported)
+}
+
+// verifyInitOutside checks the init from the trusted side. There is no
+// confinement on this platform, so nothing can be checked.
+func verifyInitOutside(init InitIdentity) error {
+	return fmt.Errorf("%w: the confined staging area exists only on linux/amd64", ErrUnsupported)
+}
+
+// syncStageFile syncs one file or directory.
+func syncStageFile(path string) error {
+	return fmt.Errorf("%w: the confined staging area exists only on linux/amd64", ErrUnsupported)
+}
+
+// syncStageSlot syncs the contents of the slot and its directory
+// chains.
+func syncStageSlot(root string) error {
+	return fmt.Errorf("%w: the confined staging area exists only on linux/amd64", ErrUnsupported)
+}
+
+// stageSlotIdentityOf returns the device and the inode of a slot.
+func stageSlotIdentityOf(path string) (uint64, uint64, error) {
+	return 0, 0, fmt.Errorf("%w: the confined staging area exists only on linux/amd64", ErrUnsupported)
+}
+
+// stageSlotDigest computes a digest over the content of a slot.
+func stageSlotDigest(root string) (string, int, error) {
+	return "", 0, fmt.Errorf("%w: the confined staging area exists only on linux/amd64", ErrUnsupported)
+}

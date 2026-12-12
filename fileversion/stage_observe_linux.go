@@ -54,6 +54,11 @@ type stageObservation struct {
 	// end.
 	ObservationLost bool
 
+	// MainGone says the init's thread group reached a terminal state.
+	// It is the fact the stop proof needs, and it is not the same as
+	// the run having succeeded.
+	MainGone bool
+
 	// LogicalBytes is the logical length the run accounted for,
 	// including the materialized pre-image.
 	LogicalBytes int64

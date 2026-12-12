@@ -36,7 +36,53 @@ const (
 	syscallPidfdOpen       = 434
 	syscallCloseRange      = 436
 	syscallOpenat2         = 437
+	syscallUnlinkat        = 263
 )
+
+// The flags of the removal call that takes a directory apart.
+const (
+	// atRemoveDir removes an empty directory instead of a file.
+	atRemoveDir = 0x200
+)
+
+// The kind of identifier the wait takes. The pidfd kind names the
+// process behind a pidfd, which is how a wait finds out that a process
+// is gone without reaping it.
+const (
+	// syscallPoll waits for a descriptor to become ready.
+	syscallPoll = 7
+)
+
+// The events the poll waits for.
+const (
+	// stagePollIn asks whether a descriptor can be read.
+	stagePollIn = 0x001
+)
+
+// stagePollFd is the kernel's struct pollfd.
+type stagePollFd struct {
+	Fd      int32
+	Events  int16
+	Revents int16
+}
+
+// stagePidfdExited reports whether the process behind a pidfd reached a
+// terminal state.
+//
+// The descriptor of a process becomes readable when the process is
+// gone, and it stays readable afterwards. The check waits for the
+// descriptor and never reaps anything.
+func stagePidfdExited(pidfd int) bool {
+	descriptors := []stagePollFd{{Fd: int32(pidfd), Events: stagePollIn}}
+	_, _, errno := syscall.Syscall(syscallPoll,
+		uintptr(unsafe.Pointer(&descriptors[0])),
+		uintptr(len(descriptors)),
+		0)
+	if errno != 0 {
+		return false
+	}
+	return descriptors[0].Revents != 0
+}
 
 // openHow is the kernel's struct open_how.
 type openHow struct {
@@ -276,6 +322,22 @@ func sysCloseRange(first, last uint, flags int) error {
 	_, _, errno := syscall.Syscall(syscallCloseRange,
 		uintptr(first),
 		uintptr(last),
+		uintptr(flags))
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// sysUnlinkat removes a name relative to a directory descriptor.
+func sysUnlinkat(dirfd int, path string, flags int) error {
+	pathPtr, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall(syscallUnlinkat,
+		uintptr(dirfd),
+		uintptr(unsafe.Pointer(pathPtr)),
 		uintptr(flags))
 	if errno != 0 {
 		return errno
