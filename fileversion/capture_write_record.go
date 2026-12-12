@@ -21,7 +21,7 @@ var captureWriteRecordPlanners = map[string]operationPlanner{
 // mutation. The intent itself claims no installation.
 func (idx *index) planWriteIntent(r record, ask *WriteIntentAsk, _ *WriteIntentOut) (recordRefs, func(), error) {
 	if err := idx.requireOwnerKind(string(ask.OwnerOp),
-		"prepared", "write_plan", "restore_prepared", "dir_identity"); err != nil {
+		"prepared", "write_plan", "restore_prepared", "dir_identity", "save_intent"); err != nil {
 		return recordRefs{}, nil, err
 	}
 	if ask.Ordinal == 0 {
@@ -104,7 +104,8 @@ func (idx *index) planActualWrite(r record, ask *ActualWriteAsk, _ *ActualWriteO
 
 // planStopped records the immutable stop evidence of an operation.
 func (idx *index) planStopped(r record, ask *StoppedAsk, _ *StoppedOut) (recordRefs, func(), error) {
-	if err := idx.requireOwnerKind(string(ask.OwnerOp), "prepared", "restore_prepared", "dir_identity"); err != nil {
+	if err := idx.requireOwnerKind(string(ask.OwnerOp),
+		"prepared", "restore_prepared", "dir_identity", "obligation_open", "save_intent"); err != nil {
 		return recordRefs{}, nil, err
 	}
 	switch ask.Proof.Disposition {

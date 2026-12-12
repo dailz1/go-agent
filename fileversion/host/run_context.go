@@ -154,6 +154,10 @@ func (r *Run) endScanRequest(base fileversion.VersionRef) fileversion.ScanReques
 // to the round-end node and clears the dirty versions that match. The
 // facts of the completion are checked under the project lock: a stale
 // completion releases nothing.
+//
+// The ordinary tree and the complete program tree are committed in the
+// same frame: the receipts of the verified saves of the duty are fed into
+// the frame, and only the versions those receipts cover are cleared.
 func (r *Run) commitSavepoint(ctx context.Context, start StartResult, end endScan) (fileversion.SavepointOutcome, error) {
 	r.mu.Lock()
 	duty := r.obligation
@@ -162,6 +166,14 @@ func (r *Run) commitSavepoint(ctx context.Context, start StartResult, end endSca
 	state, err := r.session.copyState(ctx)
 	if err != nil {
 		return fileversion.SavepointOutcome{}, err
+	}
+	receipts, err := r.session.workspace.ProgramReceipts(ctx, duty.Obligation)
+	if err != nil {
+		return fileversion.SavepointOutcome{}, err
+	}
+	cleared := make([]uint64, 0, len(receipts))
+	for _, receipt := range receipts {
+		cleared = append(cleared, receipt.ActualDirtyVersion)
 	}
 	var opening fileversion.OpeningRecord
 	err = r.session.withProject(func() error {
@@ -198,6 +210,8 @@ func (r *Run) commitSavepoint(ctx context.Context, start StartResult, end endSca
 		Node:        end.out.Node,
 		Line:        end.out.Line,
 		Window:      end.window,
+		Program:     receipts,
+		Cleared:     cleared,
 		Session:     proof,
 		Binding:     effect,
 		Generation:  state.Generation,

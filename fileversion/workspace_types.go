@@ -3030,6 +3030,16 @@ type ProgramLossAsk struct {
 	Reason       string       `json:"reason"`
 	ContentRef   string       `json:"contentRef"`
 	DecisionID   string       `json:"decisionID"`
+
+	// Versions are the dirty versions the decision abandons. They stay
+	// unsaved and are never listed among the cleared versions.
+	Versions []uint64 `json:"versions"`
+
+	// JRefs are the pinned pre-images that survive the loss.
+	JRefs []RecordRef `json:"jRefs"`
+
+	// StopRefs are the stop proofs of the writers of the program.
+	StopRefs []RecordRef `json:"stopRefs"`
 }
 
 // ProgramLossOut is the out of a program_loss record.

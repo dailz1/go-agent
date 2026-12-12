@@ -91,7 +91,10 @@ func (f *operationFixture) redirectFreeze(t *testing.T, op string, node NodeID) 
 
 // programChain appends the attachment, the dirty bump and the save intent
 // of a resident program.
-func (f *operationFixture) programChain(t *testing.T, attachOp, dirtyOp, saveOp string) {
+//
+// The mode of the save is the one the test needs: a private export or a
+// qualified in-place replacement.
+func (f *operationFixture) programChain(t *testing.T, attachOp, dirtyOp, saveOp, mode string) {
 	t.Helper()
 	appendRecord(t, f.store, "op:boundary", &BoundaryOpenAsk{
 		Project: operationProject, Obligation: programObligation,
@@ -110,7 +113,7 @@ func (f *operationFixture) programChain(t *testing.T, attachOp, dirtyOp, saveOp 
 		Program:         Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 		PreviousVersion: 1, NewVersion: 2,
 	}, &DirtyBumpOut{AtUTCns: 11})
-	appendRecord(t, f.store, saveOp, &SaveIntentAsk{
+	ask := &SaveIntentAsk{
 		Project: operationProject, Obligation: f.obligation, SaveOp: "op:save", AttemptOp: "op:attempt",
 		Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.copyState(),
 		SourceV:      VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
@@ -121,10 +124,17 @@ func (f *operationFixture) programChain(t *testing.T, attachOp, dirtyOp, saveOp 
 			OperationID: "op:attempt", Program: Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 			DirtyVersion: 2, ExportDirID: "stage-1",
 		},
-		Mode:  "export",
+		Mode:  mode,
 		Stage: ProgramStage{StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out", FsID: "fs-1", HandleType: "dir"},
-	}, &SaveIntentOut{AtUTCns: 12})
+	}
+	if mode == "inPlace" {
+		ask.PlanSeal = &inPlaceSeal
+	}
+	appendRecord(t, f.store, saveOp, ask, &SaveIntentOut{AtUTCns: 12})
 }
+
+// inPlaceSeal is the seal of the approved plan of an in-place save.
+var inPlaceSeal = PlanSeal{PlanID: "plan-3", PartCount: 1, RowCount: 1, Digest: "digest-3"}
 
 // savePrepared appends the preparation of an in-place save.
 func (f *operationFixture) savePrepared(t *testing.T, op string, node NodeID) {
@@ -140,9 +150,27 @@ func (f *operationFixture) savePrepared(t *testing.T, op string, node NodeID) {
 			OperationID: "op:attempt", Program: Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 			DirtyVersion: 2,
 		},
-		PlanSeal:       PlanSeal{PlanID: "plan-3", PartCount: 1, RowCount: 1, Digest: "digest-3"},
+		PlanSeal:       inPlaceSeal,
 		ReservationIDs: []string{"res-3"},
 	}, &SavePreparedOut{AtUTCns: 13})
+}
+
+// programStopProof appends the stop proof of the writers of a program and
+// returns its reference.
+func (f *operationFixture) programStopProof(t *testing.T, op string) RecordRef {
+	t.Helper()
+	appendRecord(t, f.store, op, &StoppedAsk{
+		Project: operationProject, OwnerOp: "op:save", Copy: f.copyState(),
+		Proof: StopProof{
+			Stop: StopEvidence{
+				Method: "cgroup", IssuerID: "host", InstanceID: "inst-1",
+				ExecutionDomain: "domain-1", ArmID: "arm-1", OperationID: "op:save",
+				Copy: f.copyState(),
+			},
+			Disposition: "joined", SealID: "seal-1", LastWriteOrdinal: 1,
+		},
+	}, &StoppedOut{AtUTCns: 13})
+	return holderRef(t, f.store, op, "stopped")
 }
 
 // loadIntent appends the pending load of a program.

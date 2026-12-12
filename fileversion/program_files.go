@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // The file list of a program export: the normalized relative regular
@@ -61,19 +62,32 @@ func ContentID(data []byte) string {
 // and not published: publishing them belongs to the save that stores the
 // tree.
 func ProgramFileTree(files []ProgramFile) (string, error) {
-	root, err := programTreeOf(files)
+	objects, err := programTreeObjects(files)
 	if err != nil {
 		return "", err
 	}
-	return root.String(), nil
+	return objects[0].Hash.String(), nil
 }
 
-// programTreeOf builds the tree of a file list and returns its root.
+// programTreeObject is one tree object of a program export.
+//
+// The root of the export is the first object; the others are the
+// subtrees it refers to. A published tree needs all of them.
+type programTreeObject struct {
+	// Hash is the name of the object.
+	Hash Hash
+
+	// Raw is the bytes of the object.
+	Raw []byte
+}
+
+// programTreeObjects builds the tree of a file list and returns every
+// object of it, the root first.
 //
 // The tree is the tree the storage core builds for a node: the entries
 // are ordered by name, a directory is compared as if its name ended with
 // a slash, and a directory holds the root of its own subtree.
-func programTreeOf(files []ProgramFile) (Hash, error) {
+func programTreeObjects(files []ProgramFile) ([]programTreeObject, error) {
 	type directory struct {
 		files    map[string]Entry
 		children map[string]*directory
@@ -82,14 +96,14 @@ func programTreeOf(files []ProgramFile) (Hash, error) {
 	for _, file := range files {
 		parts, err := treePath(file.Path)
 		if err != nil {
-			return Hash{}, err
+			return nil, err
 		}
 		if len(parts) == 0 {
-			return Hash{}, fmt.Errorf("the program file %q names no path: %w", file.Path, ErrInvalid)
+			return nil, fmt.Errorf("the program file %q names no path: %w", file.Path, ErrInvalid)
 		}
 		content, err := parseContentID(file.ContentID)
 		if err != nil {
-			return Hash{}, err
+			return nil, err
 		}
 		current := root
 		for _, name := range parts[:len(parts)-1] {
@@ -102,34 +116,47 @@ func programTreeOf(files []ProgramFile) (Hash, error) {
 		}
 		name := parts[len(parts)-1]
 		if _, ok := current.files[name]; ok {
-			return Hash{}, fmt.Errorf("the program file %q is listed twice: %w", file.Path, ErrInvalid)
+			return nil, fmt.Errorf("the program file %q is listed twice: %w", file.Path, ErrInvalid)
 		}
 		current.files[name] = Entry{Hash: content, Size: file.Size, Mode: file.Mode}
 	}
-	var build func(*directory) (Hash, error)
-	build = func(dir *directory) (Hash, error) {
+	var build func(*directory) (programTreeObject, []programTreeObject, error)
+	build = func(dir *directory) (programTreeObject, []programTreeObject, error) {
 		entries := make([]treeEntry, 0, len(dir.files)+len(dir.children))
 		for name, entry := range dir.files {
 			entries = append(entries, treeEntry{Name: name, Entry: entry})
 		}
+		var nested []programTreeObject
 		for name, child := range dir.children {
-			sub, err := build(child)
+			sub, children, err := build(child)
 			if err != nil {
-				return Hash{}, err
+				return programTreeObject{}, nil, err
 			}
-			entries = append(entries, treeEntry{Name: name, Dir: true, Entry: Entry{Hash: sub}})
+			nested = append(nested, children...)
+			entries = append(entries, treeEntry{Name: name, Dir: true, Entry: Entry{Hash: sub.Hash}})
 		}
 		slices.SortFunc(entries, compareTreeEntries)
 		if err := checkTreeEntries(entries); err != nil {
-			return Hash{}, err
+			return programTreeObject{}, nil, err
 		}
 		raw, err := encodeOrderedTree(entries)
 		if err != nil {
-			return Hash{}, err
+			return programTreeObject{}, nil, err
 		}
-		return hashTree(raw), nil
+		return programTreeObject{Hash: hashTree(raw), Raw: raw}, nested, nil
 	}
-	return build(root)
+	object, nested, err := build(root)
+	if err != nil {
+		return nil, err
+	}
+	return append([]programTreeObject{object}, nested...), nil
+}
+
+// sortProgramFiles orders a file list by path.
+func sortProgramFiles(files []ProgramFile) {
+	slices.SortFunc(files, func(a, b ProgramFile) int {
+		return strings.Compare(a.Path, b.Path)
+	})
 }
 
 // parseContentID reads a content ID back into the digest it names.

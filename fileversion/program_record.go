@@ -72,6 +72,7 @@ func (idx *index) planBoundaryOpen(r record, ask *BoundaryOpenAsk, out *Boundary
 		idx.ext.obligations[string(ask.Obligation)] = &obligationState{
 			Op:         r.Op,
 			Obligation: ask.Obligation,
+			ParentO:    ask.ParentO,
 			Copy:       ask.Copy,
 			Owner:      ask.Owner,
 			Version:    ask.Version,
@@ -157,12 +158,15 @@ func (idx *index) planProgramAttach(r record, ask *ProgramAttachAsk, _ *ProgramA
 			InstanceID:           ask.Program.InstanceID,
 			EngineeringProjectID: ask.Program.EngineeringProjectID,
 			PairedTree:           ask.PairedTree,
+			PairedNode:           valueNode(ask.PairedNode),
 			Obligation:           ask.Obligation,
 			Copy:                 ask.Copy,
 			State:                ask.State,
 			High:                 high,
 			SavedThrough:         savedThrough,
 			Outstanding:          map[uint64]bool{},
+			Abandoned:            map[uint64]bool{},
+			ResidentLoaded:       true,
 		}
 		if ask.State == programStateUnpaired {
 			program.Outstanding[1] = true

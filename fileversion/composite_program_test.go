@@ -9,7 +9,7 @@ import (
 // contract, the program contract and the redirect in one frame.
 func TestCompositeObligationFinishClearsDirtyVersions(t *testing.T) {
 	f := newOperationFixture(t)
-	f.programChain(t, "op:attach", "op:dirty", "op:save")
+	f.programChain(t, "op:attach", "op:dirty", "op:save", "export")
 	appendRecord(t, f.store, "op:run-established", &RunEstablishedAsk{
 		Project: operationProject, Obligation: f.obligation,
 		StartRef:    holderRef(t, f.store, "op:obligation", "obligation_open"),
@@ -62,7 +62,7 @@ func TestCompositeObligationFinishClearsDirtyVersions(t *testing.T) {
 // waits for the explicit release of the user.
 func TestCompositeProgramLossHoldsAbandonedContent(t *testing.T) {
 	f := newOperationFixture(t)
-	f.programChain(t, "op:attach", "op:dirty", "op:save")
+	f.programChain(t, "op:attach", "op:dirty", "op:save", "export")
 	lost := publishExtraTree(t, f.store, "lost.txt")
 	appendRecord(t, f.store, "op:save-verified", &SaveVerifiedAsk{
 		Project: operationProject, Obligation: programObligation, SaveOp: "op:save", AttemptOp: "op:save",
@@ -73,6 +73,7 @@ func TestCompositeProgramLossHoldsAbandonedContent(t *testing.T) {
 			DirtyVersion: 2,
 		},
 		ReceiptBlob: f.treeFirst, ProgramTree: f.treeSecond,
+		ProofRef: f.programStopProof(t, "op:program-stopped"),
 	}, &SaveVerifiedOut{AtUTCns: 30})
 	appendRecord(t, f.store, "op:loss", &ProgramLossAsk{
 		Project: operationProject, Obligation: programObligation, AttemptOp: "op:save-verified",

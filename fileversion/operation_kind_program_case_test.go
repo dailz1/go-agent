@@ -35,6 +35,7 @@ func programKindCases() []kindCase {
 			}, &DirtyBumpOut{AtUTCns: 32})
 		}},
 		{kind: "save_intent", op: "op:save", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			seal := f.planSeal()
 			return wrap(&SaveIntentAsk{
 				Project: operationProject, Obligation: programObligation,
 				SaveOp: "op:save", AttemptOp: "op:attempt",
@@ -48,8 +49,9 @@ func programKindCases() []kindCase {
 					Program:      Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 					DirtyVersion: 2, ExportDirID: "stage-1",
 				},
-				Mode:  "export",
-				Stage: ProgramStage{StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out", FsID: "fs-1", HandleType: "dir"},
+				Mode:     "inPlace",
+				Stage:    ProgramStage{StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out", FsID: "fs-1", HandleType: "dir"},
+				PlanSeal: &seal,
 			}, &SaveIntentOut{AtUTCns: 33})
 		}},
 		{kind: "save_prepared", op: "op:save-prepared", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
@@ -64,7 +66,7 @@ func programKindCases() []kindCase {
 					Program:      Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 					DirtyVersion: 2,
 				},
-				PlanSeal:       PlanSeal{PlanID: "plan-3", PartCount: 1, RowCount: 1, Digest: "digest-3"},
+				PlanSeal:       f.planSeal(),
 				ReservationIDs: []string{"res-2"},
 			}, &SavePreparedOut{AtUTCns: 34})
 		}},
@@ -78,7 +80,10 @@ func programKindCases() []kindCase {
 					Program:      Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 					DirtyVersion: 2,
 				},
-				ReceiptBlob: f.treeFirst, ProgramTree: f.treeSecond,
+				ReceiptBlob:      f.treeFirst,
+				ProgramTree:      f.treeSecond,
+				ProofRef:         holderRef(t, f.store, "op:stopped", "stopped"),
+				WriteReceiptRefs: []RecordRef{holderRef(t, f.store, "op:actual-write", "actual_write")},
 			}, &SaveVerifiedOut{AtUTCns: 35})
 		}},
 		{kind: "program_loss", op: "op:loss", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
@@ -120,7 +125,8 @@ func programKindCases() []kindCase {
 			return wrap(&ProgramRetireAsk{
 				Project: operationProject, Obligation: programObligation, AttemptOp: "op:start",
 				CredentialID: "cred-2", Copy: f.currentCopy(t),
-				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Reason: "unused",
+				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Reason: "failedStopped",
+				ProofRef: refPtr(holderRef(t, f.store, "op:stopped", "stopped")),
 			}, &ProgramRetireOut{AtUTCns: 38})
 		}},
 		{kind: "boundary_saved", op: "op:boundary-saved", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {

@@ -196,3 +196,104 @@ func checkLoadCredential(idx *index, ask *LoadIntentAsk) error {
 	}
 	return checkCredentialIssued(idx, ask.Credential)
 }
+
+// The reasons an attempt may be retired for.
+//
+// The set is closed: a credential that was never redeemed, an attempt
+// whose writers stopped and were drained, and an attempt another attempt
+// replaced. Nothing else retires an attempt.
+const (
+	// programRetireNeverStarted retires a credential that was never
+	// redeemed. No program ran for it.
+	programRetireNeverStarted = "neverStarted"
+
+	// programRetireFailedStopped retires a consumed attempt whose
+	// writers are proven to have stopped and to have been drained.
+	programRetireFailedStopped = "failedStopped"
+
+	// programRetireSuperseded retires an attempt that a later attempt
+	// replaced.
+	programRetireSuperseded = "superseded"
+)
+
+// programIntent is the part of a save or a load intent that the launch
+// gate compares an attempt with.
+type programIntent struct {
+	// credential is the credential the intent issued.
+	credential ProgramCredential
+
+	// owner is the holder the intent was opened for.
+	owner Owner
+
+	// copy is the copy the intent acts on.
+	copy CopyState
+
+	// program is the program instance the intent drives.
+	program Program
+
+	// mode is "export", "inPlace" or "load".
+	mode string
+
+	// planSeal is the seal of the approved plan of an in-place save.
+	planSeal *PlanSeal
+
+	// attemptOp names the attempt the intent issued the credential for.
+	attemptOp OperationID
+}
+
+// intentOf returns the intent one operation owns.
+//
+// The gate compares the credential of an attempt with the one the intent
+// issued, and the owner, the copy and the program of the attempt with the
+// ones the intent was opened for. An operation that owns no intent has no
+// attempt.
+func (idx *index) intentOf(op string) (programIntent, error) {
+	if r, ok := idx.receipts[receiptKey{op, "save_intent"}]; ok {
+		var ask SaveIntentAsk
+		if err := decodeCanonicalShape(r.ask, &ask); err != nil {
+			return programIntent{}, err
+		}
+		return programIntent{
+			credential: ask.Credential,
+			owner:      ask.Owner,
+			copy:       ask.Copy,
+			program:    ask.Program,
+			mode:       ask.Mode,
+			planSeal:   ask.PlanSeal,
+			attemptOp:  ask.AttemptOp,
+		}, nil
+	}
+	if r, ok := idx.receipts[receiptKey{op, "load_intent"}]; ok {
+		var ask LoadIntentAsk
+		if err := decodeCanonicalShape(r.ask, &ask); err != nil {
+			return programIntent{}, err
+		}
+		return programIntent{
+			credential: ask.Credential,
+			owner:      ask.Owner,
+			copy:       ask.Copy,
+			program:    ask.TargetProgram,
+			mode:       "load",
+			attemptOp:  ask.AttemptOp,
+		}, nil
+	}
+	return programIntent{}, fmt.Errorf("the operation %q owns no save or load intent: %w", op, ErrNotFound)
+}
+
+// sameProgramIdentity reports whether two credentials name the same
+// attempt.
+//
+// The identity of a credential is its credential ID, its project, its copy
+// with the registration of its root, the host run, the operation of the
+// attempt, the program instance with its engineering project and the dirty
+// version. The fields a load or a save adds are pinned by the intent that
+// issued the credential, and they are compared there.
+func sameProgramIdentity(a, b ProgramCredential) bool {
+	return a.CredentialID == b.CredentialID &&
+		a.Project == b.Project &&
+		a.Copy == b.Copy &&
+		a.HostRunNo == b.HostRunNo &&
+		a.OperationID == b.OperationID &&
+		a.Program == b.Program &&
+		a.DirtyVersion == b.DirtyVersion
+}

@@ -19,6 +19,7 @@ package fileversion
 import (
 	"context"
 	"fmt"
+	"slices"
 )
 
 // The reasons a duty may finish with.
@@ -260,6 +261,9 @@ func checkSavepoint(idx *index, req Savepoint) error {
 				receipt.ActualDirtyVersion, ErrInvalid)
 		}
 	}
+	if err := checkSavepointReceipts(idx, req); err != nil {
+		return err
+	}
 	if req.OpeningNode != 0 {
 		line, ok := idx.lines[obligation.Version.LineID]
 		if !ok {
@@ -276,6 +280,44 @@ func checkSavepoint(idx *index, req Savepoint) error {
 		}
 	}
 	return checkSavepointBinding(idx, req)
+}
+
+// checkSavepointReceipts checks the program receipts of one savepoint.
+//
+// Every receipt must name the complete tree of a program of the copy, and
+// the dirty versions the receipts carry must be exactly the versions the
+// frame clears. A receipt of version 12 never clears version 13, and a
+// version no receipt covers is never cleared.
+func checkSavepointReceipts(idx *index, req Savepoint) error {
+	covered := make(map[uint64]bool, len(req.Program))
+	for _, receipt := range req.Program {
+		if receipt.FilesTree == "" || receipt.ActualHash == "" {
+			return fmt.Errorf("fileversion: the program receipt of %q names no complete program tree: %w",
+				receipt.Credential.CredentialID, ErrInvalid)
+		}
+		if receipt.FilesTree != receipt.ActualHash {
+			return fmt.Errorf("fileversion: the program receipt of %q names the tree %q and the hash %q: %w",
+				receipt.Credential.CredentialID, receipt.FilesTree, receipt.ActualHash, ErrInvalid)
+		}
+		if _, ok := idx.ext.programs[receipt.ActualInstanceID]; !ok {
+			return fmt.Errorf("fileversion: the program receipt of %q names the instance %q, which is not attached: %w",
+				receipt.Credential.CredentialID, receipt.ActualInstanceID, ErrInvalid)
+		}
+		covered[receipt.ActualDirtyVersion] = true
+	}
+	for _, version := range req.Cleared {
+		if !covered[version] {
+			return fmt.Errorf("fileversion: the frame clears the version %d, no receipt covers it: %w",
+				version, ErrInvalid)
+		}
+	}
+	for version := range covered {
+		if !slices.Contains(req.Cleared, version) {
+			return fmt.Errorf("fileversion: the receipt of the version %d is not cleared: %w",
+				version, ErrInvalid)
+		}
+	}
+	return nil
 }
 
 // checkSavepointBinding checks the binding the frame advances.

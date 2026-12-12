@@ -40,6 +40,10 @@ type Seat struct {
 	mode     string
 	release  func()
 	once     sync.Once
+
+	// workspace is the handle the seat was taken on. The program lane
+	// saves through it.
+	workspace *Workspace
 }
 
 // seatKey names one physical copy: the copy inside the repository that
@@ -110,9 +114,10 @@ func (w *Workspace) Acquire(ctx context.Context, req AdmissionRequest) (*Seat, e
 	}
 	held = true
 	return &Seat{
-		copyID:   req.CopyID,
-		identity: w.rootID,
-		mode:     mode,
+		copyID:    req.CopyID,
+		identity:  w.rootID,
+		mode:      mode,
+		workspace: w,
 		release: func() {
 			releaseCopy()
 			releaseSeat(key)

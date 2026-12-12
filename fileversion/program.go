@@ -145,6 +145,33 @@ type SaveRequest struct {
 	// program may write nowhere else while it saves. It is empty for an
 	// in-place save.
 	ExportDir string
+
+	// Paths are the approved paths of an in-place save with the
+	// pre-image each one was captured at. The program serializes into
+	// private temporaries and replaces a path through Replace.
+	Paths []PreparedPath
+
+	// Replace replaces one approved path through the write service. The
+	// write compares the live bytes with the pinned pre-image at the
+	// mutation point, so a path whose pre-image changed in the meantime
+	// is refused and left untouched.
+	Replace func(ctx context.Context, path string, data []byte, mode uint32) (WriteReceipt, error)
+}
+
+// PreparedPath is one approved path of an in-place save and the
+// pre-image it was captured at.
+type PreparedPath struct {
+	// Path is the relative path of the file.
+	Path string
+
+	// J is the pre-image: the state the path held when it was read.
+	J FileState
+
+	// Read is the credential of the read. The write acts on it.
+	Read ReadCredential
+
+	// Row is the approved row of the path.
+	Row PlanRow
 }
 
 // LoadRequest is one load of a resident program.

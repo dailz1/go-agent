@@ -36,6 +36,14 @@ type ProgramDirtyState struct {
 	// version order.
 	Outstanding []uint64
 
+	// Abandoned are the dirty versions a loss decision abandoned. They
+	// stay outstanding: an abandoned version was never saved.
+	Abandoned []uint64
+
+	// ResidentLoaded reports that the resident state of the instance is
+	// still loaded. A lost program leaves the slot unloaded.
+	ResidentLoaded bool
+
 	// Clean reports that the instance holds a verified paired point and
 	// no outstanding dirty version.
 	Clean bool
@@ -99,11 +107,16 @@ func programDirtyStateOf(program *programState) ProgramDirtyState {
 		Paired:               program.State == programStateClean,
 		High:                 program.High,
 		SavedThrough:         program.SavedThrough,
+		ResidentLoaded:       program.ResidentLoaded,
 	}
 	for version := range program.Outstanding {
 		state.Outstanding = append(state.Outstanding, version)
 	}
+	for version := range program.Abandoned {
+		state.Abandoned = append(state.Abandoned, version)
+	}
 	slices.Sort(state.Outstanding)
+	slices.Sort(state.Abandoned)
 	state.Clean = state.Paired && len(state.Outstanding) == 0
 	return state
 }

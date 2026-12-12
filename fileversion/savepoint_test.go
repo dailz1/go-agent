@@ -119,6 +119,28 @@ func (f *savepointFixture) bumpDirty(t *testing.T, version uint64) {
 	}, &DirtyBumpOut{AtUTCns: 12})
 }
 
+// receipt builds the receipt of a verified save of one dirty version.
+//
+// The receipt names the program of the duty and the tree of its complete
+// export: the paired commit checks the cleared versions against it.
+func (f *savepointFixture) receipt(version uint64) ProgramReceipt {
+	return ProgramReceipt{
+		Credential: ProgramCredential{
+			CredentialID: "cred-1", Project: operationProject, Copy: f.state,
+			HostRunNo: f.runNo, OperationID: "op:attempt",
+			Program:      Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
+			DirtyVersion: version,
+		},
+		Action:                     "export",
+		ActualInstanceID:           "prog-1",
+		ActualEngineeringProjectID: "eng-1",
+		ActualDirtyVersion:         version,
+		Outcome:                    "complete",
+		FilesTree:                  f.tree,
+		ActualHash:                 f.tree,
+	}
+}
+
 // openDuties lists the duties the ledger holds.
 func (f *savepointFixture) openDuties(t *testing.T) []ObligationSummary {
 	t.Helper()
@@ -224,6 +246,7 @@ func TestMatchedSavepointRetryReturnsOriginalReceipt(t *testing.T) {
 	f.attachProgram(t)
 	f.bumpDirty(t, 2)
 	request := f.request()
+	request.Program = []ProgramReceipt{f.receipt(2)}
 	request.Cleared = []uint64{2}
 	first, err := f.workspace.Savepoint(t.Context(), request)
 	requireOK(t, err)

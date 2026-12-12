@@ -24,6 +24,8 @@ type extIndex struct {
 	dirs         map[string]*stageState
 	programs     map[string]*programState
 	credentials  map[string]string
+	consumed     map[string]string
+	retired      map[string]string
 	transfers    []Transfer
 	projectOpen  bool
 	nextCopyCode uint64
@@ -42,6 +44,7 @@ type recordInfo struct {
 type obligationState struct {
 	Op          string
 	Obligation  ObligationID
+	ParentO     *ObligationID
 	Copy        CopyState
 	Owner       Owner
 	Thread      ThreadRef
@@ -127,12 +130,15 @@ type programState struct {
 	InstanceID           string
 	EngineeringProjectID string
 	PairedTree           string
+	PairedNode           NodeID
 	Obligation           ObligationID
 	Copy                 CopyState
 	State                string
 	High                 uint64
 	SavedThrough         uint64
 	Outstanding          map[uint64]bool
+	Abandoned            map[uint64]bool
+	ResidentLoaded       bool
 }
 
 func newExtIndex() *extIndex {
@@ -157,6 +163,8 @@ func newExtIndex() *extIndex {
 		dirs:         make(map[string]*stageState),
 		programs:     make(map[string]*programState),
 		credentials:  make(map[string]string),
+		consumed:     make(map[string]string),
+		retired:      make(map[string]string),
 		nextCopyCode: 0,
 		nextRunNo:    0,
 	}

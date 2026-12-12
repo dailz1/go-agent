@@ -73,7 +73,7 @@ var holderCases = []holderCase{
 	{
 		name: "save_prepared", kind: "save_prepared", op: "op:save-prepared", node: 0,
 		build: func(t *testing.T, f *operationFixture) {
-			f.programChain(t, "op:attach", "op:dirty", "op:save")
+			f.programChain(t, "op:attach", "op:dirty", "op:save", "inPlace")
 			f.savePrepared(t, "op:save-prepared", f.first.ID)
 		},
 	},

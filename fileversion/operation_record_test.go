@@ -131,7 +131,7 @@ func TestExtendedRootsAndReaderGateSurviveSweep(t *testing.T) {
 		Node: f.second.ID, Line: f.second.Line,
 	})
 	// The export of a resident program stays alive.
-	f.programChain(t, "op:attach", "op:dirty", "op:save")
+	f.programChain(t, "op:attach", "op:dirty", "op:save", "export")
 	appendRecord(t, s, "op:save-verified", &SaveVerifiedAsk{
 		Project: operationProject, Obligation: f.obligation, SaveOp: "op:save", AttemptOp: "op:save",
 		Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.copyState(),
@@ -141,6 +141,7 @@ func TestExtendedRootsAndReaderGateSurviveSweep(t *testing.T) {
 			DirtyVersion: 2,
 		},
 		ReceiptBlob: exported, ProgramTree: exported,
+		ProofRef: f.programStopProof(t, "op:program-stopped"),
 	}, &SaveVerifiedOut{AtUTCns: 6})
 
 	// The sweep keeps every object a record roots and removes the rest.
