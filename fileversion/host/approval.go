@@ -1109,10 +1109,9 @@ func (s *Session) registrationOf(name string) (Registration, bool) {
 // carries a write gate is refused as well: the authority it holds is not
 // the one its category names.
 //
-// The check is temporary: it stands in the Pre of the run until task 32
-// owns the Pre and moves it into the gate of the frozen registrations,
-// where the policy checks of the call live. It has no test of its own
-// yet.
+// The check runs in the Pre of the managed run and in the preview of
+// the approval: a registration that writes and does not announce that it
+// needs one is refused before the call runs.
 func CheckApprovalDeclaration(registration Registration) error {
 	if registration.Tool == nil {
 		return fmt.Errorf("fileversion/host: the registration %q has no tool: %w", registration.ID, ErrInvalidConfig)

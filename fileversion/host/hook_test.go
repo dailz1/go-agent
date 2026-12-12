@@ -11,11 +11,12 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 
+	"github.com/dailz1/go-agent/agent"
 	"github.com/dailz1/go-agent/fileversion"
 	"github.com/dailz1/go-agent/tool"
 )
@@ -56,6 +57,14 @@ type hookTool struct {
 	// undeclared reports that the tool writes without announcing that it
 	// needs an approval.
 	undeclared bool
+
+	// cancel ends the round after the write of the tool. The kernel calls
+	// the Post even when the execution context was cancelled.
+	cancel context.CancelFunc
+
+	// panicText reports that the tool answers with a text that only looks
+	// like a panic.
+	panicText bool
 }
 
 // Info announces the tool.
@@ -89,8 +98,14 @@ func (t *hookTool) Execute(ctx context.Context, _ json.RawMessage) (*tool.ToolRe
 	t.counter.mu.Lock()
 	t.counter.writes++
 	t.counter.mu.Unlock()
+	if t.cancel != nil {
+		t.cancel()
+	}
 	if t.soft {
 		return tool.NewErrorResult("the tool failed"), nil
+	}
+	if t.panicText {
+		return tool.NewTextResult("tool \"writer\" panicked: boom"), nil
 	}
 	return tool.NewTextResult("done"), nil
 }
@@ -349,7 +364,7 @@ func TestPostReadsOnlyAfterStop(t *testing.T) {
 	failed := other.startRun(t, t.Context())
 	if _, err := failed.Run(t.Context()); err == nil {
 		t.Fatal("the run succeeded without a confirmed stop")
-	} else if !strings.Contains(err.Error(), "did not stop") {
+	} else if !errors.Is(err, ErrStopUnconfirmed) {
 		t.Fatalf("the run failed with %v, want the failure of the stop", err)
 	}
 	node = other.copyNode(t)
@@ -468,7 +483,102 @@ func TestPreRefusesUndeclaredWriter(t *testing.T) {
 	if got := counter.executed(); got != 0 {
 		t.Fatalf("the undeclared writer ran %d times, want none", got)
 	}
-	if !historyHas(result.History, "does not ask for an approval") {
+	if !historyHas(result.History, ErrInvalidPolicy.Error()) {
 		t.Fatalf("the history does not carry the refusal: %v", result.History)
+	}
+}
+
+// TestPostHardErrorLeavesPendingWork checks that a hard error of the Post
+// leaves pending work.
+//
+// A stop that cannot be proven is a hard error, and the prepared record
+// of the call is not lost: the finishing work of the run settles it, and
+// the session refuses to close while it is outstanding.
+func TestPostHardErrorLeavesPendingWork(t *testing.T) {
+	f := newHookFixture(t)
+	f.stopper.failing = true
+	run := f.startRun(t, t.Context())
+	if _, err := run.Run(t.Context()); err == nil {
+		t.Fatal("the run succeeded without a confirmed stop")
+	}
+	handle, pending := run.PendingCapture()
+	if !pending {
+		t.Fatal("the prepared record of the failed call was dropped")
+	}
+	if handle.Operation == "" {
+		t.Fatal("the pending record carries no operation")
+	}
+	// Nothing was silently settled: the copy still shows the state
+	// before the call.
+	node := f.copyNode(t)
+	if hash := f.contentHash(t, node, "a.txt"); hash != qaBlobHash([]byte("one")) {
+		t.Fatalf("the copy shows %v, want the bytes of the state before the call", hash)
+	}
+	// The session still owes the work of the record.
+	if err := f.session.Close(t.Context()); !errors.Is(err, fileversion.ErrPendingWork) {
+		t.Fatalf("the close of the session returned %v, want ErrPendingWork", err)
+	}
+}
+
+// TestPostSettlesTheCallCancelledAfterEntry checks that a call that was
+// cancelled after it entered its execution still records its effect.
+//
+// The kernel calls the Post even when the execution context was
+// cancelled: the stop and the capture run on a context that is not
+// cancelled, so the change the tool made is captured.
+func TestPostSettlesTheCallCancelledAfterEntry(t *testing.T) {
+	f := newHookFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.tool.cancel = cancel
+	run := f.startRun(t, ctx)
+	_, _ = run.Run(ctx)
+	if got := f.counter.executed(); got != 1 {
+		t.Fatalf("the tool ran %d times, want exactly one", got)
+	}
+	if got := f.counter.written(); got != 1 {
+		t.Fatalf("the tool wrote %d times, want exactly one", got)
+	}
+	// The capture settled: the copy shows the bytes the tool wrote.
+	node := f.copyNode(t)
+	if hash := f.contentHash(t, node, "a.txt"); hash != qaBlobHash([]byte("two")) {
+		t.Fatalf("the copy shows %v, want the written bytes", hash)
+	}
+	if _, pending := run.PendingCapture(); pending {
+		t.Fatal("the settled call still owes its prepared record")
+	}
+}
+
+// TestAResultThatOnlyLooksLikeAPanicStaysASuccess checks that no panic is
+// inferred from the text of a result.
+//
+// The kernel turns a panic into an error result, so the host reads the
+// error of the call and never the text it carries.
+func TestAResultThatOnlyLooksLikeAPanicStaysASuccess(t *testing.T) {
+	call := agent.ToolHookCall{
+		Phase:  agent.ToolHookPost,
+		Result: tool.NewTextResult("tool \"writer\" panicked: boom"),
+	}
+	if got := outcomeOf(call, t.Context()); got != "completed" {
+		t.Fatalf("the outcome of the call is %q, want %q", got, "completed")
+	}
+	call.Err = errors.New("the tool failed hard")
+	if got := outcomeOf(call, t.Context()); got != "toolError" {
+		t.Fatalf("the outcome of the failed call is %q, want %q", got, "toolError")
+	}
+
+	f := newHookFixture(t)
+	f.tool.panicText = true
+	run := f.startRun(t, t.Context())
+	result, err := run.Run(t.Context())
+	if err != nil {
+		t.Fatalf("the run failed: %v", err)
+	}
+	if !historyHas(result.History, "panicked") {
+		t.Fatalf("the history does not carry the result of the tool: %v", result.History)
+	}
+	node := f.copyNode(t)
+	if hash := f.contentHash(t, node, "a.txt"); hash != qaBlobHash([]byte("two")) {
+		t.Fatalf("the copy shows %v, want the written bytes", hash)
 	}
 }

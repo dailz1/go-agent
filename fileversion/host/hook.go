@@ -65,6 +65,11 @@ type pendingCapture struct {
 
 	// stopper proves that the writers of the call stopped.
 	stopper Stopper
+
+	// owed reports that the session still owes this record: neither the
+	// Post of the call nor the finishing work of the run could settle
+	// it. A record that is owed keeps the session open.
+	owed bool
 }
 
 // setPending records the prepared record of the call in flight.
@@ -72,6 +77,32 @@ func (r *Run) setPending(pending *pendingCapture) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pending = pending
+}
+
+// owePending marks the prepared record as work the session still owes.
+//
+// The record is not lost: the finishing work of the run settles it, and
+// the session refuses to close while it is outstanding.
+func (r *Run) owePending(pending *pendingCapture) {
+	r.mu.Lock()
+	if pending.owed {
+		r.mu.Unlock()
+		return
+	}
+	pending.owed = true
+	r.mu.Unlock()
+	r.session.oweCapture()
+}
+
+// settlePending reports that a prepared record was settled.
+func (r *Run) settlePending(pending *pendingCapture) {
+	r.mu.Lock()
+	owed := pending.owed
+	pending.owed = false
+	r.mu.Unlock()
+	if owed {
+		r.session.settleCapture()
+	}
 }
 
 // takePending forgets the prepared record of the call in flight and
@@ -128,6 +159,13 @@ func (r *Run) preHook(ctx context.Context, call agent.ToolHookCall) (string, err
 	// The slot starts empty: the operation of an earlier call and the
 	// prepared record of an earlier attempt are never reused.
 	r.slot.reset()
+	if _, owed := r.PendingCapture(); owed {
+		// The run still owes a prepared record. A record that is not
+		// settled is never overwritten by a later call: the finishing
+		// work of the run owns it.
+		return refusalOf(fmt.Errorf("fileversion/host: the run still owes a prepared record: %w",
+			fileversion.ErrPendingWork)), nil
+	}
 	if err := r.guardCall(ctx, call); err != nil {
 		return refusalOf(err), nil
 	}
@@ -189,6 +227,14 @@ func (r *Run) preHook(ctx context.Context, call agent.ToolHookCall) (string, err
 // only after the writers of the call stopped. The Post never returns a
 // refusal, so the result of the tool stays the result of the tool: a
 // soft error, a Go error and an empty success all keep their own shape.
+//
+// The kernel calls the Post even when the execution context was
+// cancelled, so the stop and the capture run on a context that is not
+// cancelled: a call that was cancelled after it entered its execution
+// still has to record its actual effect.
+//
+// A hard error leaves pending work: the prepared record goes back to the
+// run, and the finishing work of the run settles it.
 func (r *Run) postHook(ctx context.Context, call agent.ToolHookCall) (string, error) {
 	pending := r.takePending()
 	r.slot.reset()
@@ -197,13 +243,16 @@ func (r *Run) postHook(ctx context.Context, call agent.ToolHookCall) (string, er
 		// run had to capture.
 		return "", nil
 	}
-	proof, err := r.stopProof(ctx, pending)
+	work := context.WithoutCancel(ctx)
+	proof, err := r.stopProof(work, pending)
 	if err != nil {
+		r.setPending(pending)
+		r.owePending(pending)
 		return "", fmt.Errorf("fileversion/host: the writers of the call %q did not stop: %w", call.CallID, err)
 	}
 	err = r.session.withProject(func() error {
 		var err error
-		_, err = r.session.workspace.Post(ctx, fileversion.CapturePostRequest{
+		_, err = r.session.workspace.Post(work, fileversion.CapturePostRequest{
 			Seat:    pending.seat,
 			Handle:  pending.handle,
 			Proof:   proof,
@@ -212,8 +261,11 @@ func (r *Run) postHook(ctx context.Context, call agent.ToolHookCall) (string, er
 		return err
 	})
 	if err != nil {
+		r.setPending(pending)
+		r.owePending(pending)
 		return "", fmt.Errorf("fileversion/host: the capture of the call %q did not settle: %w", call.CallID, err)
 	}
+	r.settlePending(pending)
 	hookStep("post")
 	return "", nil
 }
@@ -373,7 +425,8 @@ func (r *Run) stopProof(ctx context.Context, pending *pendingCapture) (fileversi
 	}
 	proof, err := pending.stopper.VerifyStop(ctx, pending.operation)
 	if err != nil {
-		return fileversion.StopProof{}, err
+		return fileversion.StopProof{}, fmt.Errorf("the stopping capability failed: %w: %w",
+			ErrStopUnconfirmed, err)
 	}
 	if proof.Stop.OperationID != "" && proof.Stop.OperationID != pending.operation {
 		return fileversion.StopProof{}, fmt.Errorf("fileversion/host: the stop proof belongs to the operation %q: %w",
@@ -398,17 +451,21 @@ func (r *Run) sealPendingCapture(ctx context.Context) error {
 	proof, err := r.stopProof(ctx, pending)
 	if err != nil {
 		r.setPending(pending)
+		r.owePending(pending)
 		return err
 	}
 	if proof.Disposition != fileversion.DispositionNeverStarted || r.slot.enteredNow() {
 		// The writer really ran: the finishing work joins it.
 		r.setPending(pending)
+		r.owePending(pending)
 		return nil
 	}
 	if err := r.session.workspace.SealNeverStarted(ctx, pending.handle, proof); err != nil {
 		r.setPending(pending)
+		r.owePending(pending)
 		return fmt.Errorf("fileversion/host: the preparation of the call was not sealed: %w", err)
 	}
+	r.settlePending(pending)
 	return nil
 }
 

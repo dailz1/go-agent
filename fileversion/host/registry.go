@@ -120,6 +120,7 @@ func Freeze(sources []Source) (*Registry, error) {
 		tools:  tool.NewRegistry(),
 		slot:   &callSlot{},
 	}
+	byID := make(map[string]bool, len(sources))
 	for _, source := range sources {
 		if source.Tool == nil {
 			return nil, fmt.Errorf("fileversion/host: a discovered tool has no handle: %w", ErrInvalidConfig)
@@ -137,6 +138,11 @@ func Freeze(sources []Source) (*Registry, error) {
 			Policy:      source.Policy,
 			Description: snapshot.Description,
 		}
+		if byID[registration.ID] {
+			return nil, fmt.Errorf("fileversion/host: the registration %q is frozen twice: %w",
+				registration.ID, ErrInvalidConfig)
+		}
+		byID[registration.ID] = true
 		registry.byName[snapshot.Name] = len(registry.entries)
 		wrapper := &managedTool{registration: registration, snapshot: snapshot, slot: registry.slot}
 		registry.entries = append(registry.entries, entry{

@@ -164,9 +164,14 @@ func (s *Session) Close(ctx context.Context) error {
 		return fmt.Errorf("fileversion/host: the session is closed: %w", ErrSessionClosed)
 	}
 	work := s.work
+	owed := s.owedCaptures
 	s.mu.Unlock()
 	if work > 0 {
 		return fmt.Errorf("fileversion/host: the session still owns %d runs: %w", work, fileversion.ErrPendingWork)
+	}
+	if owed > 0 {
+		return fmt.Errorf("fileversion/host: the session still owes %d prepared records: %w",
+			owed, fileversion.ErrPendingWork)
 	}
 	var ledger fileversion.LedgerState
 	err := s.withProject(func() error {

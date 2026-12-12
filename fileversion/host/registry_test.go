@@ -162,3 +162,22 @@ func TestHookNeverResolvesHandle(t *testing.T) {
 		t.Fatal("the tool that appeared after the freeze ran")
 	}
 }
+
+// TestFreezeRefusesTwoRegistrationsWithOneIdentity checks that two tools
+// never share one registration identity.
+//
+// A caller may pin the identity of a registration. Two registrations
+// under one identity would make the durable records of the capture
+// ambiguous: the grant of a call names its registration, and the write
+// intents of the call carry the same name.
+func TestFreezeRefusesTwoRegistrationsWithOneIdentity(t *testing.T) {
+	first := &fakeTool{name: "first", description: "the first tool"}
+	second := &fakeTool{name: "second", description: "the second tool"}
+	_, err := Freeze([]Source{
+		{ID: "reg-one", Tool: first, Policy: knownTargetsPolicy("a.txt")},
+		{ID: "reg-one", Tool: second, Policy: knownTargetsPolicy("b.txt")},
+	})
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("the freeze of two registrations with one identity returned %v, want ErrInvalidConfig", err)
+	}
+}

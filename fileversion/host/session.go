@@ -117,6 +117,28 @@ type Session struct {
 	mu     sync.Mutex
 	closed bool
 	work   int
+
+	// owedCaptures counts the prepared records the session still owes. A
+	// record that no Post could settle keeps the session open: the
+	// finishing work of the run owns it.
+	owedCaptures int
+}
+
+// oweCapture records that the session still owes a prepared record.
+func (s *Session) oweCapture() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.owedCaptures++
+}
+
+// settleCapture records that a prepared record of the session was
+// settled.
+func (s *Session) settleCapture() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.owedCaptures > 0 {
+		s.owedCaptures--
+	}
 }
 
 // Open opens one managed session.

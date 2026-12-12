@@ -99,3 +99,44 @@ func historyText(history []llm.Message) string {
 	}
 	return text
 }
+
+// TestQAToolHookLeavesPendingWorkOnAHardError walks the real surface of a
+// Post that ends in a hard error and prints every step.
+//
+// The stop cannot be proven, so the call ends with a hard error, and the
+// prepared record of the call is not lost: the session still owes it.
+func TestQAToolHookLeavesPendingWorkOnAHardError(t *testing.T) {
+	f := newHookFixture(t)
+	f.stopper.failing = true
+	run := f.startRun(t, t.Context())
+	_, err := run.Run(t.Context())
+	fmt.Printf("== the run ended with the failure %v\n", err)
+	handle, pending := run.PendingCapture()
+	fmt.Printf("== the pending record is exposed: %v (operation %q, open %v)\n",
+		pending, handle.Operation, pending)
+	fmt.Printf("== the copy still shows the node %v with the content %v of a.txt\n",
+		f.copyNode(t), f.contentHash(t, f.copyNode(t), "a.txt"))
+	fmt.Printf("== the close of the session returned %v\n", f.session.Close(t.Context()))
+}
+
+// TestQAToolHookSettlesTheCallCancelledAfterEntry walks the real surface
+// of a call that was cancelled after it entered its execution.
+//
+// The kernel calls the Post even when the execution context was
+// cancelled, so the capture settles and the change of the tool is
+// recorded.
+func TestQAToolHookSettlesTheCallCancelledAfterEntry(t *testing.T) {
+	f := newHookFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.tool.cancel = cancel
+	run := f.startRun(t, ctx)
+	_, err := run.Run(ctx)
+	fmt.Printf("== the cancelled run ended with %v\n", err)
+	fmt.Printf("== the tool ran %d times and wrote %d times\n",
+		f.counter.executed(), f.counter.written())
+	fmt.Printf("== the copy shows the node %v with the content %v of a.txt\n",
+		f.copyNode(t), f.contentHash(t, f.copyNode(t), "a.txt"))
+	_, pending := run.PendingCapture()
+	fmt.Printf("== the settled call owes nothing: %v\n", pending)
+}
