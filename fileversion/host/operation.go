@@ -78,6 +78,10 @@ func (m *managedTool) Execute(ctx context.Context, args json.RawMessage) (*tool.
 	if err != nil {
 		return nil, err
 	}
+	if op.Registration.ID != m.registration.ID {
+		return nil, fmt.Errorf("fileversion/host: the operation of the registration %q does not belong to the tool of the registration %q",
+			op.Registration.ID, m.registration.ID)
+	}
 	return m.registration.Tool.Execute(WithOperation(ctx, op), args)
 }
 

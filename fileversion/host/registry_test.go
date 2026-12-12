@@ -40,7 +40,7 @@ func TestFreezeFreezesIdentityHandlePolicyAndDescription(t *testing.T) {
 	if registration.Description != "writes a file" {
 		t.Fatalf("the registration describes %q, want %q", registration.Description, "writes a file")
 	}
-	announced := registry.ToolRegistry().List()
+	announced := registry.tools.List()
 	if len(announced) != 1 || announced[0].Description != "writes a file" {
 		t.Fatalf("the kernel announces %v, want the frozen description", announced)
 	}
@@ -63,8 +63,9 @@ func TestFreezeRefusesDuplicateName(t *testing.T) {
 
 // TestSameNameReplacedWithDifferentAccess checks that a tool that
 // replaces a frozen one under the same name runs under its own policy
-// and its own identity, and that the run that froze the first one keeps
-// it.
+// and its own identity, that the run that froze the first one keeps it,
+// and that a replacement inside one frozen run is refused instead of
+// running under the policy of the registration it replaced.
 func TestSameNameReplacedWithDifferentAccess(t *testing.T) {
 	original := &fakeTool{name: "writer", description: "the original writer"}
 	replacement := &fakeTool{name: "writer", description: "the replacement writer"}
@@ -104,6 +105,31 @@ func TestSameNameReplacedWithDifferentAccess(t *testing.T) {
 	if firstRegistration.Policy.Access != KnownTargets {
 		t.Fatalf("the first run runs under the access %s, want KnownTargets",
 			firstRegistration.Policy.Access)
+	}
+
+	// A tool replaced under the same name inside one frozen run must not
+	// run under the policy of the registration it replaced.
+	frozen, err := Freeze([]Source{{Tool: original, Policy: noWorkspacePolicy()}})
+	if err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
+	if err := frozen.tools.Replace(replacement); err != nil {
+		t.Fatalf("replace the tool of the frozen run: %v", err)
+	}
+	gate := NewGate(frozen, nil)
+	if _, err := gate.Admit(t.Context(), "writer", json.RawMessage(`{}`)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("the gate returned %v, want the refusal of the replaced tool", err)
+	}
+	frozenRegistration, ok := frozen.Lookup("writer")
+	if !ok {
+		t.Fatal("the frozen set has no registration")
+	}
+	if frozenRegistration.Tool != original {
+		t.Fatal("the frozen set does not hold the tool it froze")
+	}
+	if frozenRegistration.Policy.Access != NoWorkspace {
+		t.Fatalf("the frozen set runs under the access %s, want NoWorkspace",
+			frozenRegistration.Policy.Access)
 	}
 }
 

@@ -75,10 +75,13 @@ func (g *Gate) Hook(ctx context.Context, call agent.ToolHookCall) (string, error
 // operation the call runs under.
 //
 // The registration is resolved from the frozen set, never from a
-// registry that may have changed. The policy frozen with it decides: a
-// policy that declares nothing is refused, a policy that names an
-// impossible combination is refused, and a tool that touches the
-// workspace is refused once the reply switched lines.
+// registry that may have changed. The handle the kernel will execute
+// must still be the wrapper the freeze took: a tool replaced under the
+// name after the freeze is refused instead of running under the policy
+// of the registration it replaced (R13). The policy frozen with the
+// registration decides: a policy that declares nothing is refused, a
+// policy that names an impossible combination is refused, and a tool
+// that touches the workspace is refused once the reply switched lines.
 //
 // A known-target call names its targets here, and the extractor is
 // asked for them exactly once.
@@ -86,6 +89,9 @@ func (g *Gate) Admit(ctx context.Context, name string, args json.RawMessage) (*O
 	registration, ok := g.registry.Lookup(name)
 	if !ok {
 		return nil, fmt.Errorf("fileversion/host: the tool %q has no registration in this run: %w", name, ErrInvalidConfig)
+	}
+	if !g.registry.bound(name) {
+		return nil, fmt.Errorf("fileversion/host: the tool %q was replaced after the freeze: %w", name, ErrInvalidConfig)
 	}
 	policy := registration.Policy
 	if err := policy.Validate(); err != nil {

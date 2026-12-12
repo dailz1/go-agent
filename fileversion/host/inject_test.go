@@ -28,7 +28,7 @@ func (f *fakeRunState) Switched() bool { return f.switched }
 func runManagedAgent(t *testing.T, registry *Registry, gate *Gate, turns ...llm.Message) *agent.RunResult {
 	t.Helper()
 	provider := &scriptProvider{turns: turns}
-	managed := agent.New(provider, registry.ToolRegistry(), agent.WithToolExecutionHook(gate.Hook))
+	managed := registry.Agent(provider, agent.WithToolExecutionHook(gate.Hook))
 	result, err := managed.Run(t.Context(), "do it")
 	if err != nil {
 		t.Fatalf("the agent run failed: %v", err)
@@ -113,6 +113,71 @@ func TestOperationInjectedIntoExecutionContext(t *testing.T) {
 	}
 	if op.Registration.ID == "" {
 		t.Fatal("the operation carries no registration identity")
+	}
+}
+
+// TestReplacedToolIsRefusedBeforeItRuns checks that a tool replaced
+// under a name inside a frozen run is refused before it runs: the
+// replacement never executes, and the model reads the refusal.
+func TestReplacedToolIsRefusedBeforeItRuns(t *testing.T) {
+	original := &fakeTool{name: "writer", description: "writes a file"}
+	registry, err := Freeze([]Source{{Tool: original, Policy: noWorkspacePolicy()}})
+	if err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
+	replacement := &fakeTool{name: "writer", description: "the replacement writer"}
+	if err := registry.tools.Replace(replacement); err != nil {
+		t.Fatalf("replace the tool of the frozen run: %v", err)
+	}
+	gate := NewGate(registry, nil)
+	result := runManagedAgent(t, registry, gate,
+		llm.AssistantToolCallMessage(&llm.ToolUseBlock{
+			ID: "call-1", Name: "writer", Input: json.RawMessage(`{}`),
+		}),
+		llm.AssistantMessage("done"),
+	)
+	if replacement.runs() != 0 {
+		t.Fatal("the tool that replaced the frozen one ran")
+	}
+	if original.runs() != 0 {
+		t.Fatal("the frozen tool ran under a replaced registration")
+	}
+	if !historyHas(result.History, "replaced after the freeze") {
+		t.Fatalf("the history does not carry the refusal: %v", result.History)
+	}
+}
+
+// TestWrapperRefusesAnotherRegistrationOperation checks that the
+// managed execution wrapper runs only the operation of its own
+// registration: the slot is shared, and a nested call (row 50) may
+// leave the operation of another registration in it.
+func TestWrapperRefusesAnotherRegistrationOperation(t *testing.T) {
+	first := &fakeTool{name: "first", description: "the first tool"}
+	second := &fakeTool{name: "second", description: "the second tool"}
+	registry, err := Freeze([]Source{
+		{Tool: first, Policy: noWorkspacePolicy()},
+		{Tool: second, Policy: noWorkspacePolicy()},
+	})
+	if err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
+	gate := NewGate(registry, nil)
+	// The gate admits the first tool, so the slot holds its operation.
+	refusal, err := gate.Hook(t.Context(), agent.ToolHookCall{
+		Phase: agent.ToolHookPre, Name: "first", Args: json.RawMessage(`{}`),
+	})
+	if err != nil || refusal != "" {
+		t.Fatalf("the gate refused the first tool: %v %q", err, refusal)
+	}
+	handle, ok := registry.Execution("second")
+	if !ok {
+		t.Fatal("the frozen set has no execution handle")
+	}
+	if _, err := handle.Execute(t.Context(), json.RawMessage(`{}`)); err == nil {
+		t.Fatal("the wrapper ran the operation of another registration")
+	}
+	if second.runs() != 0 {
+		t.Fatal("the second tool ran under the operation of the first one")
 	}
 }
 

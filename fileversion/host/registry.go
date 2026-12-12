@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"github.com/dailz1/go-agent/agent"
+	"github.com/dailz1/go-agent/llm"
 	"github.com/dailz1/go-agent/tool"
 )
 
@@ -67,7 +69,9 @@ func nextRegistrationID() string {
 // Registry is the frozen registration set of one managed run.
 //
 // The set is immutable once it is built: the registrations, the kernel
-// tool registry and the name index are frozen together.
+// tool registry and the name index are frozen together. The kernel tool
+// registry stays inside the host, so a tool under a name cannot be
+// replaced after the freeze (R13).
 type Registry struct {
 	entries []entry
 	byName  map[string]int
@@ -75,10 +79,12 @@ type Registry struct {
 	slot    *callSlot
 }
 
-// entry is one frozen registration with the snapshot the run announced.
+// entry is one frozen registration with the snapshot the run announced
+// and the wrapper the kernel executes.
 type entry struct {
 	registration Registration
 	snapshot     tool.ToolInfo
+	wrapper      *managedTool
 }
 
 // Freeze freezes the discovered tools into the registrations of one
@@ -116,8 +122,10 @@ func Freeze(sources []Source) (*Registry, error) {
 			Description: snapshot.Description,
 		}
 		registry.byName[snapshot.Name] = len(registry.entries)
-		registry.entries = append(registry.entries, entry{registration: registration, snapshot: snapshot})
 		wrapper := &managedTool{registration: registration, snapshot: snapshot, slot: registry.slot}
+		registry.entries = append(registry.entries, entry{
+			registration: registration, snapshot: snapshot, wrapper: wrapper,
+		})
 		if err := registry.tools.Register(wrapper); err != nil {
 			return nil, fmt.Errorf("fileversion/host: register the tool %q: %w", snapshot.Name, err)
 		}
@@ -134,15 +142,42 @@ func (r *Registry) Registrations() []Registration {
 	return out
 }
 
-// ToolRegistry returns the kernel tool registry built from the frozen
-// registrations. Every entry is the managed wrapper of a registration,
-// so an execution runs under the registration's policy.
+// Agent builds the managed agent over the frozen registrations.
 //
-// The registry must not be changed after the freeze: a tool replaced
-// under a name would run under the policy of the registration it
+// The kernel tool registry of the frozen set stays inside the host: a
+// caller that held it could replace a tool under a name, and the
+// replacement would run under the policy of the registration it
 // replaced (R13).
-func (r *Registry) ToolRegistry() *tool.Registry {
-	return r.tools
+func (r *Registry) Agent(provider llm.Provider, options ...agent.Option) *agent.Agent {
+	return agent.New(provider, r.tools, options...)
+}
+
+// Execution returns the managed execution wrapper of a frozen
+// registration: the handle the kernel runs, which injects the
+// operation into the context of the tool. It is the handle of the
+// frozen run, not a lookup in a mutable registry.
+func (r *Registry) Execution(name string) (tool.Tool, bool) {
+	index, ok := r.byName[name]
+	if !ok {
+		return nil, false
+	}
+	return r.entries[index].wrapper, true
+}
+
+// bound reports whether the kernel tool registry still holds the
+// wrapper of the frozen registration of the name.
+//
+// The kernel resolves the handle it executes from that registry, so a
+// tool replaced under a name after the freeze would run under the
+// policy of the registration it replaced. The gate refuses such a call
+// instead of admitting it (R13).
+func (r *Registry) bound(name string) bool {
+	index, ok := r.byName[name]
+	if !ok {
+		return false
+	}
+	registered, found := r.tools.Get(name)
+	return found && registered == tool.Tool(r.entries[index].wrapper)
 }
 
 // Lookup returns the frozen registration of a tool name.
