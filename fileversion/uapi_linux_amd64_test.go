@@ -12,12 +12,16 @@ import (
 // against it, so a number that drifts fails the test.
 var kernelSyscallNumbers = map[string]uintptr{
 	"clone":             56,
+	"ptrace":            101,
+	"statfs":            137,
 	"pivot_root":        155,
 	"prctl":             157,
 	"mount":             165,
 	"umount2":           166,
 	"seccomp":           317,
 	"pidfd_send_signal": 424,
+	"io_uring_setup":    425,
+	"copy_file_range":   326,
 	"pidfd_open":        434,
 	"close_range":       436,
 	"openat2":           437,
@@ -26,12 +30,16 @@ var kernelSyscallNumbers = map[string]uintptr{
 func TestUAPIConstantsMatchKernelTable(t *testing.T) {
 	declared := map[string]uintptr{
 		"clone":             syscallClone,
+		"ptrace":            syscallPtrace,
+		"statfs":            syscallStatfs,
 		"pivot_root":        syscallPivotRoot,
 		"prctl":             syscallPrctl,
 		"mount":             syscallMount,
 		"umount2":           syscallUmount2,
 		"seccomp":           syscallSeccomp,
 		"pidfd_send_signal": syscallPidfdSendSignal,
+		"io_uring_setup":    syscallIOUringSetup,
+		"copy_file_range":   syscallCopyFileRange,
 		"pidfd_open":        syscallPidfdOpen,
 		"close_range":       syscallCloseRange,
 		"openat2":           syscallOpenat2,

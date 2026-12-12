@@ -117,6 +117,15 @@ const (
 	// ReasonWritableNotEstablished marks the writable profile that this
 	// build does not establish.
 	ReasonWritableNotEstablished = "WritableNotEstablished"
+
+	// ReasonNoBoundedSlot marks a machine without the bounded
+	// persistent slot a writable stage needs.
+	ReasonNoBoundedSlot = "NoBoundedSlot"
+
+	// ReasonObserverUnavailable marks a machine whose syscall observer
+	// cannot be established, so the logical byte cap has nothing to
+	// enforce it.
+	ReasonObserverUnavailable = "ObserverUnavailable"
 )
 
 // The probe's steps. Step 1 checks the machine and the request; steps 2
@@ -239,6 +248,14 @@ type Config struct {
 	// (R23). A path that does not exist yet is not visible to anything
 	// and is skipped.
 	VisiblePaths []string
+
+	// StageSlot is the absolute path of the bounded persistent slot the
+	// writable copy of the workspace lives on. The host prepares it: a
+	// dedicated filesystem of at most a gibibyte with a bounded number
+	// of inodes, outside the workspace and the repository. An empty
+	// path means the host offers no writable stage, and the probe
+	// answers with the no-bounded-slot reason.
+	StageSlot string
 }
 
 // StageScope is the admission scope of one staging area: the operation,

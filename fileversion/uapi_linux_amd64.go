@@ -23,12 +23,16 @@ import (
 // purpose: one table can then be checked against the kernel's.
 const (
 	syscallClone           = 56
+	syscallPtrace          = 101
+	syscallStatfs          = 137
 	syscallPivotRoot       = 155
 	syscallPrctl           = 157
 	syscallMount           = 165
 	syscallUmount2         = 166
 	syscallSeccomp         = 317
 	syscallPidfdSendSignal = 424
+	syscallIOUringSetup    = 425
+	syscallCopyFileRange   = 326
 	syscallPidfdOpen       = 434
 	syscallCloseRange      = 436
 	syscallOpenat2         = 437
@@ -39,6 +43,24 @@ type openHow struct {
 	Flags   uint64
 	Mode    uint64
 	Resolve uint64
+}
+
+// statfsResult is the kernel's struct statfs. The frozen syscall
+// package hides the filesystem id behind an unexported field, so the
+// kernel's own layout is declared here.
+type statfsResult struct {
+	Type    int64
+	Bsize   int64
+	Blocks  uint64
+	Bfree   uint64
+	Bavail  uint64
+	Files   uint64
+	Ffree   uint64
+	Fsid    [2]int32
+	Namelen int64
+	Frsize  int64
+	Flags   int64
+	Spare   [4]int64
 }
 
 // sockFilter is the kernel's struct sock_filter, one instruction of a
@@ -146,6 +168,23 @@ const (
 	pidfdSignalThreadGroup  = 1 << 1
 	pidfdSignalProcessGroup = 1 << 2
 )
+
+// sysStatfs reads the statistics of the filesystem a path lives on.
+func sysStatfs(path string) (statfsResult, error) {
+	pathPtr, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return statfsResult{}, err
+	}
+	var result statfsResult
+	_, _, errno := syscall.Syscall(syscallStatfs,
+		uintptr(unsafe.Pointer(pathPtr)),
+		uintptr(unsafe.Pointer(&result)),
+		0)
+	if errno != 0 {
+		return statfsResult{}, errno
+	}
+	return result, nil
+}
 
 // sysPivotRoot makes newRoot the root of the mount namespace and moves
 // the old root to putOld.

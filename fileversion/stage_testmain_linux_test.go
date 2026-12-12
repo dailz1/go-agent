@@ -22,6 +22,10 @@ const stagePayloadArgument = "--fileversion-stage-payload"
 // that installed the profile.
 const stageYieldArgument = "--fileversion-stage-yield"
 
+// stageHelperArgument is the argument that tells a re-executed test
+// binary that it runs as the helper the observer watches.
+const stageHelperArgument = "--fileversion-observer-helper"
+
 // TestMain dispatches the two roles the test binary can take. The
 // wrapper role is the host's early startup inside the namespaces; the
 // payload role is the command itself, which the wrapper execs as the
@@ -29,6 +33,9 @@ const stageYieldArgument = "--fileversion-stage-yield"
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == stagePayloadArgument {
 		os.Exit(runStagePayload())
+	}
+	if len(os.Args) > 1 && os.Args[1] == stageHelperArgument {
+		os.Exit(runObserverHelper(os.Args[2:]))
 	}
 	if os.Getenv(EnvRoleMarker) == string(RoleWrapper) {
 		for _, argument := range os.Args {

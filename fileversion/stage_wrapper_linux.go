@@ -161,6 +161,9 @@ func ServeWrapperRole() error {
 	if err := applyStageIdentity(); err != nil {
 		return err
 	}
+	if err := applyStageLimits(); err != nil {
+		return err
+	}
 	if err := stageVerifyProfile(request.ProfileDigest); err != nil {
 		return err
 	}

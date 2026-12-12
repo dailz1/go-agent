@@ -13,7 +13,7 @@ import (
 // The version of the confined syscall profile. It changes whenever the
 // allowed set changes, so a recorded profile digest names the exact set
 // a run was held to.
-const stageSeccompVersion = 1
+const stageSeccompVersion = 2
 
 // The kernel interfaces of the seccomp filter that the frozen syscall
 // package does not carry.
@@ -94,6 +94,7 @@ func stageSeccompProgram() []sockFilter {
 	prlimitBlock := builder.newLabel()
 	openBlock := builder.newLabel()
 	openatBlock := builder.newLabel()
+	growthBlock := builder.newLabel()
 	chain := builder.newLabel()
 
 	builder.emit(bpfLDWAbs, seccompOffsetArch)
@@ -133,7 +134,10 @@ func stageSeccompProgram() []sockFilter {
 	builder.mark(openatBlock)
 	builder.openRule(seccompOffsetArg2)
 	builder.mark(chain)
+	builder.jumpSet(stageForbiddenGrowthCalls, growthBlock)
 	builder.allowList()
+	builder.mark(growthBlock)
+	builder.emit(bpfRetK, seccompRetErrno|uint32(syscall.EPERM))
 	return builder.resolve()
 }
 
@@ -327,6 +331,16 @@ func (b *bpfBuilder) jumpBoth(code uint16, k uint32, equal, notEqual int) {
 // lastLabel returns the label of the last one that was made.
 func (b *bpfBuilder) lastLabel() int {
 	return len(b.labels) - 1
+}
+
+// jumpSet appends a conditional jump to a label for every number of a
+// set. The chain ends in the label that follows it.
+func (b *bpfBuilder) jumpSet(numbers []uint32, target int) {
+	for _, number := range numbers {
+		next := b.newLabel()
+		b.jumpBoth(bpfJmpJEQ, number, target, next)
+		b.mark(next)
+	}
 }
 
 // resolve fills the jumps that point at a label.

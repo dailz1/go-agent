@@ -79,10 +79,20 @@ func (s *Stager) Probe(ctx context.Context, req Requirements) Capability {
 	report(s.probeCoreHandler())
 	report(probeRequest(req))
 
+	// The writable profile needs two things this build can measure: a
+	// bounded persistent slot and a working syscall observer. Without
+	// the observer the logical byte cap has nothing to enforce it, so
+	// there is no writable profile without it (R36). Their absence is
+	// reported, but it does not block the read-only profile.
+	if _, reasons := s.probeWritableProfile(); len(reasons) > 0 {
+		capability.Reasons = append(capability.Reasons, reasons...)
+	}
+
 	// The writable profile is not established in this build: the
-	// bounded slot and the syscall observer arrive with the later
-	// staging tasks. The reason is always reported, because it is what
-	// keeps the offered mode from being read as the writable one.
+	// confinement measurement of the later steps arrives with the
+	// staging task that completes the probe. The reason is always
+	// reported, because it is what keeps the offered mode from being
+	// read as the writable one.
 	writable := Reason{
 		Code:   ReasonWritableNotEstablished,
 		Step:   ProbeStepWritable,
