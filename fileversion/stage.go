@@ -123,6 +123,39 @@ const (
 	// cannot be established, so the logical byte cap has nothing to
 	// enforce it.
 	ReasonObserverUnavailable = "ObserverUnavailable"
+
+	// ReasonIsolationUnproven marks a machine where the confinement
+	// itself could not be measured: the re-exec, the mappings, the
+	// private mounts, the pivot, the descriptor closure, the credential
+	// drop or the syscall profile did not hold.
+	ReasonIsolationUnproven = "IsolationUnproven"
+
+	// ReasonUserNSDenied marks a user namespace the kernel refused.
+	ReasonUserNSDenied = "UserNSDenied"
+
+	// ReasonIDMapDenied marks an identity mapping the kernel refused.
+	ReasonIDMapDenied = "IDMapDenied"
+
+	// ReasonMountDenied marks a mount the kernel refused.
+	ReasonMountDenied = "MountDenied"
+
+	// ReasonPivotDenied marks a pivot the kernel refused.
+	ReasonPivotDenied = "PivotDenied"
+
+	// ReasonProfileDenied marks a syscall profile the kernel refused.
+	ReasonProfileDenied = "ProfileDenied"
+
+	// ReasonStopUnprovable marks a machine where the writers of a run
+	// cannot be proven stopped.
+	ReasonStopUnprovable = "StopUnprovable"
+
+	// ReasonUncontrolledLiveWriter marks a machine with a writer the
+	// exclusion cannot reach.
+	ReasonUncontrolledLiveWriter = "UncontrolledLiveWriter"
+
+	// ReasonRepositorySyncUnverified marks a repository whose durable
+	// state could not be verified.
+	ReasonRepositorySyncUnverified = "RepositorySyncUnverified"
 )
 
 // The probe's steps. Step 1 checks the machine and the request; steps 2
@@ -134,6 +167,12 @@ const (
 	// crash-handler policy and the requested network and remote
 	// behavior.
 	ProbeStepPreconditions = 1
+
+	// ProbeStepIsolation covers the measurement of the confinement
+	// itself: the re-exec, the mappings, the private mounts, the pivot,
+	// the descriptor closure, the credential drop and the syscall
+	// profile.
+	ProbeStepIsolation = 2
 
 	// ProbeStepWritable covers the writable profile's measurement.
 	ProbeStepWritable = 3
@@ -253,6 +292,31 @@ type Config struct {
 	// path means the host offers no writable stage, and the probe
 	// answers with the no-bounded-slot reason.
 	StageSlot string
+
+	// ControlDir is the directory the durable records of the operation
+	// live in: the arming, the receipt of the wait and the seal. The
+	// host prepares it. An empty path means the records live in a
+	// private directory of their own, and a writable stage keeps them
+	// next to the slot.
+	ControlDir string
+
+	// HostArgs are the arguments the host program is re-executed with
+	// inside the namespaces.
+	HostArgs []string
+
+	// Runtime names the approved files a command may run against. The
+	// synthetic root carries no host filesystem, so a command that is
+	// not in this list cannot run at all.
+	Runtime RuntimeManifest
+
+	// ProbeCommand is the command the capability probe measures the
+	// confinement with. It has to be a program of the runtime manifest.
+	ProbeCommand Command
+
+	// Workspace is the repository the pre-image and the candidate
+	// objects come from and go to. A stage without one can neither
+	// materialize a pre-image nor pin a candidate.
+	Workspace *Workspace
 }
 
 // StageScope is the admission scope of one staging area: the operation,
@@ -392,6 +456,11 @@ var (
 	// ErrStageFenced is returned when a staging area is asked to launch
 	// after its stop was proven or its proof was asked for.
 	ErrStageFenced = errors.New("fileversion: staging area is fenced against new launches")
+
+	// ErrNoNetChange is returned when the sealed stage holds no change
+	// of the pre-image. There is no plan to import, and that is not a
+	// failure of the run.
+	ErrNoNetChange = errors.New("fileversion: the stage holds no net change")
 )
 
 // ConfinementError reports that the confinement a request needs cannot be
@@ -449,9 +518,27 @@ type Stage struct {
 	mode  Mode
 	cfg   Config
 
+	// preimage is the pinned pre-image the stage materialized.
+	preimage Preimage
+
+	// tree is the directory the copy lives in.
+	tree string
+
+	// control is the directory the durable records of the operation live
+	// in.
+	control string
+
+	// repo is the repository the objects come from and go to.
+	repo *Workspace
+
+	// launchID names the launch of the operation. It is empty until the
+	// command is admitted.
+	launchID string
+
 	mu       sync.Mutex
 	admitted bool
 	fenced   bool
+	launcher stageLauncherHandle
 }
 
 // Scope returns the scope the stage serves.

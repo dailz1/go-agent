@@ -16,6 +16,10 @@ import (
 	"fmt"
 )
 
+// stageLauncherHandle holds the handle on the trusted launcher of the
+// operation. A platform without a launcher has none.
+type stageLauncherHandle struct{}
+
 // Probe reports the strongest mode this executable, service identity,
 // target and requested tool can reach on this machine.
 func (s *Stager) Probe(ctx context.Context, req Requirements) Capability {

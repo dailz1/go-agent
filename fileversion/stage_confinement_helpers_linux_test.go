@@ -56,6 +56,11 @@ func stageProbeCapability(t *testing.T, root string) Capability {
 		ServiceUID: os.Getuid(),
 		ServiceGID: os.Getgid(),
 		Root:       root,
+		Runtime:    stageRuntimeFor(t, executable),
+		ProbeCommand: Command{
+			Path: "/payload/stage.test",
+			Args: []string{"/payload/stage.test", stageMeasureArgument},
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewStager: %v", err)

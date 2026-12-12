@@ -75,7 +75,7 @@ func TestProbeIdentityByReachability(t *testing.T) {
 }
 
 func TestProbeOffersReadOnlyWhenNothingBlocks(t *testing.T) {
-	stager, scope := testStaging(t)
+	stager, scope := testMeasuredStaging(t)
 	capability := stager.Probe(context.Background(), Requirements{Tool: "test", Target: scope.Root})
 	if capability.Mode == ModeNeither {
 		for _, reason := range capability.Reasons {
@@ -164,21 +164,29 @@ func TestStageNeverDowngradesAWritableRequest(t *testing.T) {
 
 func TestStageAdmitsOneCommandAndFencesAfterTheStop(t *testing.T) {
 	_, scope := testStaging(t)
-	stage := &Stage{scope: scope, mode: ModeReadOnly}
+	manifest, err := NewRuntimeManifest([]RuntimeFile{{Source: "/bin/sh", Target: "/bin/sh", Mode: 0o755}})
+	if err != nil {
+		t.Fatalf("the runtime manifest cannot be built: %v", err)
+	}
+	stage := &Stage{scope: scope, mode: ModeReadOnly, control: t.TempDir(),
+		cfg: Config{Runtime: manifest}}
 	command := Command{Path: "/bin/sh", Args: []string{"sh"}}
-	if _, err := stage.Run(context.Background(), command); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("Run returned %v, want ErrUnsupported", err)
+	if _, err := stage.Run(context.Background(), Command{Path: "/bin/other", Args: []string{"other"}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Run admitted a command outside the runtime manifest: %v", err)
+	}
+	if _, err := stage.Run(context.Background(), command); err == nil {
+		t.Fatal("the run of a stage without a launcher was answered")
 	}
 	if _, err := stage.Run(context.Background(), command); !errors.Is(err, ErrAlreadyAdmitted) {
 		t.Fatalf("the second Run returned %v, want ErrAlreadyAdmitted", err)
 	}
-	if _, err := stage.ProveStopped(context.Background()); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("ProveStopped returned %v, want ErrUnsupported", err)
+	if _, err := stage.ProveStopped(context.Background()); !errors.Is(err, ErrStopPending) {
+		t.Fatalf("ProveStopped returned %v, want ErrStopPending", err)
 	}
 	if !stage.Fenced() {
 		t.Fatal("the stage is not fenced after the stop was asked for")
 	}
-	if _, err := stage.Run(context.Background(), Command{Path: "/bin/sh", Args: []string{"sh"}}); !errors.Is(err, ErrStageFenced) {
+	if _, err := stage.Run(context.Background(), command); !errors.Is(err, ErrStageFenced) {
 		t.Fatalf("a fenced stage admitted a command: %v", err)
 	}
 }
@@ -217,7 +225,7 @@ func TestStageChecksTheProofsBeforeItActs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewOperationStop: %v", err)
 	}
-	if err := stage.Cleanup(context.Background(), stop, disposition); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("Cleanup returned %v, want ErrUnsupported", err)
+	if err := stage.Cleanup(context.Background(), stop, disposition); err != nil {
+		t.Fatalf("Cleanup returned %v, want no error", err)
 	}
 }

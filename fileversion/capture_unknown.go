@@ -172,6 +172,12 @@ func (w *Workspace) syncWritePlan(ctx context.Context, handle CaptureHandle, sea
 	if err != nil {
 		return err
 	}
+	// The candidates of the plan are published with this record, so they
+	// are rooted before the first live write and cannot be swept away
+	// between the seal and the write.
+	for hash, object := range plan.staged {
+		staged[hash] = object
+	}
 	blockerTree := ""
 	if len(blocked) > 0 {
 		leaves := map[string]any{}

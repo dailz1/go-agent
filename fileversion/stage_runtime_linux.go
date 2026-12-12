@@ -13,35 +13,6 @@ import (
 	"syscall"
 )
 
-// RuntimeFile is one approved file the staging area copies into its
-// synthetic root: the shell, the executables, the interpreters and the
-// libraries a command needs. The host filesystem is never bound into the
-// stage, so a command only sees what this list names.
-type RuntimeFile struct {
-	// Source is the absolute path of the file on the host.
-	Source string `json:"source"`
-
-	// Target is the absolute path the file takes inside the synthetic
-	// root.
-	Target string `json:"target"`
-
-	// Mode is the permission bits the copy carries. A file with an
-	// execute bit is an approved command; the others are libraries.
-	Mode uint32 `json:"mode"`
-
-	// Digest is the hex sha256 of the source content, taken when the
-	// manifest is built.
-	Digest string `json:"digest"`
-}
-
-// RuntimeManifest is the verified list of files one command may run
-// against. Every digest is taken when the manifest is built and checked
-// again before the wrapper copies anything, so a file that changed in
-// between is refused instead of copied.
-type RuntimeManifest struct {
-	Files []RuntimeFile `json:"files"`
-}
-
 // NewRuntimeManifest builds a manifest from the approved files. The
 // digest of every file is taken here, so the wrapper can prove later
 // that it copied the bytes that were approved.

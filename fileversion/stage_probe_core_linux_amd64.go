@@ -25,6 +25,23 @@ func (s *Stager) probePathConflicts(req Requirements) []Reason {
 			Detail: fmt.Sprintf("the registered root %s collides with a reserved runtime path", root),
 		})
 	}
+	// The synthetic root builds the workspace path inside itself, and it
+	// mounts its own temporary area and its own runtime files over the
+	// reserved paths. A root inside one of them would end up under the
+	// temporary area or under a library, and the copy would be shadowed.
+	for reserved := range reservedRuntimePaths {
+		if reserved == "/" {
+			continue
+		}
+		if withinRoot(root, reserved) {
+			reasons = append(reasons, Reason{
+				Code:   ReasonPathConflict,
+				Step:   ProbeStepPreconditions,
+				Detail: fmt.Sprintf("the registered root %s lies inside the reserved runtime path %s", root, reserved),
+			})
+			break
+		}
+	}
 	if req.Target != "" {
 		target, err := filepath.Abs(req.Target)
 		if err == nil && !withinRoot(target, root) {

@@ -16,10 +16,21 @@ type Preimage struct {
 	root      string
 	head      NodeID
 	tree      string
+	links     string
 }
 
 // NewPreimage binds a pre-image to a scope.
 func NewPreimage(scope StageScope, head NodeID, tree string) (Preimage, error) {
+	return NewPreimageWithLinks(scope, head, tree, "")
+}
+
+// NewPreimageWithLinks binds a pre-image with its link sidecar to a scope.
+//
+// The ordinary file manifest does not store the targets of the symbolic
+// links, so they are kept in a sidecar of their own. A pre-image without
+// a sidecar holds no link, and a sidecar that names no object is refused
+// when the copy is made.
+func NewPreimageWithLinks(scope StageScope, head NodeID, tree, links string) (Preimage, error) {
 	if err := scope.Validate(); err != nil {
 		return Preimage{}, err
 	}
@@ -32,8 +43,13 @@ func NewPreimage(scope StageScope, head NodeID, tree string) (Preimage, error) {
 		root:      scope.Root,
 		head:      head,
 		tree:      tree,
+		links:     links,
 	}, nil
 }
+
+// Links returns the name of the object that holds the links of the
+// pre-image. It is empty when the pre-image holds none.
+func (p Preimage) Links() string { return p.links }
 
 // Validate checks the pre-image against the scope it must belong to. The
 // zero pre-image is refused.
@@ -69,6 +85,11 @@ type Plan struct {
 	generation uint64
 	rows       []PlanRow
 	digest     string
+	// staged holds the candidate objects of the rows. They are staged,
+	// not published: they become visible together with the record that
+	// pins the plan, so the bytes the plan promises cannot be swept away
+	// between the seal and the first live write.
+	staged map[Hash]stagedObject
 }
 
 // NewPlan pins the rows of a net change to a scope. The digest is

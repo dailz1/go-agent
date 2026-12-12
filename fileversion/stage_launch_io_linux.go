@@ -113,6 +113,7 @@ func (l *stageLauncher) verifyMounts() error {
 	return verifyStageMounts(l.command.Process.Pid, stageRequest{
 		Workspace: l.request.Workspace,
 		SlotTree:  l.request.SlotTree,
+		ReadOnly:  l.request.ReadOnly,
 	})
 }
 
