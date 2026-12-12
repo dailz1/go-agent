@@ -21,8 +21,15 @@ func (s *Store) inventory() (map[Hash]int64, int64, error) {
 }
 
 // Usage counts canonical object files, including uncollected garbage, at the
-// confirmed log tail. Live bytes are cached until the node graph changes.
-// Private staging files do not count toward admission.
+// confirmed log tail. Private staging files do not count toward admission.
+//
+// Total is the sum of the known-object table, Live is the reachable bytes of
+// the most recent mark, Reclaimable is their difference and Quota is the
+// configured limit. The report reads that cache: the mark is taken when the
+// store opens and when a sweep runs, a deletion or a commit that changes the
+// graph invalidates the cached figure, and the next report re-derives it from
+// the current projection. Reclaimable counts the bytes a sweep would free,
+// not free disk space.
 func (s *Store) Usage(ctx context.Context) (Usage, error) {
 	var u Usage
 	err := s.withProject(ctx, func() error {
