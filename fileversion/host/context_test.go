@@ -10,11 +10,13 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/dailz1/go-agent/agent"
+	"github.com/dailz1/go-agent/tool"
 )
 
 // shortAlphabet is the alphabet the environment line is written in.
@@ -204,6 +206,64 @@ func TestSwitchGuardStickyUntilNewLogicalRound(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("the pure conversation call of the switched reply was refused: %v", err)
 	}
+}
+
+// TestSwitchLineAsksTheOwnerAndArmsTheGuard checks the switch of the
+// reply in flight.
+//
+// The owner is asked first and the switch only runs when the owner
+// agrees. The guard is armed only after the switch committed: a refused
+// owner never reaches the version layer and never arms the guard.
+func TestSwitchLineAsksTheOwnerAndArmsTheGuard(t *testing.T) {
+	t.Run("the owner agrees and the committed switch arms the guard", func(t *testing.T) {
+		f := newHookFixture(t)
+		run := f.startRun(t, t.Context())
+		if _, err := run.Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		committed := false
+		generation, err := run.SwitchLine(t.Context(), 0, "the switch of the reply",
+			func(context.Context) (uint64, error) {
+				committed = true
+				return 2, nil
+			})
+		if err != nil {
+			t.Fatalf("SwitchLine: %v", err)
+		}
+		if !committed {
+			t.Fatal("the agreed switch never reached the version layer")
+		}
+		if generation != 2 {
+			t.Fatalf("the switch reported the generation %d, want 2", generation)
+		}
+		if !run.Switched() {
+			t.Fatal("the committed switch did not arm the guard")
+		}
+	})
+
+	t.Run("the owner refuses and nothing is switched", func(t *testing.T) {
+		f := newHookFixture(t)
+		f.session.approval = func(tool.ToolInfo, json.RawMessage) bool { return false }
+		run := f.startRun(t, t.Context())
+		if _, err := run.Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		committed := false
+		_, err := run.SwitchLine(t.Context(), 0, "the switch of the reply",
+			func(context.Context) (uint64, error) {
+				committed = true
+				return 2, nil
+			})
+		if !errors.Is(err, ErrGrantMissing) {
+			t.Fatalf("the refused switch returned %v, want ErrGrantMissing", err)
+		}
+		if committed {
+			t.Fatal("the refused switch reached the version layer")
+		}
+		if run.Switched() {
+			t.Fatal("the refused switch armed the guard")
+		}
+	})
 }
 
 // TestSwitchedFlagVisibleBeforeNextDispatch checks that the flag of a
