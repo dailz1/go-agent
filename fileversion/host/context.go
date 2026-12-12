@@ -236,12 +236,15 @@ func (r *Run) environmentIdentity(ctx context.Context) (fileversion.ShortIdentit
 //
 // The guard has three parts. The run holds a request and the call
 // belongs to its logical round: a call of a round without a request and
-// a call of another round are refused. The reply in flight has not
-// switched lines: the switched reply no longer describes the workspace
-// the call would read or write. And the copy is still at the generation
-// the round works on: the comparison against the committed generation
-// enforces the guard on its own, so a switch the local bookkeeping
-// missed is still refused.
+// a call of another round are refused. And the call belongs to a
+// registration of the frozen set.
+//
+// The switch of the reply is enforced where the policy of the call is
+// known: a call that touches the workspace is refused once the reply
+// switched lines, and a call that touches no path of it is pure
+// conversation and continues after the round-start gate. The comparison
+// against the committed generation enforces the switch on its own, so a
+// switch the local bookkeeping missed is still refused.
 //
 // The attempt is not checked here. The grant of the call carries it, and
 // the grant is checked against the binding the last direct request
@@ -255,6 +258,17 @@ func (r *Run) guardRound(ctx context.Context, call agent.ToolHookCall) error {
 	if call.Round != r.rounds.roundNow() {
 		return fmt.Errorf("fileversion/host: the call %q belongs to the round %d, the run is in the round %d: %w",
 			call.CallID, call.Round, r.rounds.roundNow(), ErrRoundMismatch)
+	}
+	registration, known := r.gate.registry.Lookup(call.Name)
+	if !known {
+		// The gate refuses a call of a tool the frozen set does not
+		// know, and it does it with the reason of the frozen set.
+		return nil
+	}
+	if registration.Policy.AllowsAfterSwitch() {
+		// The call touches no path of the workspace: it is pure
+		// conversation and it continues after the round-start gate.
+		return nil
 	}
 	if state == RoundSwitched {
 		return fmt.Errorf("fileversion/host: the call %q belongs to a reply that switched lines: %w",

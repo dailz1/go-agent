@@ -120,13 +120,11 @@ func TestFinalAttemptAndAllOrErrorShortEnvironment(t *testing.T) {
 //
 // The read, the write and another switch of that reply are refused, and a
 // retry of the same round does not reopen the round. Only a new logical
-// round that built its own environment reopens the workspace.
+// round that built its own environment reopens the workspace, and a call
+// that touches no path of it continues after the round-start gate.
 func TestSwitchGuardStickyUntilNewLogicalRound(t *testing.T) {
-	f := newRunFixture(t)
-	run, err := f.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-guard"})
-	if err != nil {
-		t.Fatalf("NewRun: %v", err)
-	}
+	f := newHookFixture(t)
+	run := f.startRun(t, t.Context())
 	request := agent.RoundContextRequest{Round: 0, ThreadID: "th-1", Attempt: 1}
 	run.noteRound(request)
 	if _, err := run.RoundContext(t.Context(), request); err != nil {
@@ -187,6 +185,25 @@ func TestSwitchGuardStickyUntilNewLogicalRound(t *testing.T) {
 	if run.rounds.builtRound != 1 {
 		t.Fatalf("the new round built the environment of the round %d, want 1", run.rounds.builtRound)
 	}
+
+	// A call that touches no path of the workspace is pure conversation
+	// and it continues after the round-start gate.
+	pure := newApprovalFixture(t, noWorkspacePolicy(), false)
+	pureRun, err := pure.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-guard-2"})
+	if err != nil {
+		t.Fatalf("NewRun: %v", err)
+	}
+	pureRequest := agent.RoundContextRequest{Round: 0, ThreadID: "th-1", Attempt: 1}
+	pureRun.noteRound(pureRequest)
+	if _, err := pureRun.RoundContext(t.Context(), pureRequest); err != nil {
+		t.Fatalf("RoundContext: %v", err)
+	}
+	pureRun.MarkSwitched(0)
+	if err := pureRun.guardRound(t.Context(), agent.ToolHookCall{
+		Phase: agent.ToolHookPre, ThreadID: "th-1", Round: 0, CallID: "call-1", Name: "writer",
+	}); err != nil {
+		t.Fatalf("the pure conversation call of the switched reply was refused: %v", err)
+	}
 }
 
 // TestSwitchedFlagVisibleBeforeNextDispatch checks that the flag of a
@@ -195,11 +212,8 @@ func TestSwitchGuardStickyUntilNewLogicalRound(t *testing.T) {
 // The switched reply no longer describes the workspace, so the next read
 // and the next write of that reply have to see the flag at once.
 func TestSwitchedFlagVisibleBeforeNextDispatch(t *testing.T) {
-	f := newRunFixture(t)
-	run, err := f.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-flag"})
-	if err != nil {
-		t.Fatalf("NewRun: %v", err)
-	}
+	f := newHookFixture(t)
+	run := f.startRun(t, t.Context())
 	request := agent.RoundContextRequest{Round: 0, ThreadID: "th-1", Attempt: 1}
 	run.noteRound(request)
 	if _, err := run.RoundContext(t.Context(), request); err != nil {
