@@ -3,6 +3,7 @@ package fileversion
 import (
 	"context"
 	"fmt"
+	"slices"
 )
 
 // The checks of the capture lane.
@@ -46,9 +47,62 @@ func (w *Workspace) checkCapture(ctx context.Context, req CaptureRequest, target
 	if err := checkCaptureGrant(req); err != nil {
 		return err
 	}
+	if err := checkCapturePlan(req); err != nil {
+		return err
+	}
 	return w.withProject(ctx, func(idx *index) error {
 		return w.checkCaptureLedger(idx, req)
 	})
+}
+
+// checkCapturePlan compares the request with the approved plan.
+//
+// The rows are recomputed into the digest the grant carries: a plan that
+// is not the sealed one, or that does not hold the rows it announces, is
+// refused before a byte is read.
+func checkCapturePlan(req CaptureRequest) error {
+	if req.UnknownSet {
+		return nil
+	}
+	if digest := planPartDigest(req.Rows); digest != req.Plan.Digest {
+		return fmt.Errorf("fileversion: the plan rows are not the sealed plan: %w", ErrApprovalStale)
+	}
+	if uint64(len(req.Rows)) != req.Plan.RowCount {
+		return fmt.Errorf("fileversion: the plan announces %d rows, the request carries %d: %w",
+			req.Plan.RowCount, len(req.Rows), ErrApprovalStale)
+	}
+	return nil
+}
+
+// captureApprovedPaths returns the paths the approved rows name.
+//
+// The rows are the approved parameters of the call: the lane reads these
+// paths and the ancestors they need, and nothing else.
+func captureApprovedPaths(rows []PlanRow) ([]string, error) {
+	paths := make([]string, 0, len(rows))
+	for _, row := range rows {
+		paths = append(paths, row.Path)
+	}
+	paths, err := targetPaths(paths)
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(paths)
+	return paths, nil
+}
+
+// checkCaptureTargets compares the requested paths with the approved plan.
+//
+// A path the approved rows do not name is refused before anything is
+// read: the call may not touch a path the approval does not cover.
+func checkCaptureTargets(targets, approved []string) error {
+	for _, path := range targets {
+		if !slices.Contains(approved, path) {
+			return fmt.Errorf("fileversion: the path %q is not in the approved plan: %w",
+				path, ErrApprovalStale)
+		}
+	}
+	return nil
 }
 
 // checkCaptureGrant compares the grant with the call it was issued for.

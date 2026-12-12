@@ -30,6 +30,7 @@ func TestVerifiedKAndLaterManualJAreBothRecoverable(t *testing.T) {
 	f.grant.PlanOrScopeDigest = f.plan.Digest
 	request.Plan = f.plan
 	request.Grant = f.grant
+	request.Rows = f.rows
 	handle, err := f.workspace.Prepare(t.Context(), request)
 	requireOK(t, err)
 	receipt := f.write(t, 1, "a.txt", "K")

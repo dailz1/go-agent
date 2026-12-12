@@ -62,7 +62,8 @@ func (w *Workspace) prepareScan(ctx context.Context, req CaptureRequest) (Captur
 		DescriptionBy: req.DescriptionBy, DescriptionText: req.Description, Role: "preImage",
 	}
 	source := VersionRef{LineID: out.Line, NodeID: out.Node}
-	return w.admitCapture(ctx, req, nil, nil, image, baseRoot, out.Node, source)
+	return w.admitCapture(ctx, req, ScanRange{Kind: "scan", ScopeHash: req.Scope.Hash},
+		nil, image, baseRoot, out.Node, source)
 }
 
 // observeScan reads the live state of an unknown write set.

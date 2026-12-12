@@ -70,7 +70,8 @@ func TestChildOperationID(t *testing.T) {
 }
 
 // TestCheckAssignments pins that an out's assignment arrays carry the next
-// legal high-water values and nothing else.
+// legal high-water values and nothing else. A record that creates several
+// nodes in one frame holds the consecutive values above the high water.
 func TestCheckAssignments(t *testing.T) {
 	out := ProjectOpenOut{NewNodes: []NodeID{7}, NewLines: []LineID{}}
 	if err := CheckAssignments(out, 6, 3, 0, 0); err != nil {
@@ -79,8 +80,12 @@ func TestCheckAssignments(t *testing.T) {
 	if err := CheckAssignments(out, 5, 3, 0, 0); err == nil {
 		t.Error("assignment below the next high water was accepted")
 	}
-	tooMany := ProjectOpenOut{NewNodes: []NodeID{7, 8}}
-	if err := CheckAssignments(tooMany, 6, 3, 0, 0); err == nil {
-		t.Error("two assigned nodes were accepted")
+	consecutive := ProjectOpenOut{NewNodes: []NodeID{7, 8}}
+	if err := CheckAssignments(consecutive, 6, 3, 0, 0); err != nil {
+		t.Errorf("expected consecutive assignment accepted: %v", err)
+	}
+	gap := ProjectOpenOut{NewNodes: []NodeID{7, 9}}
+	if err := CheckAssignments(gap, 6, 3, 0, 0); err == nil {
+		t.Error("assignment with a gap was accepted")
 	}
 }

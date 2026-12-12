@@ -47,14 +47,21 @@ func (w *Workspace) Prepare(ctx context.Context, req CaptureRequest) (CaptureHan
 // keeps the differences from the committed base, so a manual change made
 // before the call survives the capture.
 func (w *Workspace) prepareTargets(ctx context.Context, req CaptureRequest) (CaptureHandle, error) {
-	targets, err := captureTargets(req.Targets)
+	requested, err := captureTargets(req.Targets)
 	if err != nil {
 		return CaptureHandle{}, err
 	}
-	if err := w.checkCapture(ctx, req, len(targets)); err != nil {
+	approved, err := captureApprovedPaths(req.Rows)
+	if err != nil {
 		return CaptureHandle{}, err
 	}
-	reads, err := w.ReadTargets(ctx, TargetRequest{Targets: targets, Base: req.Base, Copy: &req.Copy})
+	if err := checkCaptureTargets(requested, approved); err != nil {
+		return CaptureHandle{}, err
+	}
+	if err := w.checkCapture(ctx, req, len(approved)); err != nil {
+		return CaptureHandle{}, err
+	}
+	reads, err := w.ReadTargets(ctx, TargetRequest{Targets: approved, Base: req.Base, Copy: &req.Copy})
 	if err != nil {
 		return CaptureHandle{}, err
 	}
@@ -75,7 +82,9 @@ func (w *Workspace) prepareTargets(ctx context.Context, req CaptureRequest) (Cap
 		DescriptionBy: req.DescriptionBy, DescriptionText: req.Description,
 		Role: "preImage",
 	}
-	handle, err := w.admitCapture(ctx, req, targets, staged, image, baseRoot, req.Base.NodeID, req.Base)
+	handle, err := w.admitCapture(ctx, req, ScanRange{
+		Kind: "targets", PlanSeal: &req.Plan, ScopeHash: req.Scope.Hash, Targets: approved,
+	}, staged, image, baseRoot, req.Base.NodeID, req.Base)
 	if err != nil {
 		w.store.discardStaged(staged)
 		return CaptureHandle{}, err
@@ -89,7 +98,7 @@ func (w *Workspace) prepareTargets(ctx context.Context, req CaptureRequest) (Cap
 // The copy, the generation, the obligation and the expected line head are
 // checked again here. A head that already moved is refused: the caller
 // has to branch explicitly or rebind.
-func (w *Workspace) admitCapture(ctx context.Context, req CaptureRequest, targets []string,
+func (w *Workspace) admitCapture(ctx context.Context, req CaptureRequest, scope ScanRange,
 	staged map[Hash]stagedObject, image NodeImage, baseRoot Hash, head NodeID, source VersionRef) (CaptureHandle, error) {
 	var handle CaptureHandle
 	err := w.withProject(ctx, func(idx *index) error {
@@ -102,13 +111,11 @@ func (w *Workspace) admitCapture(ctx context.Context, req CaptureRequest, target
 			Obligation: req.Obligation,
 			Copy:       req.Copy,
 			Call:       req.Call,
-			Range: ScanRange{
-				Kind: "targets", PlanSeal: &req.Plan, ScopeHash: req.Scope.Hash,
-			},
-			Window:   window,
-			SourceV:  source,
-			Head:     head,
-			PreImage: image,
+			Range:      scope,
+			Window:     window,
+			SourceV:    source,
+			Head:       head,
+			PreImage:   image,
 			PreObservation: Observation{
 				BaseTree: baseRoot.String(), ResultTree: image.Tree,
 				ClassificationTree: image.Tree, Window: window,
@@ -129,7 +136,7 @@ func (w *Workspace) admitCapture(ctx context.Context, req CaptureRequest, target
 			PreImage: image, PreTree: image.Tree, BaseTree: baseRoot.String(),
 			Range:          ask.Range,
 			Window:         window,
-			Targets:        targets,
+			Targets:        scope.Targets,
 			ScopeHash:      req.Scope.Hash,
 			SpareLine:      out.SpareLine,
 			Limits:         req.Limits,

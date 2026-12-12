@@ -116,6 +116,25 @@ func boundedList(name string, length int) error {
 	return nil
 }
 
+// lastNodeHigh returns the high-water mark of the allocated node IDs.
+//
+// The node IDs are dense and start at one, so the last allocated one is
+// the next allocation minus one.
+func lastNodeHigh(next NodeID) uint64 {
+	if next == 0 {
+		return 0
+	}
+	return uint64(next) - 1
+}
+
+// lastLineHigh returns the high-water mark of the allocated line IDs.
+func lastLineHigh(next LineID) uint64 {
+	if next == 0 {
+		return 0
+	}
+	return uint64(next) - 1
+}
+
 // operationPlan is the validated effect of one typed record: the references
 // it declares and the change it applies to the projection.
 type operationPlan struct {
@@ -146,7 +165,7 @@ func planOperation[A RecordAsk, O RecordOut](
 		if !ok {
 			return operationPlan{}, fmt.Errorf("fileversion: %T is not a record result", out)
 		}
-		if err := CheckAssignments(result, uint64(idx.nextNode), uint64(idx.nextLine),
+		if err := CheckAssignments(result, lastNodeHigh(idx.nextNode), lastLineHigh(idx.nextLine),
 			idx.ext.nextCopyCode, idx.ext.nextRunNo); err != nil {
 			return operationPlan{}, err
 		}

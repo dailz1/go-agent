@@ -24,6 +24,7 @@ func (f *captureFixture) request() CaptureRequest {
 		Grant:      f.grant,
 		Base:       VersionRef{LineID: f.line, NodeID: f.node},
 		Targets:    []string{"a.txt"},
+		Rows:       f.rows,
 		Plan:       f.plan,
 		Limits:     CaptureLimits{MaxPaths: 8, MaxWrites: 8, MaxFileBytes: 1 << 20},
 		Stop: StopEvidence{

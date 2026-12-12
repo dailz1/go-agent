@@ -177,19 +177,3 @@ func captureMerge(base, over map[string]FileState) map[string]FileState {
 	}
 	return merged
 }
-
-// captureChanged lists the paths whose state differs between two images.
-func captureChanged(from, to map[string]FileState) []string {
-	paths := make([]string, 0)
-	for path, want := range to {
-		have, ok := from[path]
-		if !ok {
-			have = FileState{Type: fileTypeAbsent}
-		}
-		if !sameFileState(want, have) {
-			paths = append(paths, path)
-		}
-	}
-	slices.Sort(paths)
-	return paths
-}

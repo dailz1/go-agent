@@ -111,8 +111,10 @@ func captureKindCases() []kindCase {
 			}, &ConflictDecisionOut{AtUTCns: 18})
 		}},
 		{kind: "prepared", op: "op:prepare", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
-			return wrap(f.preparedAskWith(f.first.ID, f.treeFirst),
-				&PreparedOut{AtUTCns: 19, SpareLine: 900, Node: f.first.ID})
+			ask := f.preparedAskWith(f.first.ID, f.treeFirst)
+			// The pre-image is a tree the applied record installs later.
+			ask.PreImage = NodeImage{Kind: "new", Parent: f.second.ID, Tree: f.treeFirst}
+			return wrap(ask, &PreparedOut{AtUTCns: 19, SpareLine: 900})
 		}},
 		{kind: "plan_part", op: "op:plan-part", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			rows := f.planRows()
@@ -185,11 +187,14 @@ func captureKindCases() []kindCase {
 			}, &BackupLinePendingOut{AtUTCns: 25})
 		}},
 		{kind: "applied", op: "op:applied", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			// The chain the record installs: the pre-image and the tool
+			// node are new, the visible image reuses the tool node.
+			pre, tool := f.second.ID+1, f.second.ID+2
 			return wrap(&AppliedAsk{
 				Project: operationProject, Obligation: f.obligation, CaptureOp: "op:prepare",
-				Copy: f.copyState(), Head: f.second.ID, PreImage: f.first.ID,
-				ToolImage: NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst},
-				K:         f.first.ID,
+				Copy: f.copyState(), Head: f.second.ID, PreImage: pre,
+				ToolImage: NodeImage{Kind: "new", NodeID: tool, Tree: f.treeSecond},
+				K:         tool,
 				Observed: Observation{
 					BaseTree: f.treeFirst, ResultTree: f.treeSecond, ClassificationTree: f.treeFirst,
 					Window: ScanWindow{Attempt: 2, StartUTCns: 20, EndUTCns: 21, ElapsedNS: 1},
@@ -197,16 +202,16 @@ func captureKindCases() []kindCase {
 				ToolFactsTree:    f.treeSecond,
 				PostWindow:       ScanWindow{Attempt: 2, StartUTCns: 20, EndUTCns: 21, ElapsedNS: 1},
 				ExecutionOutcome: "completed", Route: "normal",
-				VisibleImage: NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst},
+				VisibleImage: NodeImage{Kind: "existing", NodeID: tool, Tree: f.treeSecond},
 				BindingEffect: &BindEffect{
 					Reason: "apply", CopyID: f.copyID,
 					NewR:          Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
 					NewGeneration: 1,
-					NewV:          VersionRef{LineID: f.second.Line, NodeID: f.first.ID},
+					NewV:          VersionRef{LineID: f.second.Line, NodeID: tool},
 					Thread:        f.thread(),
-					ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 1, AnchorNode: f.first.ID},
+					ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 1, AnchorNode: tool},
 				},
-			}, &AppliedOut{AtUTCns: 26, Node: f.first.ID, Line: f.second.Line, Generation: 1})
+			}, &AppliedOut{AtUTCns: 26, NewNodes: []NodeID{pre, tool}, Node: tool, Line: f.second.Line, Generation: 1})
 		}},
 	}
 }

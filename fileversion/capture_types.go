@@ -28,6 +28,10 @@ type CaptureRequest struct {
 	// Targets are the approved relative paths of a known-target call.
 	Targets []string
 
+	// Rows are the approved plan rows the grant covers. The lane reads
+	// the paths these rows name and refuses a path outside them.
+	Rows []PlanRow
+
 	// UnknownSet marks the lane of a call whose write set is unknown.
 	UnknownSet bool
 

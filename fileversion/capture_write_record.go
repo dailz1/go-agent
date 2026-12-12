@@ -172,7 +172,15 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 	if ask.Route == "backup" && (ask.SpareLine == nil || *ask.SpareLine == 0) {
 		return recordRefs{}, nil, fmt.Errorf("the backup route names no spare line")
 	}
-	if out.Node != 0 && !idx.alive(out.Node) {
+	var chain appliedChain
+	if ask.Route == "normal" {
+		built, err := idx.appliedChainOf(r, ask, out)
+		if err != nil {
+			return recordRefs{}, nil, err
+		}
+		chain = built
+	}
+	if out.Node != 0 && !idx.alive(out.Node) && !chain.installs(out.Node) {
 		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", out.Node)
 	}
 	if ask.BindingEffect != nil {
@@ -189,10 +197,23 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 	refs := recordRefs{
 		Nodes: compactNodes(ask.Head, ask.PreImage, ask.K, ask.ToolImage.NodeID,
 			ask.VisibleImage.NodeID, out.Node),
-		Objects: append(append(append(observationRoots(&ask.Observed), nodeImageRoots(&ask.VisibleImage)...),
-			observationRoots(ask.BoundaryObservation)...), rootHash(ask.ToolFactsTree)...),
+		Objects: append(append(append(append(observationRoots(&ask.Observed), nodeImageRoots(&ask.ToolImage)...),
+			nodeImageRoots(&ask.VisibleImage)...), observationRoots(ask.BoundaryObservation)...),
+			rootHash(ask.ToolFactsTree)...),
+	}
+	if prepared, ok := idx.preparedAskOf(ask.CaptureOp); ok {
+		refs.Objects = append(refs.Objects, rootHash(prepared.PreImage.Tree)...)
 	}
 	return refs, func() {
+		for _, node := range chain.nodes {
+			idx.nodes[node.id] = node.state
+		}
+		idx.nextNode += NodeID(len(chain.nodes))
+		if len(chain.nodes) > 0 {
+			line := idx.lines[chain.line]
+			line.Head = chain.head
+			idx.lines[chain.line] = line
+		}
 		if ask.BindingEffect != nil {
 			copyState, ok := idx.ext.copies[ask.BindingEffect.CopyID]
 			if ok {

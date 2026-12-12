@@ -3,6 +3,7 @@ package fileversion
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -104,18 +105,22 @@ func (w *Workspace) Post(ctx context.Context, req CapturePostRequest) (CaptureRe
 
 // observeCapture reads the live state the capture covers.
 //
-// A known-target call reads the recorded targets and nothing else. An
-// unknown write set reads the whole scope again: the second scan is a
-// live scan, never a diff against the staging area.
+// A known-target call reads the window the preparation recorded and
+// nothing else. An unknown write set reads the whole scope again: the
+// second scan is a live scan, never a diff against the staging area.
 func (w *Workspace) observeCapture(ctx context.Context, req CapturePostRequest) (map[string]FileState, ScanWindow, error) {
 	handle := req.Handle
 	window := captureWindow()
 	captureStep("postRead")
-	if handle.UnknownSet {
+	recorded, err := w.captureRecordedRange(ctx, handle)
+	if err != nil {
+		return nil, window, err
+	}
+	if recorded.Kind == "scan" {
 		return w.observeScan(ctx, req, window)
 	}
 	reads, err := w.ReadTargets(ctx, TargetRequest{
-		Targets: handle.Targets, Base: handle.Base, Copy: &handle.Copy,
+		Targets: recorded.Targets, Base: handle.Base, Copy: &handle.Copy,
 	})
 	if err != nil {
 		return nil, window, err
@@ -130,6 +135,49 @@ func (w *Workspace) observeCapture(ctx context.Context, req CapturePostRequest) 
 		states[read.Path] = FileState{Type: fileTypeRegular, Blob: &blob, Size: read.Size, Mode: read.Mode}
 	}
 	return states, window, nil
+}
+
+// captureRecordedRange returns the range the preparation recorded.
+//
+// The log is the source of truth: the read set of the Post is the window
+// the preparation pinned, not the one the handle carries. A handle that
+// names a path outside the window, or a scope that is not the recorded
+// one, is refused.
+func (w *Workspace) captureRecordedRange(ctx context.Context, handle CaptureHandle) (ScanRange, error) {
+	var recorded ScanRange
+	err := w.withProject(ctx, func(idx *index) error {
+		prepared, ok := idx.preparedAskOf(handle.Operation)
+		if !ok {
+			return fmt.Errorf("fileversion: the preparation %q is not in the log: %w",
+				handle.Operation, ErrNotFound)
+		}
+		recorded = prepared.Range
+		return nil
+	})
+	if err != nil {
+		return recorded, err
+	}
+	switch recorded.Kind {
+	case "targets":
+		for _, path := range handle.Targets {
+			if !slices.Contains(recorded.Targets, path) {
+				return recorded, fmt.Errorf("fileversion: the path %q is not in the recorded window: %w",
+					path, ErrInvalid)
+			}
+		}
+	case "scan":
+		digest, err := scopeDigest(handle.Scope)
+		if err != nil {
+			return recorded, err
+		}
+		if digest != recorded.ScopeHash {
+			return recorded, fmt.Errorf("fileversion: the scope is not the recorded one: %w", ErrApprovalStale)
+		}
+	default:
+		return recorded, fmt.Errorf("fileversion: the recorded range %q is not known: %w",
+			recorded.Kind, ErrInvalid)
+	}
+	return recorded, nil
 }
 
 // verifiedCapture lists the verified writes of the capture.

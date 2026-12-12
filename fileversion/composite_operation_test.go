@@ -13,7 +13,7 @@ import (
 // and the program contract in one frame.
 func TestCompositeAppliedCarriesProgramTransfers(t *testing.T) {
 	f := newOperationFixture(t)
-	f.prepare(t, "op:prepare")
+	f.prepareNew(t, "op:prepare")
 	appendRecord(t, f.store, "op:stopped", &StoppedAsk{
 		Project: operationProject, OwnerOp: "op:prepare", Copy: f.copyState(),
 		Proof: StopProof{
@@ -26,9 +26,9 @@ func TestCompositeAppliedCarriesProgramTransfers(t *testing.T) {
 	}, &StoppedOut{AtUTCns: 20})
 	appendRecord(t, f.store, "op:applied", &AppliedAsk{
 		Project: operationProject, Obligation: f.obligation, CaptureOp: "op:prepare", Copy: f.copyState(),
-		Head: f.second.ID, PreImage: f.first.ID,
-		ToolImage: NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst},
-		K:         f.first.ID,
+		Head: f.second.ID, PreImage: f.second.ID + 1,
+		ToolImage: NodeImage{Kind: "new", NodeID: f.second.ID + 2, Tree: f.treeSecond},
+		K:         f.second.ID + 2,
 		Observed: Observation{
 			BaseTree: f.treeFirst, ResultTree: f.treeSecond, ClassificationTree: f.treeFirst,
 			Window: ScanWindow{Attempt: 2, StartUTCns: 20, EndUTCns: 21, ElapsedNS: 1},
@@ -37,14 +37,14 @@ func TestCompositeAppliedCarriesProgramTransfers(t *testing.T) {
 		PostWindow:       ScanWindow{Attempt: 2, StartUTCns: 20, EndUTCns: 21, ElapsedNS: 1},
 		ExecutionOutcome: "completed",
 		Route:            "normal",
-		VisibleImage:     NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst},
+		VisibleImage:     NodeImage{Kind: "existing", NodeID: f.second.ID + 2, Tree: f.treeSecond},
 		BindingEffect: &BindEffect{
 			Reason: "apply", CopyID: f.copyID,
 			NewR:          Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
 			NewGeneration: 1,
-			NewV:          VersionRef{LineID: f.second.Line, NodeID: f.first.ID},
+			NewV:          VersionRef{LineID: f.second.Line, NodeID: f.second.ID + 2},
 			Thread:        f.thread(),
-			ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 1, AnchorNode: f.first.ID},
+			ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 1, AnchorNode: f.second.ID + 2},
 		},
 		Transfers: []Transfer{{
 			Program:              Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
@@ -53,12 +53,12 @@ func TestCompositeAppliedCarriesProgramTransfers(t *testing.T) {
 			NewSaveOp:            opPtr("op:save-2"),
 			RevokedCredentialIDs: []string{"cred-1"},
 		}},
-	}, &AppliedOut{AtUTCns: 21, Node: f.first.ID, Line: f.second.Line, Generation: 1})
+	}, &AppliedOut{AtUTCns: 21, NewNodes: []NodeID{f.second.ID + 1, f.second.ID + 2}, Node: f.second.ID + 2, Line: f.second.Line, Generation: 1})
 
 	reopened := reopen(t, f)
 	requireOK(t, reopened.withReadIndex(t.Context(), func(idx *index) error {
 		copyState := idx.ext.copies[f.copyID]
-		if copyState.Generation != 1 || copyState.Node != f.first.ID {
+		if copyState.Generation != 1 || copyState.Node != f.second.ID+2 {
 			t.Fatalf("the copy is at generation %d and node %v", copyState.Generation, copyState.Node)
 		}
 		if len(idx.ext.transfers) != 1 || idx.ext.transfers[0].DirtyVersion != 2 {

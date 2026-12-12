@@ -174,6 +174,9 @@ type ScanRange struct {
 	Kind      string    `json:"kind"`
 	PlanSeal  *PlanSeal `json:"planSeal"`
 	ScopeHash string    `json:"scopeHash"`
+	// Targets are the approved relative paths of a target window. A
+	// full scan holds none: its scope digest names the whole scope.
+	Targets []string `json:"targets"`
 }
 
 // ScanWindow is the stable window one scan attempt covered (W).
@@ -3208,8 +3211,9 @@ func DecodeOut(data []byte, dst RecordOut) error {
 // CheckAssignments verifies that the four assignment arrays of out carry
 // the next legal high-water values above the given current high waters.
 // Each array is either empty (the record does not use that assignment) or
-// the single next value; a reserved but unused identifier is burned and
-// never advertised again.
+// holds the consecutive values above the high water: a record that creates
+// several nodes in one frame publishes all of them, in order. A reserved
+// but unused identifier is burned and never advertised again.
 func CheckAssignments(out RecordOut, nodeHigh, lineHigh, copyCodeHigh, runNoHigh uint64) error {
 	nodes, lines, copyCodes, runNos := out.Assignments()
 	if err := checkNodeAssignment("newNodes", nodes, nodeHigh); err != nil {
@@ -3228,8 +3232,11 @@ func checkNodeAssignment(name string, got []NodeID, high uint64) error {
 	if len(got) == 0 {
 		return nil
 	}
-	if len(got) != 1 || uint64(got[0]) != high+1 {
-		return fmt.Errorf("fileversion: %s must be the next high-water value %d, got %v", name, high+1, got)
+	for i, id := range got {
+		if uint64(id) != high+1+uint64(i) {
+			return fmt.Errorf("fileversion: %s must hold the high-water values %d and up, got %v",
+				name, high+1, got)
+		}
 	}
 	return nil
 }
@@ -3238,8 +3245,11 @@ func checkLineAssignment(name string, got []LineID, high uint64) error {
 	if len(got) == 0 {
 		return nil
 	}
-	if len(got) != 1 || uint64(got[0]) != high+1 {
-		return fmt.Errorf("fileversion: %s must be the next high-water value %d, got %v", name, high+1, got)
+	for i, id := range got {
+		if uint64(id) != high+1+uint64(i) {
+			return fmt.Errorf("fileversion: %s must hold the high-water values %d and up, got %v",
+				name, high+1, got)
+		}
 	}
 	return nil
 }
@@ -3248,8 +3258,11 @@ func checkNumberAssignment(name string, got []uint64, high uint64) error {
 	if len(got) == 0 {
 		return nil
 	}
-	if len(got) != 1 || got[0] != high+1 {
-		return fmt.Errorf("fileversion: %s must be the next high-water value %d, got %v", name, high+1, got)
+	for i, value := range got {
+		if value != high+1+uint64(i) {
+			return fmt.Errorf("fileversion: %s must hold the high-water values %d and up, got %v",
+				name, high+1, got)
+		}
 	}
 	return nil
 }

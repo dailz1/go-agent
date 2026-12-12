@@ -2,36 +2,29 @@ package fileversion
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 )
 
 // The installation of a capture.
 //
-// The chain H → P → Twrite → visible is installed node by node, and every
-// image that is reused is left out: a pre-image that equals the head
-// contributes no node, and a verified image that equals the pre-image
-// contributes none either.
+// The chain H → P → Twrite → visible is installed by the applied record
+// alone: the record creates the nodes it needs, advances the selected
+// line and moves the binding in one frame. Every image that is reused is
+// left out: a pre-image that equals the head contributes no node, and a
+// verified image that equals the pre-image contributes none either.
 //
 // The shared line head is compared with the head the capture prepared
-// from before the chain is installed. A head that moved keeps the capture
-// in the pending branch: the chain goes onto the reserved line, the
-// pending record pins K and the observation, and the winning line stays
+// from inside that frame. A head that moved keeps the capture in the
+// pending branch: the chain goes onto the reserved line, the pending
+// record pins K and the observation, and the winning line stays
 // untouched.
 
 // captureInstall is what the chain of a capture produced.
 type captureInstall struct {
-	// PreNode is the node of the pre-image P.
-	PreNode NodeID
-
-	// ToolNode is the node K of the verified image.
-	ToolNode NodeID
-
-	// VisibleNode is the node of the observed image.
-	VisibleNode NodeID
-
-	// Line is the line the chain is on.
-	Line LineID
+	// PreTree is the tree digest of the pre-image.
+	PreTree string
 
 	// ToolTree is the tree digest of the tool node.
 	ToolTree string
@@ -44,13 +37,6 @@ type captureInstall struct {
 
 	// Facts are the leaves of the tool facts tree.
 	Facts map[string]any
-
-	// VerifiedChanged reports that the verified net content changed.
-	VerifiedChanged bool
-
-	// ObservedChanged reports that the observed image differs from the
-	// verified one.
-	ObservedChanged bool
 }
 
 // installCapture installs the chain of a capture and writes its record.
@@ -77,83 +63,71 @@ func (w *Workspace) installCapture(ctx context.Context, req CapturePostRequest, 
 	twrite := captureMerge(pre, verified)
 	fseen := captureMerge(pre, observed)
 	install := captureInstall{
-		Classes:         captureClasses(pre, base, twrite, fseen, writes),
-		Facts:           facts,
-		VerifiedChanged: len(captureChanged(pre, twrite)) > 0,
-		ObservedChanged: len(captureChanged(twrite, fseen)) > 0,
+		Classes: captureClasses(pre, base, twrite, fseen, writes),
+		Facts:   facts,
+		PreTree: handle.PreTree,
 	}
-	expected := handle.Head
-	if handle.PreImage.Kind == "existing" && handle.PreImage.NodeID != 0 {
-		expected = handle.PreImage.NodeID
-	}
-	moved, err := w.captureHeadMoved(ctx, handle.Line, expected)
+	// The pre-image tree is published already: the preparation pinned it.
+	// The verified image and the observed image are built on top of it,
+	// and both are staged outside the project lock.
+	toolRoot, staged, err := w.captureStageTree(handle.PreTree, pre, twrite, false)
 	if err != nil {
 		return CaptureResult{}, err
 	}
-	parent, line, newLine := expected, handle.Line, ""
-	if moved {
-		line, newLine = 0, captureSpareLineName(handle.Operation)
-	}
-	install.PreNode = parent
-	if handle.PreImage.Kind != "existing" {
-		changes, err := w.captureDelta(base, pre, false)
-		if err != nil {
-			return CaptureResult{}, err
-		}
-		if len(changes) > 0 {
-			result, err := w.captureCommit(ctx, captureNodeOp(handle.Operation, "preimage"),
-				line, newLine, parent, changes, handle)
-			if err != nil {
-				return CaptureResult{}, err
-			}
-			parent, line, newLine = result.ID, result.Line, ""
-			install.PreNode = result.ID
-		}
-	}
-	install.ToolNode = parent
-	changes, err := w.captureDelta(pre, twrite, false)
+	visibleRoot, visibleStaged, err := w.captureStageTree(handle.PreTree, pre, fseen, true)
 	if err != nil {
-		return CaptureResult{}, err
-	}
-	if len(changes) > 0 {
-		result, err := w.captureCommit(ctx, captureNodeOp(handle.Operation, "twrite"),
-			line, newLine, parent, changes, handle)
-		if err != nil {
-			return CaptureResult{}, err
-		}
-		parent, line, newLine = result.ID, result.Line, ""
-		install.ToolNode = result.ID
-	}
-	install.VisibleNode = install.ToolNode
-	changes, err = w.captureDelta(twrite, fseen, true)
-	if err != nil {
-		return CaptureResult{}, err
-	}
-	if len(changes) > 0 {
-		result, err := w.captureCommit(ctx, captureNodeOp(handle.Operation, "visible"),
-			line, newLine, parent, changes, handle)
-		if err != nil {
-			return CaptureResult{}, err
-		}
-		install.VisibleNode = result.ID
-		install.Line = result.Line
-	} else {
-		install.Line = line
-	}
-	if install.Line == 0 {
-		install.Line = handle.SpareLine
-	}
-	toolRoot, err := w.nodeRoot(ctx, install.ToolNode)
-	if err != nil {
-		return CaptureResult{}, err
-	}
-	visibleRoot, err := w.nodeRoot(ctx, install.VisibleNode)
-	if err != nil {
+		w.store.discardStaged(staged)
 		return CaptureResult{}, err
 	}
 	install.ToolTree = toolRoot.String()
 	install.VisibleTree = visibleRoot.String()
-	return w.captureFinish(ctx, req, install, window, moved)
+	w.captureMergeStaged(staged, visibleStaged)
+	result, err := w.captureApplied(ctx, req, install, staged, window)
+	if err == nil {
+		return result, nil
+	}
+	if !errors.Is(err, ErrStartConflict) {
+		return CaptureResult{}, err
+	}
+	// The shared line head moved: the capture waits in the pending
+	// branch, the chain goes onto the reserved line, and the winning
+	// line stays untouched.
+	w.store.discardStaged(staged)
+	return w.installPending(ctx, req, install, base, pre, twrite, fseen, window)
+}
+
+// captureStageTree builds the tree of one image of the chain.
+//
+// The parent tree is published already, so the new tree objects are the
+// only ones this call stages.
+func (w *Workspace) captureStageTree(parent string, from, to map[string]FileState, live bool) (Hash, map[Hash]stagedObject, error) {
+	root, err := parseHash(parent)
+	if err != nil {
+		return Hash{}, nil, err
+	}
+	changes, err := w.captureDelta(from, to, live)
+	if err != nil {
+		return Hash{}, nil, err
+	}
+	staged, next, err := w.store.nodeStage(NodeRequest{Changes: changes}, nodeState{parentRoot: root})
+	if err != nil {
+		return Hash{}, nil, err
+	}
+	return next, staged, nil
+}
+
+// captureMergeStaged adds the staged objects of one image to the others.
+//
+// The same content may be staged twice: the first temporary file is kept
+// and the second one is removed.
+func (w *Workspace) captureMergeStaged(staged, more map[Hash]stagedObject) {
+	for hash, object := range more {
+		if _, done := staged[hash]; done {
+			_ = removeObjectTemp(w.store.fs, object.tmp)
+			continue
+		}
+		staged[hash] = object
+	}
 }
 
 // capturePaths lists the paths a capture covers: the recorded targets, the
@@ -224,31 +198,4 @@ func captureDeletes(write captureWrite) []string {
 		return []string{write.Path}
 	}
 	return nil
-}
-
-// captureHeadMoved reports whether the line head left the node the
-// capture prepared from.
-func (w *Workspace) captureHeadMoved(ctx context.Context, line LineID, expected NodeID) (bool, error) {
-	var head NodeID
-	err := w.withProject(ctx, func(idx *index) error {
-		state, ok := idx.lines[line]
-		if !ok {
-			return fmt.Errorf("fileversion: the line %v: %w", line, ErrNotFound)
-		}
-		head = state.Head
-		return nil
-	})
-	if err != nil {
-		return false, err
-	}
-	return head != expected, nil
-}
-
-// captureCommit commits one node of the chain of a capture.
-func (w *Workspace) captureCommit(ctx context.Context, op OperationID, line LineID, newLine string,
-	parent NodeID, changes []Change, handle CaptureHandle) (NodeResult, error) {
-	return w.store.CommitNode(ctx, string(op), NodeRequest{
-		Line: line, NewLine: newLine, Parent: parent, Changes: changes,
-		Desc: Description{By: ByAuto, Text: handle.Description},
-	})
 }

@@ -38,6 +38,16 @@ func (f *operationFixture) prepare(t *testing.T, op string) {
 	f.prepareWith(t, op, f.first.ID)
 }
 
+// prepareNew appends the preparation whose pre-image is a tree the applied
+// record installs later. The pre-image is not a node yet, so the
+// preparation pins the tree and the head alone.
+func (f *operationFixture) prepareNew(t *testing.T, op string) {
+	t.Helper()
+	ask := f.preparedAskWith(f.first.ID, f.treeFirst)
+	ask.PreImage = NodeImage{Kind: "new", Parent: f.second.ID, Tree: f.treeFirst}
+	appendRecord(t, f.store, op, ask, &PreparedOut{AtUTCns: 4, SpareLine: 900})
+}
+
 // prepareWith appends the preparation with the given pre-image.
 func (f *operationFixture) prepareWith(t *testing.T, op string, preImage NodeID) {
 	t.Helper()
