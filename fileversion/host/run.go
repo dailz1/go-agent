@@ -44,6 +44,15 @@ type Run struct {
 	// one-use grant of the call that waits for its Pre.
 	approvals *approvalMachine
 
+	// gate is the policy gate of the frozen registrations. It admits a
+	// call under the policy that was frozen with its registration.
+	gate *Gate
+
+	// slot is the serial call slot of the run: the kernel executes the
+	// calls of a round one after another, so one call is in flight at a
+	// time. The operation of the call in flight travels through it.
+	slot *callSlot
+
 	// mu guards the fields below.
 	mu sync.Mutex
 
@@ -65,6 +74,15 @@ type Run struct {
 	// adopted reports that the run continues the duty of an interrupted
 	// attempt instead of opening one of its own.
 	adopted bool
+
+	// pending is the prepared record of the call in flight. It is the
+	// pending work of the call until the Post settles it or the
+	// finishing work seals it.
+	pending *pendingCapture
+
+	// switching reports that the run runs the switch operation. The
+	// switch owns its own capture, so the hook prepares no second one.
+	switching bool
 
 	// obligation is the duty the run serves.
 	obligation fileversion.RunObligation
@@ -209,26 +227,20 @@ func (r *Run) WaitSaved(ctx context.Context) (SavepointResult, error) {
 
 // ToolHook is the mandatory tool hook of the run.
 //
-// The Pre phase waits for the shared round-start result and checks it: a
-// tool call never runs on a result that was not published. The Post phase
-// hands the receipt of the call back to the capture lane.
+// The Pre phase admits the call and prepares it at the seat: the guard
+// of the round, the policy of the frozen registration, the approval of
+// the owner and the preparation of the capture come in that order. The
+// Post phase closes the call: the writers of the call are stopped first,
+// and the live state of the original targets is read afterwards.
+//
+// The adapter lives in hook.go. The hook never executes the tool itself:
+// the kernel does that, with the context of the round.
 func (r *Run) ToolHook(ctx context.Context, call agent.ToolHookCall) (string, error) {
-	if call.Phase != agent.ToolHookPre {
-		return "", nil
-	}
-	result, err := r.WaitStart(ctx)
-	if err != nil {
-		return "", fmt.Errorf("fileversion/host: the round-start result is not published: %w", err)
-	}
-	if err := r.checkStartContext(ctx, result); err != nil {
-		return "", err
-	}
-	// The declaration check is temporary: task 32 owns the Pre and moves
-	// it into the gate of the frozen registrations.
-	if registration, ok := r.session.registrationOf(call.Name); ok {
-		if err := CheckApprovalDeclaration(registration); err != nil {
-			return "", err
-		}
+	switch call.Phase {
+	case agent.ToolHookPre:
+		return r.preHook(ctx, call)
+	case agent.ToolHookPost:
+		return r.postHook(ctx, call)
 	}
 	return "", nil
 }

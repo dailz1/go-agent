@@ -246,7 +246,7 @@ func TestRunRequestMaxIterationsIsApplied(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			tracer := &capTool{name: "cap_ping"}
 			provider := &capProvider{toolName: tracer.name, toolRounds: -1}
-			f := newCapFixture(t, provider, []Registration{{ID: "reg-cap", Tool: tracer}})
+			f := newCapFixture(t, provider, []Registration{{ID: "reg-cap", Tool: tracer, Policy: noWorkspacePolicy()}})
 			run, err := f.session.NewRun(RunRequest{
 				ThreadID:      "th-1",
 				Input:         "go",
@@ -290,7 +290,7 @@ func TestMandatoryOptionsWinOverCallerOptions(t *testing.T) {
 	tracer := &capTool{name: "cap_approved", requiresApproval: true}
 	provider := &capProvider{toolName: tracer.name, toolRounds: 1}
 	var callerHooks, callerApprovals, callerExits atomic.Int64
-	f := newCapFixture(t, provider, []Registration{{ID: "reg-cap", Tool: tracer}},
+	f := newCapFixture(t, provider, []Registration{{ID: "reg-cap", Tool: tracer, Policy: noWorkspacePolicy()}},
 		agent.WithStore(foreign),
 		agent.WithToolExecutionHook(func(context.Context, agent.ToolHookCall) (string, error) {
 			callerHooks.Add(1)

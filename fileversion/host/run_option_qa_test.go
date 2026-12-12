@@ -29,7 +29,7 @@ func TestQAManagedRunIterationCapAndMandatoryOptions(t *testing.T) {
 	t.Run("a declared cap stops the run", func(t *testing.T) {
 		tracer := &capTool{name: "qa_ping"}
 		provider := &capProvider{toolName: tracer.name, toolRounds: -1}
-		f := newCapFixture(t, provider, []Registration{{ID: "reg-qa", Tool: tracer}})
+		f := newCapFixture(t, provider, []Registration{{ID: "reg-qa", Tool: tracer, Policy: noWorkspacePolicy()}})
 		run, err := f.session.NewRun(RunRequest{
 			ThreadID:      "th-1",
 			Input:         "go",
@@ -50,7 +50,7 @@ func TestQAManagedRunIterationCapAndMandatoryOptions(t *testing.T) {
 	t.Run("no declared cap keeps the kernel default", func(t *testing.T) {
 		tracer := &capTool{name: "qa_ping"}
 		provider := &capProvider{toolName: tracer.name, toolRounds: -1}
-		f := newCapFixture(t, provider, []Registration{{ID: "reg-qa", Tool: tracer}})
+		f := newCapFixture(t, provider, []Registration{{ID: "reg-qa", Tool: tracer, Policy: noWorkspacePolicy()}})
 		run, err := f.session.NewRun(RunRequest{
 			ThreadID:      "th-1",
 			Input:         "go",
@@ -75,7 +75,7 @@ func TestQAManagedRunIterationCapAndMandatoryOptions(t *testing.T) {
 		tracer := &capTool{name: "qa_approved", requiresApproval: true}
 		provider := &capProvider{toolName: tracer.name, toolRounds: 1}
 		var callerHooks, callerApprovals, callerExits atomic.Int64
-		f := newCapFixture(t, provider, []Registration{{ID: "reg-qa", Tool: tracer}},
+		f := newCapFixture(t, provider, []Registration{{ID: "reg-qa", Tool: tracer, Policy: noWorkspacePolicy()}},
 			agent.WithStore(foreign),
 			agent.WithToolExecutionHook(func(context.Context, agent.ToolHookCall) (string, error) {
 				callerHooks.Add(1)

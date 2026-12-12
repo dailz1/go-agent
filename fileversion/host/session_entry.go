@@ -47,6 +47,8 @@ func (s *Session) newRun(req RunRequest) *Run {
 		finished:      make(chan struct{}),
 	}
 	run.approvals = newApprovalMachine(run)
+	run.gate = NewGate(s.registry, run)
+	run.slot = s.registry.slot
 	return run
 }
 

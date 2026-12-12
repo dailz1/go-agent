@@ -130,6 +130,17 @@ func (w *Workspace) LookupRoot(path string) (Registration, bool) {
 // Registration returns the registration of the workspace's physical root.
 func (w *Workspace) Registration() Registration { return w.registration }
 
+// FrozenScope returns the scope one operation freezes for a scan with
+// these rules and these never paths.
+//
+// The scope of a scan is built from the paths of the workspace itself,
+// so a caller that needs the scope before the scan runs asks for it here:
+// the hash is the one the scan freezes, on both the path of a fresh
+// opening and the path of a duty that continues one.
+func (w *Workspace) FrozenScope(rules Scope, never []string) (ScanScope, error) {
+	return NewScanScope(w.path, rules, w.neverPaths(never))
+}
+
 // Copies returns the copies of the registered root, in sorted order.
 func (w *Workspace) Copies() []string { return slices.Clone(w.copies) }
 

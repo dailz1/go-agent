@@ -172,6 +172,12 @@ func (r *Run) finish(ctx context.Context, class string) {
 		close(r.scanDone)
 	}
 	<-r.scanDone
+	// The cancellation gap: a call that was admitted and then cancelled
+	// leaves a prepared record behind. The host side seals it when the
+	// writers never started, and it never executes it.
+	if err := r.sealPendingCapture(work); err != nil {
+		r.setSaveError(err)
+	}
 	r.settleDuty(work, class)
 	r.publishSavepoint(work)
 	r.releaseSeat(work)

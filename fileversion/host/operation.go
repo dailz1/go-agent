@@ -82,6 +82,9 @@ func (m *managedTool) Execute(ctx context.Context, args json.RawMessage) (*tool.
 		return nil, fmt.Errorf("fileversion/host: the operation of the registration %q does not belong to the tool of the registration %q",
 			op.Registration.ID, m.registration.ID)
 	}
+	// The call reached its execution: a prepared record of such a call is
+	// settled by its Post and never as a call that never started.
+	m.slot.enter()
 	return m.registration.Tool.Execute(WithOperation(ctx, op), args)
 }
 
@@ -94,6 +97,11 @@ func (m *managedTool) Execute(ctx context.Context, args json.RawMessage) (*tool.
 type callSlot struct {
 	mu      sync.Mutex
 	current *Operation
+
+	// entered reports that the call in flight reached its execution.
+	// A call that never entered leaves a prepared record behind, and
+	// that record is settled as a call that never started.
+	entered bool
 }
 
 // reset forgets the operation of the previous call.
@@ -101,6 +109,7 @@ func (s *callSlot) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.current = nil
+	s.entered = false
 }
 
 // set stores the operation of the call in flight.
@@ -108,6 +117,20 @@ func (s *callSlot) set(op *Operation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.current = op
+}
+
+// enter records that the call in flight reached its execution.
+func (s *callSlot) enter() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entered = true
+}
+
+// enteredNow reports that the call in flight reached its execution.
+func (s *callSlot) enteredNow() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entered
 }
 
 // operation returns the operation of the call in flight.

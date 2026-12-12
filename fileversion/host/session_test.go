@@ -16,7 +16,6 @@ import (
 	"github.com/dailz1/go-agent/agent"
 	"github.com/dailz1/go-agent/fileversion"
 	"github.com/dailz1/go-agent/llm"
-	"github.com/dailz1/go-agent/tool"
 )
 
 // fakeLedger is a ledger that reports what a test needs.
@@ -41,7 +40,7 @@ func TestOpenRecoversBeforeAgentExists(t *testing.T) {
 		order = append(order, "recovery")
 		return restoreStart(ctx, workspace)
 	}
-	buildAgent = func(provider llm.Provider, registry *tool.Registry, options ...agent.Option) (*agent.Agent, error) {
+	buildAgent = func(provider llm.Provider, registry *Registry, options ...agent.Option) (*agent.Agent, error) {
 		order = append(order, "agent")
 		return restoreAgent(provider, registry, options...)
 	}

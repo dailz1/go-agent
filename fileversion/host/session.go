@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,8 +35,8 @@ var (
 		return workspace.StartSession(ctx)
 	}
 
-	buildAgent = func(provider llm.Provider, registry *tool.Registry, options ...agent.Option) (*agent.Agent, error) {
-		return agent.New(provider, registry, options...), nil
+	buildAgent = func(provider llm.Provider, registry *Registry, options ...agent.Option) (*agent.Agent, error) {
+		return registry.Agent(provider, options...), nil
 	}
 )
 
@@ -84,6 +83,11 @@ type Session struct {
 	// registrations are the frozen registrations the session serves. The
 	// approval layer finds the registration of a call in them.
 	registrations []Registration
+
+	// registry is the frozen registration set the session serves. The
+	// kernel tool registry stays inside it, so a tool under a name cannot
+	// be replaced after the freeze.
+	registry *Registry
 
 	// holderID names the holder of the seat of this session. A successor
 	// that takes a duty over holds a different one.
@@ -164,7 +168,7 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 		_ = workspace.Close()
 		return nil, err
 	}
-	registry, err := buildRegistry(cfg.Registrations)
+	registry, err := freezeRegistrations(cfg.Registrations)
 	if err != nil {
 		_ = workspace.Close()
 		return nil, err
@@ -186,7 +190,8 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 		preview:       cfg.Preview,
 		writeback:     cfg.Writeback,
 		approvalTTL:   cfg.ApprovalTTL,
-		registrations: slices.Clone(cfg.Registrations),
+		registrations: registry.Registrations(),
+		registry:      registry,
 		holderID:      holder,
 		scanTimeout:   cfg.ScanTimeout,
 	}
@@ -209,23 +214,26 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 	return session, nil
 }
 
-// buildRegistry freezes the registrations of the session into the tool
-// registry of the agent.
+// freezeRegistrations freezes the registrations of the session.
+//
+// The identity of a registration is the one the caller froze with it: the
+// approval layer, the capture lane and the owner of the session all bind
+// to that identity, and the session never invents a second one for the
+// same tool.
 //
 // A registration without a tool is refused: the agent would announce a
-// tool it cannot execute.
-func buildRegistry(registrations []Registration) (*tool.Registry, error) {
-	registry := tool.NewRegistry()
+// tool it cannot execute, and two registrations that share one name are
+// refused as well.
+func freezeRegistrations(registrations []Registration) (*Registry, error) {
+	sources := make([]Source, 0, len(registrations))
 	for _, registration := range registrations {
-		if registration.Tool == nil {
-			return nil, fmt.Errorf("fileversion/host: the registration %q has no tool: %w",
-				registration.ID, ErrInvalidConfig)
-		}
-		if err := registry.Register(registration.Tool); err != nil {
-			return nil, fmt.Errorf("fileversion/host: register the tool of %q: %w", registration.ID, err)
-		}
+		sources = append(sources, Source{
+			ID:     registration.ID,
+			Tool:   registration.Tool,
+			Policy: registration.Policy,
+		})
 	}
-	return registry, nil
+	return Freeze(sources)
 }
 
 // requireExplicitThread refuses a managed entry point that does not name a

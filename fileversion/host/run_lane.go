@@ -85,6 +85,14 @@ func (r *Run) begin(ctx context.Context) error {
 	// The run holds the tool hook and the sticky same-round guard from
 	// here on, so the approval layer may answer.
 	r.approvals.arm()
+	// The scope of the operation is frozen before the scan runs: a duty
+	// that continues the opening of another holder scans nothing, and the
+	// approval of an unknown write set is taken against this scope.
+	scope, err := r.session.workspace.FrozenScope(r.scopeRules(), r.session.neverPaths())
+	if err != nil {
+		return fmt.Errorf("fileversion/host: the scope of the operation is not frozen: %w", err)
+	}
+	r.approvals.observeScope(scope)
 	go r.opening(ctx)
 	return nil
 }

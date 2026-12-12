@@ -71,10 +71,20 @@ func (r *Run) scanRequest() fileversion.ScanRequest {
 	r.mu.Unlock()
 	return fileversion.ScanRequest{
 		Occasion: fileversion.ScanOpening,
+		Rules:    r.scopeRules(),
 		Base:     base,
 		Never:    r.session.neverPaths(),
 		Timeout:  r.session.scanTimeout,
 	}
+}
+
+// scopeRules are the rules of the frozen scope of the operation.
+//
+// The rules are the same on the path of a fresh opening and on the path
+// of a duty that continues one, so the scope of the operation has one
+// hash on both.
+func (r *Run) scopeRules() fileversion.Scope {
+	return fileversion.Scope{}
 }
 
 // dutyName names the duty of the run.

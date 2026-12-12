@@ -48,6 +48,10 @@ type Registration struct {
 // with it. The policy is never resolved from the tool's name or from an
 // annotation: it comes with the tool.
 type Source struct {
+	// ID is the identity the caller froze with the tool. It is empty
+	// when the host names the registration itself.
+	ID string
+
 	// Tool is the live execution handle that was found.
 	Tool tool.Tool
 
@@ -59,6 +63,18 @@ type Source struct {
 // identity of a registration never repeats in the process, so no policy
 // can travel from one registration to another by its identity.
 var registrationCounter atomic.Uint64
+
+// sourceID returns the identity of one frozen registration.
+//
+// The identity the caller froze travels with the tool: the approval
+// layer and the capture lane bind to it, and the host names one itself
+// only when the caller named none.
+func sourceID(source Source) string {
+	if source.ID != "" {
+		return source.ID
+	}
+	return nextRegistrationID()
+}
 
 // nextRegistrationID returns the identity of the next frozen
 // registration.
@@ -116,7 +132,7 @@ func Freeze(sources []Source) (*Registry, error) {
 			return nil, fmt.Errorf("fileversion/host: the tool %q is discovered twice: %w", snapshot.Name, ErrInvalidConfig)
 		}
 		registration := Registration{
-			ID:          nextRegistrationID(),
+			ID:          sourceID(source),
 			Tool:        source.Tool,
 			Policy:      source.Policy,
 			Description: snapshot.Description,
