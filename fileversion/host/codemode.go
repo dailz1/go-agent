@@ -132,18 +132,57 @@ func (t *codemodeTool) Info() tool.ToolInfo {
 func (t *codemodeTool) Execute(ctx context.Context, args json.RawMessage) (*tool.ToolResult, error) {
 	op, err := OperationFromContext(ctx)
 	if err != nil {
-		return tool.NewErrorResult("the codemode call ran without an operation: %v", err), nil
+		return tool.NewErrorResult("the codemode call failed: %v", &codemodeFailure{
+			err: fmt.Errorf("the codemode call ran without an operation: %w", err),
+		}), nil
 	}
 	parent, _, _, err := parentGate(op)
 	if err != nil {
-		return tool.NewErrorResult("the codemode call inherited no write gate of the parent: %v", err), nil
+		return tool.NewErrorResult("the codemode call failed: %v", &codemodeFailure{
+			err: fmt.Errorf("the codemode call inherited no write gate of the parent: %w", err),
+		}), nil
 	}
 	result, err := parent.run.ExecuteCodemode(ctx, t.adapter, args)
 	if err != nil {
-		return tool.NewErrorResult("the codemode call was refused: %v", err), nil
+		return tool.NewErrorResult("the codemode call failed: %v", err), nil
 	}
 	return result, nil
 }
+
+// codemodeFailure reports how a codemode call ended.
+//
+// The failure carries the two facts the model needs: whether the script
+// of the call ran, and whether the effects of the script were captured
+// and settled. A call that was refused before the script ran leaves
+// nothing behind, and a call whose script ran and never joined leaves
+// writes the capture of the parent never took over. The message says
+// which of the two happened, so a failure is never read as a refusal
+// that stopped the script.
+type codemodeFailure struct {
+	// err is the failure the call ended with.
+	err error
+
+	// ran reports that the script of the call ran.
+	ran bool
+
+	// settled reports that the effects of the script were captured and settled.
+	settled bool
+}
+
+// Error names the failure and the two facts.
+func (f *codemodeFailure) Error() string {
+	state := "the script of the call did not run, so no effect of it was captured and settled"
+	switch {
+	case f.ran && f.settled:
+		state = "the script of the call ran and its effects were captured and settled with the capture of the parent"
+	case f.ran:
+		state = "the script of the call ran and its effects were not captured and settled"
+	}
+	return fmt.Sprintf("%s: %v", state, f.err)
+}
+
+// Unwrap gives the failure the call ended with.
+func (f *codemodeFailure) Unwrap() error { return f.err }
 
 // ExecuteCodemode runs one codemode call in an exclusive instance.
 //
@@ -158,30 +197,37 @@ func (t *codemodeTool) Execute(ctx context.Context, args json.RawMessage) (*tool
 // re-executed host hands the codemode call of its operation to it.
 func (r *Run) ExecuteCodemode(ctx context.Context, adapter *Codemode, args json.RawMessage) (*tool.ToolResult, error) {
 	if adapter == nil {
-		return nil, fmt.Errorf("fileversion/host: the codemode call has no adapter: %w", ErrNotWired)
+		return nil, &codemodeFailure{
+			err: fmt.Errorf("fileversion/host: the codemode call has no adapter: %w", ErrNotWired),
+		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("fileversion/host: the codemode call was cancelled: %w", err)
+		return nil, &codemodeFailure{
+			err: fmt.Errorf("fileversion/host: the codemode call was cancelled: %w", err),
+		}
 	}
 	op, err := OperationFromContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fileversion/host: the codemode call ran without an operation: %w", err)
+		return nil, &codemodeFailure{
+			err: fmt.Errorf("fileversion/host: the codemode call ran without an operation: %w", err),
+		}
 	}
 	parent, operation, copy, err := parentGate(op)
 	if err != nil {
-		return nil, err
+		return nil, &codemodeFailure{err: err}
 	}
 	registration, ok := r.session.registrationOf(adapter.name)
 	if !ok {
-		return nil, fmt.Errorf("fileversion/host: the codemode tool %q has no registration in this run: %w",
-			adapter.name, ErrInvalidConfig)
+		return nil, &codemodeFailure{err: fmt.Errorf(
+			"fileversion/host: the codemode tool %q has no registration in this run: %w",
+			adapter.name, ErrInvalidConfig)}
 	}
 	if err := r.admitCodemode(registration, parent, args); err != nil {
-		return nil, err
+		return nil, &codemodeFailure{err: err}
 	}
 	targets, err := nestedTargets(registration, args)
 	if err != nil {
-		return nil, err
+		return nil, &codemodeFailure{err: err}
 	}
 	// The script runs under the nested operation: the writes of the
 	// script go through the write gate of the parent, and the frozen
@@ -196,17 +242,20 @@ func (r *Run) ExecuteCodemode(ctx context.Context, adapter *Codemode, args json.
 	ctx = WithDomain(ctx, domain)
 	instance, err := newCodemodeInstance(ctx, adapter, parent, domain)
 	if err != nil {
-		return nil, err
+		return nil, &codemodeFailure{err: err}
 	}
 	result, runErr := instance.Run(ctx, args)
 	// The join: the Close of the instance has to really return before the
 	// live state of the workspace is read.
 	instance.Close()
 	if !instance.Joined() {
-		return nil, fmt.Errorf("fileversion/host: the codemode instance did not join: %w", ErrStopUnconfirmed)
+		return nil, &codemodeFailure{
+			err: fmt.Errorf("fileversion/host: the codemode instance did not join: %w", ErrStopUnconfirmed),
+			ran: true,
+		}
 	}
 	if runErr != nil {
-		return nil, runErr
+		return nil, &codemodeFailure{err: runErr, ran: true, settled: true}
 	}
 	return result, nil
 }
@@ -455,6 +504,13 @@ func (i *CodemodeInstance) Close() {
 	i.mu.Unlock()
 }
 
+// codemodeDrainSnapshot reads the drain state of an instance.
+//
+// The seam is a package var so a test can hand the join a state that
+// reports a writer that is still live. The join of an instance is a
+// proof only when no run, no host call and no virtual machine is left.
+var codemodeDrainSnapshot = func(mode *codemode.CodeMode) codemode.Snapshot { return mode.Snapshot() }
+
 // Joined reports that the Close of the instance really returned.
 //
 // The report is the state of the instance after the drain: no live run,
@@ -468,7 +524,7 @@ func (i *CodemodeInstance) Joined() bool {
 	if !joined {
 		return false
 	}
-	snapshot := i.mode.Snapshot()
+	snapshot := codemodeDrainSnapshot(i.mode)
 	return snapshot.LiveRuns == 0 && snapshot.HostOutstanding == 0 && snapshot.VMsNotExited == 0
 }
 
