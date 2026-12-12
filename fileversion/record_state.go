@@ -23,6 +23,7 @@ type extIndex struct {
 	switches     map[string]*stageState
 	dirs         map[string]*stageState
 	programs     map[string]*programState
+	credentials  map[string]string
 	transfers    []Transfer
 	projectOpen  bool
 	nextCopyCode uint64
@@ -123,11 +124,15 @@ type stageState struct {
 
 // programState is the folded state of one resident program.
 type programState struct {
-	InstanceID string
-	PairedTree string
-	Obligation ObligationID
-	High       uint64
-	Dirty      bool
+	InstanceID           string
+	EngineeringProjectID string
+	PairedTree           string
+	Obligation           ObligationID
+	Copy                 CopyState
+	State                string
+	High                 uint64
+	SavedThrough         uint64
+	Outstanding          map[uint64]bool
 }
 
 func newExtIndex() *extIndex {
@@ -151,6 +156,7 @@ func newExtIndex() *extIndex {
 		switches:     make(map[string]*stageState),
 		dirs:         make(map[string]*stageState),
 		programs:     make(map[string]*programState),
+		credentials:  make(map[string]string),
 		nextCopyCode: 0,
 		nextRunNo:    0,
 	}

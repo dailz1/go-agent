@@ -12,24 +12,24 @@ func programKindCases() []kindCase {
 		{kind: "boundary_open", op: "op:boundary", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&BoundaryOpenAsk{
 				Project: operationProject, Obligation: programObligation, ParentO: &f.obligation,
-				Purpose: "manualSave", Copy: f.copyState(),
+				Purpose: "manualSave", Copy: f.currentCopy(t),
 				Version: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
 				Thread:  threadPtr(f.thread()), Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
 				SaveOp: "op:save", LoadOp: "op:load",
-			}, &BoundaryOpenOut{AtUTCns: 30, NewRunNos: []uint64{2}, HostRunNo: 2})
+			}, &BoundaryOpenOut{AtUTCns: 30, HostRunNo: 1})
 		}},
 		{kind: "program_attach", op: "op:attach", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&ProgramAttachAsk{
-				Project: operationProject, Obligation: programObligation, Copy: f.copyState(),
+				Project: operationProject, Obligation: programObligation, Copy: f.currentCopy(t),
 				Program:    Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
-				State:      "paired",
+				State:      "clean",
 				PairedNode: &f.first.ID, PairedTree: f.treeSecond,
 			}, &ProgramAttachOut{AtUTCns: 31})
 		}},
 		{kind: "dirty_bump", op: "op:dirty", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&DirtyBumpAsk{
 				Project: operationProject, Obligation: programObligation, CausingOp: "op:cause",
-				Copy:            f.copyState(),
+				Copy:            f.currentCopy(t),
 				Program:         Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 				PreviousVersion: 1, NewVersion: 2,
 			}, &DirtyBumpOut{AtUTCns: 32})
@@ -38,15 +38,15 @@ func programKindCases() []kindCase {
 			return wrap(&SaveIntentAsk{
 				Project: operationProject, Obligation: programObligation,
 				SaveOp: "op:save", AttemptOp: "op:attempt",
-				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.copyState(),
+				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.currentCopy(t),
 				SourceV:      VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
 				Program:      Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 				SavedThrough: 1, High: 2,
 				Credential: ProgramCredential{
-					CredentialID: "cred-1", Project: operationProject, Copy: f.copyState(),
+					CredentialID: "cred-1", Project: operationProject, Copy: f.currentCopy(t),
 					HostRunNo: 1, OperationID: "op:attempt",
 					Program:      Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
-					DirtyVersion: 2,
+					DirtyVersion: 2, ExportDirID: "stage-1",
 				},
 				Mode:  "export",
 				Stage: ProgramStage{StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out", FsID: "fs-1", HandleType: "dir"},
@@ -55,11 +55,11 @@ func programKindCases() []kindCase {
 		{kind: "save_prepared", op: "op:save-prepared", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&SavePreparedAsk{
 				Project: operationProject, Obligation: programObligation, SaveOp: "op:save",
-				Copy: f.copyState(), Path: "a.txt",
+				Copy: f.currentCopy(t), Path: "a.txt",
 				J:      FileState{Type: "regular", Blob: blobPtr(contentHash([]byte("one")).String()), Size: 3, Mode: 0o644},
 				ImageJ: NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst},
 				Credential: ProgramCredential{
-					CredentialID: "cred-1", Project: operationProject, Copy: f.copyState(),
+					CredentialID: "cred-1", Project: operationProject, Copy: f.currentCopy(t),
 					HostRunNo: 1, OperationID: "op:attempt",
 					Program:      Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 					DirtyVersion: 2,
@@ -71,9 +71,9 @@ func programKindCases() []kindCase {
 		{kind: "save_verified", op: "op:verified", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&SaveVerifiedAsk{
 				Project: operationProject, Obligation: programObligation, SaveOp: "op:save",
-				AttemptOp: "op:save", Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.copyState(),
+				AttemptOp: "op:save", Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.currentCopy(t),
 				Credential: ProgramCredential{
-					CredentialID: "cred-1", Project: operationProject, Copy: f.copyState(),
+					CredentialID: "cred-1", Project: operationProject, Copy: f.currentCopy(t),
 					HostRunNo: 1, OperationID: "op:attempt",
 					Program:      Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 					DirtyVersion: 2,
@@ -84,7 +84,7 @@ func programKindCases() []kindCase {
 		{kind: "program_loss", op: "op:loss", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&ProgramLossAsk{
 				Project: operationProject, Obligation: programObligation, AttemptOp: "op:verified",
-				CredentialID: "cred-1", Copy: f.copyState(),
+				CredentialID: "cred-1", Copy: f.currentCopy(t),
 				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Reason: "user",
 				ContentRef: f.treeFirst, DecisionID: "decision-9",
 			}, &ProgramLossOut{AtUTCns: 36})
@@ -92,19 +92,19 @@ func programKindCases() []kindCase {
 		{kind: "load_intent", op: "op:load", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&LoadIntentAsk{
 				Project: operationProject, Obligation: programObligation, ParentSwitchOp: "op:switch",
-				AttemptOp: "op:attempt", Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.copyState(),
+				AttemptOp: "op:attempt", Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.currentCopy(t),
 				SourceV:       VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
 				SourceProgram: &Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 				SourceHigh:    2, SourceSavedThrough: 1,
-				TargetC:       f.copyState(),
+				TargetC:       f.currentCopy(t),
 				TargetV:       VersionRef{LineID: f.first.Line, NodeID: f.first.ID},
 				TargetProgram: Program{InstanceID: "prog-2", EngineeringProjectID: "eng-2"},
 				ExpectedTree:  f.treeSecond,
 				Credential: ProgramCredential{
-					CredentialID: "cred-2", Project: operationProject, Copy: f.copyState(),
+					CredentialID: "cred-2", Project: operationProject, Copy: f.currentCopy(t),
 					HostRunNo: 1, OperationID: "op:attempt",
 					Program:      Program{InstanceID: "prog-2", EngineeringProjectID: "eng-2"},
-					DirtyVersion: 1,
+					DirtyVersion: 1, TargetNode: &f.first.ID, ExpectedHash: f.treeSecond,
 				},
 				RestoreRef: holderRef(t, f.store, "op:restore", "restore_prepared"),
 			}, &LoadIntentOut{AtUTCns: 39})
@@ -113,13 +113,13 @@ func programKindCases() []kindCase {
 			return wrap(&ProgramStartAsk{
 				Project: operationProject, Obligation: programObligation, AttemptOp: "op:load",
 				CredentialID: "cred-2", IssuedOwner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
-				Copy: f.copyState(), Action: "load", ArmID: "arm-1",
+				Copy: f.currentCopy(t), Action: "load", ArmID: "arm-1",
 			}, &ProgramStartOut{AtUTCns: 37})
 		}},
 		{kind: "program_retire", op: "op:retire", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&ProgramRetireAsk{
 				Project: operationProject, Obligation: programObligation, AttemptOp: "op:start",
-				CredentialID: "cred-2", Copy: f.copyState(),
+				CredentialID: "cred-2", Copy: f.currentCopy(t),
 				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Reason: "unused",
 			}, &ProgramRetireOut{AtUTCns: 38})
 		}},
@@ -128,7 +128,7 @@ func programKindCases() []kindCase {
 			// names no image, and an absent field must not crash the store.
 			return wrap(&BoundarySavedAsk{
 				Project: operationProject, Obligation: f.obligation,
-				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.copyState(),
+				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, Copy: f.currentCopy(t),
 				SaveOp: "op:save", SourceV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
 				EndObservation: Observation{
 					BaseTree: f.treeFirst, ResultTree: f.treeSecond, ClassificationTree: f.treeFirst,
@@ -140,7 +140,7 @@ func programKindCases() []kindCase {
 			// The paired image is absent: the run installed no paired node.
 			return wrap(&ObligationFinishAsk{
 				Project: operationProject, Obligation: f.obligation,
-				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, LastC: f.copyState(),
+				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, LastC: f.currentCopy(t),
 				SaveOp: "op:save", Reason: "saved",
 				OpeningRef: refPtr(holderRef(t, f.store, "op:run-established", "run_established")),
 			}, &ObligationFinishOut{AtUTCns: 41, Node: f.first.ID, Line: f.second.Line, Generation: 1})

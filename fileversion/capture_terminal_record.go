@@ -52,6 +52,7 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 		for _, version := range ask.ClearedVersions {
 			delete(obligation.Dirty, version)
 		}
+		idx.clearVersions(obligation.Copy, ask.ClearedVersions)
 		obligation.Finished = true
 		idx.releaseHolders("obligation_finish")
 		idx.addHolder(r.Op, "obligation_finish", r.Seq, refs, "the finished obligation holds its node")

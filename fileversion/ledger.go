@@ -30,6 +30,9 @@ type LedgerState struct {
 	// Conflicts are the open start conflicts, in conflict-ID order.
 	Conflicts []ConflictSummary
 
+	// Programs are the resident programs, in instance-ID order.
+	Programs []ProgramSummary
+
 	// Pending are the operations that need a recovery before ordinary
 	// work may start.
 	Pending []PendingSummary
@@ -197,6 +200,7 @@ func ledgerStateOf(idx *index, project string) LedgerState {
 	})
 	state.Pending = pendingWorkOf(idx)
 	state.Notifications = notificationsOf(idx)
+	state.Programs = programSummariesOf(idx)
 	return state
 }
 

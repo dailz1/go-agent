@@ -35,11 +35,15 @@ func (idx *index) planLoadIntent(r record, ask *LoadIntentAsk, _ *LoadIntentOut)
 	if ask.TargetV.NodeID != 0 && !idx.alive(ask.TargetV.NodeID) {
 		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", ask.TargetV.NodeID)
 	}
+	if err := checkLoadCredential(idx, ask); err != nil {
+		return recordRefs{}, nil, err
+	}
 	refs := recordRefs{
 		Nodes:   compactNodes(ask.TargetV.NodeID, ask.SourceV.NodeID),
 		Objects: rootHash(ask.ExpectedTree),
 	}
 	return refs, func() {
+		idx.ext.credentials[ask.Credential.CredentialID] = string(ask.AttemptOp)
 		idx.addHolder(r.Op, "load_intent", r.Seq, refs, "the pending load holds both sides")
 	}, nil
 }

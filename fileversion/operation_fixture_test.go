@@ -1,6 +1,7 @@
 package fileversion
 
 import (
+	"errors"
 	"slices"
 	"testing"
 )
@@ -192,6 +193,28 @@ func (f *operationFixture) planSeal() PlanSeal {
 // copyState returns the copy of the fixture.
 func (f *operationFixture) copyState() CopyState {
 	return CopyState{CopyID: f.copyID, RegistrationID: "reg-1", Generation: 1}
+}
+
+// currentCopy returns the copy the ledger holds right now.
+//
+// The catalog binds the copy more than once, so a record of a later case
+// names the copy of the ledger and not the one the fixture started with.
+func (f *operationFixture) currentCopy(t *testing.T) CopyState {
+	t.Helper()
+	var out CopyState
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		state, ok := idx.ext.copies[f.copyID]
+		if !ok {
+			return errors.New("the copy of the fixture is not registered")
+		}
+		out = CopyState{
+			CopyID:         state.CopyID,
+			RegistrationID: state.Registration.RegistrationID,
+			Generation:     state.Generation,
+		}
+		return nil
+	}))
+	return out
 }
 
 // thread returns the thread of the fixture.

@@ -1,10 +1,29 @@
 package fileversion
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // The program lane holds the resident programs: the boundary they open, the
 // instance they attach, the dirty version they carry and the save they
 // prepare.
+
+// The states a program instance is attached in.
+const (
+	// programStateClean is an instance with a verified matching paired
+	// content and without unsaved changes.
+	programStateClean = "clean"
+
+	// programStateUnpaired is an instance without a paired point. It opens
+	// a baseline save duty: the high water is one and the saved through
+	// mark is zero.
+	programStateUnpaired = "unpaired"
+
+	// programStateUnloaded is an instance of an independent directory. It
+	// holds no paired point and no save duty.
+	programStateUnloaded = "unloaded"
+)
 
 // programRecordPlanners maps the kinds of the program lane to their
 // validation.
@@ -40,8 +59,8 @@ func (idx *index) planBoundaryOpen(r record, ask *BoundaryOpenAsk, out *Boundary
 	if ask.Version.NodeID != 0 && !idx.alive(ask.Version.NodeID) {
 		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", ask.Version.NodeID)
 	}
-	if len(out.NewRunNos) == 1 && out.HostRunNo != out.NewRunNos[0] {
-		return recordRefs{}, nil, fmt.Errorf("the run number %d is not the assigned one", out.HostRunNo)
+	if err := idx.checkBoundaryRun(ask, out); err != nil {
+		return recordRefs{}, nil, err
 	}
 	refs := recordRefs{
 		Nodes: compactNodes(ask.Version.NodeID),
@@ -68,20 +87,54 @@ func (idx *index) planBoundaryOpen(r record, ask *BoundaryOpenAsk, out *Boundary
 	}, nil
 }
 
+// checkBoundaryRun verifies the host run number of a boundary.
+//
+// A boundary is not a new kernel run. Without an enclosing run it takes a
+// host task number from the assigned run numbers; with one it inherits the
+// run number of its parent.
+func (idx *index) checkBoundaryRun(ask *BoundaryOpenAsk, out *BoundaryOpenOut) error {
+	if ask.ParentO == nil {
+		if len(out.NewRunNos) != 1 || out.HostRunNo != out.NewRunNos[0] {
+			return fmt.Errorf("the boundary without an enclosing run names no assigned host run number")
+		}
+		return nil
+	}
+	parent, ok := idx.ext.obligations[string(*ask.ParentO)]
+	if !ok {
+		return fmt.Errorf("the parent obligation %q is not open", *ask.ParentO)
+	}
+	if len(out.NewRunNos) != 0 {
+		return fmt.Errorf("the boundary with an enclosing run allocates no host run number")
+	}
+	if out.HostRunNo != parent.RunNo {
+		return fmt.Errorf("the boundary names the host run %d, not the run %d of its parent",
+			out.HostRunNo, parent.RunNo)
+	}
+	return nil
+}
+
 // planProgramAttach gives a program an instance identity that is never
-// reused. An unpaired program opens a save duty with a high water of one.
+// reused. An unpaired program opens a baseline save duty with a high water
+// of one.
 func (idx *index) planProgramAttach(r record, ask *ProgramAttachAsk, _ *ProgramAttachOut) (recordRefs, func(), error) {
 	if err := idx.requireObligationKind(ask.Obligation, "boundary_open"); err != nil {
 		return recordRefs{}, nil, err
 	}
-	if ask.Program.InstanceID == "" {
-		return recordRefs{}, nil, fmt.Errorf("the program has no instance")
+	if ask.Program.InstanceID == "" || ask.Program.EngineeringProjectID == "" {
+		return recordRefs{}, nil, fmt.Errorf("the program names no instance or no engineering project")
 	}
 	if _, exists := idx.ext.programs[ask.Program.InstanceID]; exists {
 		return recordRefs{}, nil, fmt.Errorf("the program instance %q is already attached", ask.Program.InstanceID)
 	}
 	switch ask.State {
-	case "paired", "unpaired":
+	case programStateClean:
+		if ask.PairedNode == nil || ask.PairedTree == "" {
+			return recordRefs{}, nil, fmt.Errorf("the clean program names no paired point")
+		}
+	case programStateUnpaired, programStateUnloaded:
+		if ask.PairedNode != nil || ask.PairedTree != "" {
+			return recordRefs{}, nil, fmt.Errorf("the %s program names a paired point", ask.State)
+		}
 	default:
 		return recordRefs{}, nil, fmt.Errorf("unknown program state %q", ask.State)
 	}
@@ -93,15 +146,31 @@ func (idx *index) planProgramAttach(r record, ask *ProgramAttachAsk, _ *ProgramA
 		Objects: rootHash(ask.PairedTree),
 	}
 	return refs, func() {
-		high := uint64(1)
-		dirty := ask.State == "unpaired"
-		idx.ext.programs[ask.Program.InstanceID] = &programState{
-			InstanceID: ask.Program.InstanceID,
-			PairedTree: ask.PairedTree,
-			Obligation: ask.Obligation,
-			High:       high,
-			Dirty:      dirty,
+		high, savedThrough := uint64(1), uint64(1)
+		if ask.State == programStateUnpaired {
+			savedThrough = 0
 		}
+		if ask.State == programStateUnloaded {
+			high, savedThrough = 0, 0
+		}
+		program := &programState{
+			InstanceID:           ask.Program.InstanceID,
+			EngineeringProjectID: ask.Program.EngineeringProjectID,
+			PairedTree:           ask.PairedTree,
+			Obligation:           ask.Obligation,
+			Copy:                 ask.Copy,
+			State:                ask.State,
+			High:                 high,
+			SavedThrough:         savedThrough,
+			Outstanding:          map[uint64]bool{},
+		}
+		if ask.State == programStateUnpaired {
+			program.Outstanding[1] = true
+			if duty, ok := idx.ext.obligations[string(ask.Obligation)]; ok {
+				duty.Dirty[1] = true
+			}
+		}
+		idx.ext.programs[ask.Program.InstanceID] = program
 		idx.addHolder(r.Op, "program_attach", r.Seq, refs, "the program holds its paired point")
 	}, nil
 }
@@ -113,7 +182,15 @@ func (idx *index) planDirtyBump(r record, ask *DirtyBumpAsk, _ *DirtyBumpOut) (r
 	if !ok {
 		return recordRefs{}, nil, fmt.Errorf("obligation %q is not open", ask.Obligation)
 	}
-	if ask.NewVersion != ask.PreviousVersion+1 {
+	if ask.PreviousVersion == math.MaxUint64 {
+		return recordRefs{}, nil, fmt.Errorf("the dirty version %d cannot be followed by another one: %w",
+			ask.PreviousVersion, ErrInvalid)
+	}
+	next, err := nextDirtyVersion(ask.PreviousVersion)
+	if err != nil {
+		return recordRefs{}, nil, err
+	}
+	if ask.NewVersion != next {
 		return recordRefs{}, nil, fmt.Errorf("the version %d does not follow %d", ask.NewVersion, ask.PreviousVersion)
 	}
 	program, ok := idx.ext.programs[ask.Program.InstanceID]
@@ -123,78 +200,25 @@ func (idx *index) planDirtyBump(r record, ask *DirtyBumpAsk, _ *DirtyBumpOut) (r
 	if program.High != ask.PreviousVersion {
 		return recordRefs{}, nil, fmt.Errorf("the high water of the program is %d, not %d", program.High, ask.PreviousVersion)
 	}
+	if program.Copy.CopyID != ask.Copy.CopyID {
+		return recordRefs{}, nil, fmt.Errorf("the program holds the copy %q, not %q", program.Copy.CopyID, ask.Copy.CopyID)
+	}
 	refs := recordRefs{Objects: rootHash(program.PairedTree)}
 	return refs, func() {
 		program.High = ask.NewVersion
-		program.Dirty = true
+		program.Outstanding[ask.NewVersion] = true
 		obligation.Dirty[ask.NewVersion] = true
 		idx.addHolder(r.Op, "dirty_bump", r.Seq, refs, "the dirty program holds its paired point")
 	}, nil
 }
 
-// planSaveIntent registers one unused attempt of a save. It pins the
-// source, the last paired point, the stage and the reservations.
-func (idx *index) planSaveIntent(r record, ask *SaveIntentAsk, _ *SaveIntentOut) (recordRefs, func(), error) {
-	if _, ok := idx.ext.obligations[string(ask.Obligation)]; !ok {
-		return recordRefs{}, nil, fmt.Errorf("obligation %q is not open", ask.Obligation)
+// nextDirtyVersion returns the version that follows the given one.
+//
+// The counter of the versions cannot wrap: the version after the highest
+// one does not exist.
+func nextDirtyVersion(previous uint64) (uint64, error) {
+	if previous == math.MaxUint64 {
+		return 0, fmt.Errorf("the dirty version %d cannot be followed by another one: %w", previous, ErrInvalid)
 	}
-	if _, ok := idx.ext.programs[ask.Program.InstanceID]; !ok {
-		return recordRefs{}, nil, fmt.Errorf("the program instance %q is not attached", ask.Program.InstanceID)
-	}
-	switch ask.Mode {
-	case "inPlace", "export":
-	default:
-		return recordRefs{}, nil, fmt.Errorf("unknown save mode %q", ask.Mode)
-	}
-	if err := boundedList("the reservations of the save", len(ask.ReservationIDs)); err != nil {
-		return recordRefs{}, nil, err
-	}
-	if ask.Credential.DirtyVersion != ask.High {
-		return recordRefs{}, nil, fmt.Errorf("the credential carries version %d, not %d", ask.Credential.DirtyVersion, ask.High)
-	}
-	if ask.SaveOp == "" || ask.AttemptOp == "" {
-		return recordRefs{}, nil, fmt.Errorf("the save names no operation")
-	}
-	refs := recordRefs{
-		Nodes: compactNodes(ask.SourceV.NodeID),
-		Reservations: []reservationRef{
-			{Class: reservationStage, ID: ask.Stage.StageID},
-		},
-	}
-	for _, id := range ask.ReservationIDs {
-		refs.Reservations = append(refs.Reservations, reservationRef{Class: reservationStage, ID: id})
-	}
-	return refs, func() {
-		idx.addHolder(r.Op, "save_intent", r.Seq, refs, "the save intent holds its source")
-	}, nil
-}
-
-// planSavePrepared pins the image that was read from the disk and synced. It
-// cleans no dirty state.
-func (idx *index) planSavePrepared(r record, ask *SavePreparedAsk, _ *SavePreparedOut) (recordRefs, func(), error) {
-	if err := idx.requireOp(string(ask.SaveOp), "save_intent"); err != nil {
-		return recordRefs{}, nil, err
-	}
-	if ask.J.Type != "regular" || ask.J.Blob == nil {
-		return recordRefs{}, nil, fmt.Errorf("the prepared image is not a regular file")
-	}
-	if err := boundedList("the reservations of the preparation", len(ask.ReservationIDs)); err != nil {
-		return recordRefs{}, nil, err
-	}
-	if ask.ImageJ.NodeID != 0 && !idx.alive(ask.ImageJ.NodeID) {
-		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", ask.ImageJ.NodeID)
-	}
-	if err := idx.checkSeal(ask.PlanSeal); err != nil {
-		return recordRefs{}, nil, err
-	}
-	refs := recordRefs{
-		Nodes:   compactNodes(ask.ImageJ.NodeID),
-		Objects: append(fileStateRoots(&ask.J), nodeImageRoots(&ask.ImageJ)...),
-	}
-	for _, id := range ask.ReservationIDs {
-		refs.Reservations = append(refs.Reservations, reservationRef{Class: reservationStage, ID: id})
-	}
-	return refs, func() {
-		idx.addHolder(r.Op, "save_prepared", r.Seq, refs, "the prepared save holds its image")
-	}, nil
+	return previous + 1, nil
 }

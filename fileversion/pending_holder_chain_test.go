@@ -99,11 +99,11 @@ func (f *operationFixture) programChain(t *testing.T, attachOp, dirtyOp, saveOp 
 		Version: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
 		Thread:  threadPtr(f.thread()), Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
 		SaveOp: "op:save", LoadOp: "op:load",
-	}, &BoundaryOpenOut{AtUTCns: 10, NewRunNos: []uint64{2}, HostRunNo: 2})
+	}, &BoundaryOpenOut{AtUTCns: 10, HostRunNo: 1})
 	appendRecord(t, f.store, attachOp, &ProgramAttachAsk{
 		Project: operationProject, Obligation: programObligation, Copy: f.copyState(),
 		Program: Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
-		State:   "paired",
+		State:   "unpaired",
 	}, &ProgramAttachOut{AtUTCns: 10})
 	appendRecord(t, f.store, dirtyOp, &DirtyBumpAsk{
 		Project: operationProject, Obligation: f.obligation, CausingOp: "op:cause", Copy: f.copyState(),
@@ -119,7 +119,7 @@ func (f *operationFixture) programChain(t *testing.T, attachOp, dirtyOp, saveOp 
 		Credential: ProgramCredential{
 			CredentialID: "cred-1", Project: operationProject, Copy: f.copyState(), HostRunNo: 1,
 			OperationID: "op:attempt", Program: Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
-			DirtyVersion: 2,
+			DirtyVersion: 2, ExportDirID: "stage-1",
 		},
 		Mode:  "export",
 		Stage: ProgramStage{StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out", FsID: "fs-1", HandleType: "dir"},
@@ -163,7 +163,7 @@ func (f *operationFixture) loadIntent(t *testing.T, op string, node NodeID) {
 		Credential: ProgramCredential{
 			CredentialID: "cred-2", Project: operationProject, Copy: f.copyState(), HostRunNo: 1,
 			OperationID: "op:attempt", Program: Program{InstanceID: "prog-2", EngineeringProjectID: "eng-2"},
-			DirtyVersion: 1,
+			DirtyVersion: 1, TargetNode: &node, ExpectedHash: f.treeSecond,
 		},
 		RestoreRef: restore,
 	}, &LoadIntentOut{AtUTCns: 14})

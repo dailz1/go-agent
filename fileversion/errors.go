@@ -80,6 +80,21 @@ var (
 	// ErrObligationClosed is returned when a caller tries to open a duty
 	// that was already closed. The caller names the next duty instead.
 	ErrObligationClosed = errors.New("fileversion: obligation closed")
+
+	// ErrProgramIdentityMismatch is returned when a program credential
+	// names another project, copy, instance or engineering project than
+	// the attempt it was issued for.
+	ErrProgramIdentityMismatch = errors.New("fileversion: program identity mismatch")
+
+	// ErrProgramReceiptMismatch is returned when a receipt or a live
+	// status names another operation or another content hash than the
+	// attempt it answers for.
+	ErrProgramReceiptMismatch = errors.New("fileversion: program receipt mismatch")
+
+	// ErrDirtyVersionChanged is returned when a credential or a live
+	// status carries another dirty version than the one the attempt was
+	// issued for.
+	ErrDirtyVersionChanged = errors.New("fileversion: dirty version changed")
 )
 
 // ErrQuotaExceeded is the sentinel every *QuotaError matches with
