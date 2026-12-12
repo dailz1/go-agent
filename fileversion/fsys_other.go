@@ -19,3 +19,9 @@ func platformSupported() bool { return false }
 func devInoOf(info os.FileInfo) (devInode, bool) {
 	return devInode{}, false
 }
+
+// changeStamp is unreachable while platformSupported is false: no
+// platform outside Linux offers the indicator.
+func changeStamp(info os.FileInfo) (int64, bool) {
+	return 0, false
+}

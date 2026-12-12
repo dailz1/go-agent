@@ -34,3 +34,14 @@ func devInoOf(info os.FileInfo) (devInode, bool) {
 	}
 	return devInode{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}, true
 }
+
+// changeStamp extracts the change indicator of a FileInfo: the time the
+// inode last changed, in nanoseconds. It reports false when the platform
+// offers no such indicator.
+func changeStamp(info os.FileInfo) (int64, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return st.Ctim.Nano(), true
+}
