@@ -3,8 +3,7 @@ package fileversion
 import (
 	"go/parser"
 	"go/token"
-	"io/fs"
-	"path/filepath"
+	"os"
 	"strings"
 	"testing"
 )
@@ -14,22 +13,27 @@ import (
 // standard-library path (no dot in the first path element). An import of
 // the go-agent module itself is equally forbidden — the kernel must never
 // be reachable from here, in either direction.
+//
+// Only this package's own files are checked. A subdirectory is a separate
+// package with its own contract: fileversion/host is the agent-facing
+// satellite and is allowed to import the kernel.
 func TestDependencies_StdlibOnly(t *testing.T) {
-	const root = "."
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read package directory: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
 		}
-		if d.IsDir() {
-			return nil
-		}
+		path := entry.Name()
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
+			continue
 		}
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
 		if err != nil {
-			return err
+			t.Fatalf("parse %s: %v", path, err)
 		}
 		for _, imp := range file.Imports {
 			p := strings.Trim(imp.Path.Value, `"`)
@@ -39,9 +43,5 @@ func TestDependencies_StdlibOnly(t *testing.T) {
 			t.Errorf("%s: import %q: only standard-library imports are allowed here; module imports (github.com/dailz1/go-agent/...) are forbidden in this package",
 				path, p)
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk package sources: %v", err)
 	}
 }
