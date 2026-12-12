@@ -514,9 +514,14 @@ func TestPostHardErrorLeavesPendingWork(t *testing.T) {
 	if hash := f.contentHash(t, node, "a.txt"); hash != qaBlobHash([]byte("one")) {
 		t.Fatalf("the copy shows %v, want the bytes of the state before the call", hash)
 	}
-	// The session still owes the work of the record.
-	if err := f.session.Close(t.Context()); !errors.Is(err, fileversion.ErrPendingWork) {
+	// The session still owes the work of the record, and the Close names
+	// the records it owes.
+	err := f.session.Close(t.Context())
+	if !errors.Is(err, fileversion.ErrPendingWork) {
 		t.Fatalf("the close of the session returned %v, want ErrPendingWork", err)
+	}
+	if count, mentioned := owedRecordsOf(err); !mentioned || count != 1 {
+		t.Fatalf("the close of the session returned %v, want the count of the records it owes", err)
 	}
 }
 
