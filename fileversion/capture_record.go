@@ -97,12 +97,12 @@ func (idx *index) planScanResult(r record, ask *ScanResultAsk, out *ScanResultOu
 		if !ok {
 			return recordRefs{}, nil, fmt.Errorf("obligation %q is not open", *ask.Obligation)
 		}
-		if ask.Phase == "opening" && !obligation.Established {
-			return recordRefs{}, nil, fmt.Errorf("the opening scan has no established run")
+		if (ask.Phase == "opening" || ask.Phase == "roundEnd") && !obligation.Established {
+			return recordRefs{}, nil, fmt.Errorf("the %s scan has no established run", ask.Phase)
 		}
 	}
 	switch ask.Phase {
-	case "opening", "openingHeld", "manual", "refusedPre":
+	case "opening", "openingHeld", "roundEnd", "manual", "refusedPre":
 	default:
 		return recordRefs{}, nil, fmt.Errorf("unknown scan phase %q", ask.Phase)
 	}

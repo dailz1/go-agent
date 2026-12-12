@@ -127,6 +127,11 @@ func TestEstablishmentWithoutRunStartHook(t *testing.T) {
 
 // TestRunWaitsForTheFileSavePoint checks that the run waits for the
 // finishing work and that a stopped waiter does not cancel it.
+//
+// The savepoint of a run is the pair of the round: the opening the run
+// published and the round-end node the independent end-of-round scan
+// committed. The two are the same node only when the round changed
+// nothing.
 func TestRunWaitsForTheFileSavePoint(t *testing.T) {
 	f := newRunFixture(t)
 	run, err := f.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-4"})
@@ -151,13 +156,24 @@ func TestRunWaitsForTheFileSavePoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WaitStart: %v", err)
 	}
-	if start.Node != savepoint.Node {
-		t.Fatalf("the round-start result points at %v, the savepoint at %v", start.Node, savepoint.Node)
+	if savepoint.Opening != start.Node {
+		t.Fatalf("the savepoint is paired with the node %v, the round start published %v",
+			savepoint.Opening, start.Node)
+	}
+	if savepoint.Node == 0 {
+		t.Fatal("the savepoint names no node")
+	}
+	if savepoint.Line != start.Line {
+		t.Fatalf("the savepoint is on the line %v, the round start on the line %v",
+			savepoint.Line, start.Line)
 	}
 }
 
 // TestACancelledRunStillFinishesItsDuty checks that a caller that stops
 // waiting does not cancel the finishing work of the run.
+//
+// The cancelled run finishes its duty like every other run: the round is
+// saved, the duty is closed and the seat is given back.
 func TestACancelledRunStillFinishesItsDuty(t *testing.T) {
 	f := newRunFixture(t)
 	f.provider.gate = make(chan struct{})
@@ -175,12 +191,15 @@ func TestACancelledRunStillFinishesItsDuty(t *testing.T) {
 	<-f.provider.entered
 	cancel()
 	<-done
-	duties := f.ledger(t).Obligations
-	if len(duties) != 1 {
-		t.Fatalf("the ledger holds %d duties, want one", len(duties))
+	if duties := f.ledger(t).Obligations; len(duties) != 0 {
+		t.Fatalf("the ledger holds %d open duties, want none", len(duties))
 	}
-	if !duties[0].Exited {
-		t.Fatal("the cancelled run did not record its exit")
+	savepoint, err := run.WaitSaved(t.Context())
+	if err != nil {
+		t.Fatalf("WaitSaved: %v", err)
+	}
+	if !savepoint.Saved {
+		t.Fatalf("the cancelled run committed no savepoint: %s", savepoint.Reason)
 	}
 	seat, err := f.session.workspace.Acquire(t.Context(), fileversion.AdmissionRequest{
 		CopyID: "copy-1", Thread: f.session.threadRef(), Mode: "write",

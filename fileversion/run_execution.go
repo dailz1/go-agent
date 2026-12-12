@@ -230,6 +230,9 @@ func (w *Workspace) ClaimObligation(ctx context.Context, req ClaimObligationRequ
 
 // OpeningRecord is the committed opening of one duty.
 type OpeningRecord struct {
+	// Ref is the record reference of the committed opening.
+	Ref RecordRef
+
 	// Node is the committed node of the opening.
 	Node NodeID
 
@@ -274,6 +277,7 @@ func (w *Workspace) CommittedOpening(ctx context.Context, obligation ObligationI
 			return err
 		}
 		out = OpeningRecord{
+			Ref:        RecordRef{Seq: receipt.seq, Op: string(OpeningOperation(obligation)), Step: "scan_result"},
 			Node:       result.Node,
 			Line:       result.Line,
 			Window:     result.Window,

@@ -20,15 +20,38 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 		return recordRefs{}, nil, fmt.Errorf("obligation %q is not open", ask.Obligation)
 	}
 	switch ask.Reason {
-	case "saved", "setupNotEstablished", "cancelledReadOnlyResume", "explicitDisposition":
+	case FinishSaved, FinishSetupNotEstablished, FinishCancelledReadOnlyResume, FinishExplicitDisposition:
 	default:
 		return recordRefs{}, nil, fmt.Errorf("unknown finish reason %q", ask.Reason)
 	}
-	if ask.Reason == "saved" && !obligation.Established {
+	if ask.Reason == FinishSaved && !obligation.Established {
 		return recordRefs{}, nil, fmt.Errorf("a saved obligation has no established run")
 	}
-	if ask.Reason == "saved" && !obligation.Exited {
+	if ask.Reason == FinishSaved && !obligation.Exited {
 		return recordRefs{}, nil, fmt.Errorf("a saved obligation has no joined run")
+	}
+	if ask.Reason == FinishSaved && ask.PairedImage != nil && ask.PairedImage.NodeID != 0 {
+		line, ok := idx.lines[obligation.Version.LineID]
+		if !ok {
+			return recordRefs{}, nil, fmt.Errorf("the line %v of the duty does not exist", obligation.Version.LineID)
+		}
+		if !descendsFrom(idx, line.Head, ask.PairedImage.NodeID) {
+			return recordRefs{}, nil, fmt.Errorf("the head %v of the line %v is not the chain of the opening %v",
+				line.Head, line.ID, ask.PairedImage.NodeID)
+		}
+	}
+	if ask.BindingEffect != nil {
+		copyState, ok := idx.ext.copies[ask.BindingEffect.CopyID]
+		if !ok {
+			return recordRefs{}, nil, fmt.Errorf("the copy %q is not registered", ask.BindingEffect.CopyID)
+		}
+		if ask.BindingEffect.NewGeneration != copyState.Generation {
+			return recordRefs{}, nil, fmt.Errorf("the generation %d does not follow %d",
+				ask.BindingEffect.NewGeneration, copyState.Generation)
+		}
+		if ask.BindingEffect.NewV.NodeID != 0 && !idx.alive(ask.BindingEffect.NewV.NodeID) {
+			return recordRefs{}, nil, fmt.Errorf("node %v is not alive", ask.BindingEffect.NewV.NodeID)
+		}
 	}
 	if err := boundedList("the program receipts", len(ask.ProgramReceipts)); err != nil {
 		return recordRefs{}, nil, err
@@ -53,6 +76,18 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 			delete(obligation.Dirty, version)
 		}
 		idx.clearVersions(obligation.Copy, ask.ClearedVersions)
+		if ask.BindingEffect != nil {
+			if copyState, ok := idx.ext.copies[ask.BindingEffect.CopyID]; ok {
+				if out.Line != 0 {
+					copyState.Line = out.Line
+				}
+				copyState.Node = out.Node
+			}
+			effect := ask.BindingEffect
+			if effect.Thread.ThreadID != "" {
+				idx.ext.threads[threadKey(effect.Thread)] = effect.ExpectedAfter
+			}
+		}
 		obligation.Finished = true
 		idx.releaseHolders("obligation_finish")
 		idx.addHolder(r.Op, "obligation_finish", r.Seq, refs, "the finished obligation holds its node")

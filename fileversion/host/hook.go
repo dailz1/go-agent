@@ -435,40 +435,6 @@ func (r *Run) stopProof(ctx context.Context, pending *pendingCapture) (fileversi
 	return proof, nil
 }
 
-// sealPendingCapture settles a prepared record whose call never reached
-// its Post.
-//
-// The kernel calls the tool itself, and a Pre that ends the round never
-// reaches the Post: a call that was admitted and then cancelled leaves a
-// prepared record behind. The host side seals it when the writers never
-// started, and it never executes it. A call whose writer really ran is
-// not sealed here: the finishing work of the run joins the real writer.
-func (r *Run) sealPendingCapture(ctx context.Context) error {
-	pending := r.takePending()
-	if pending == nil {
-		return nil
-	}
-	proof, err := r.stopProof(ctx, pending)
-	if err != nil {
-		r.setPending(pending)
-		r.owePending(pending)
-		return err
-	}
-	if proof.Disposition != fileversion.DispositionNeverStarted || r.slot.enteredNow() {
-		// The writer really ran: the finishing work joins it.
-		r.setPending(pending)
-		r.owePending(pending)
-		return nil
-	}
-	if err := r.session.workspace.SealNeverStarted(ctx, pending.handle, proof); err != nil {
-		r.setPending(pending)
-		r.owePending(pending)
-		return fmt.Errorf("fileversion/host: the preparation of the call was not sealed: %w", err)
-	}
-	r.settlePending(pending)
-	return nil
-}
-
 // outcomeOf names how the call ended.
 //
 // The outcome is what the host observed: a tool that failed, a tool that

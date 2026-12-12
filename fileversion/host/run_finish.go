@@ -10,8 +10,11 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strconv"
 
+	"github.com/dailz1/go-agent/agent"
 	"github.com/dailz1/go-agent/fileversion"
 	"github.com/dailz1/go-agent/store"
 )
@@ -131,15 +134,38 @@ func (r *Run) sessionStart(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("fileversion/host: the thread %q holds %d run starts at or after the revision %d, want exactly one: %w",
 			r.request.ThreadID, len(found), head, ErrAmbiguousEstablishment)
 	}
+	r.rememberSessionProof(found[0])
 	return found[0].ID, nil
+}
+
+// rememberSessionProof records the session record that proves the
+// invocation.
+//
+// The host keeps the identity of the record alone: it never decodes the
+// payload of the kernel.
+func (r *Run) rememberSessionProof(record store.Record) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sessionProof = &fileversion.SessionRef{
+		Thread:   r.session.threadRef(),
+		Seq:      uint64(record.Seq),
+		RecordID: record.ID,
+		Kind:     record.Kind,
+		Schema:   uint64(record.Schema),
+	}
 }
 
 // finish performs the finishing work of the run.
 //
-// The work joins the invocation and the round-start scan, records the end of
-// the duty, gives the seat back and publishes the savepoint. It is not
-// cancelled by the caller: a caller that stops waiting for it does not
-// cancel the cleanup.
+// The work joins the invocation and the round-start scan, joins the real
+// writers, records the end of the duty, saves the round and gives the
+// seat back. It is not cancelled by the caller: a caller that stops
+// waiting for it does not cancel the cleanup.
+//
+// The order is fixed. The invocation, the round-start worker and the real
+// writers are joined first, the opening is committed or preserved, and
+// only then does the independent end-of-round scan run and the savepoint
+// frame close the duty. Nothing is released before that.
 func (r *Run) finish(ctx context.Context, class string) {
 	work := context.WithoutCancel(ctx)
 	r.mu.Lock()
@@ -157,6 +183,9 @@ func (r *Run) finish(ctx context.Context, class string) {
 	if token != nil {
 		if err := r.establish(work, "exitToken"); err != nil {
 			r.setSaveError(err)
+			if errors.Is(err, ErrAmbiguousEstablishment) {
+				r.markAmbiguous()
+			}
 		}
 	}
 	// The invocation is over: a scan that waits for an establishment that
@@ -172,30 +201,96 @@ func (r *Run) finish(ctx context.Context, class string) {
 		close(r.scanDone)
 	}
 	<-r.scanDone
-	// The cancellation gap: a call that was admitted and then cancelled
-	// leaves a prepared record behind. The host side seals it when the
-	// writers never started, and it never executes it.
-	if err := r.sealPendingCapture(work); err != nil {
+	// The real writers are joined before anything is released.
+	if err := r.joinWriters(work); err != nil {
 		r.setSaveError(err)
 	}
-	r.settleDuty(work, class)
+	r.recordExit(work, class)
+	if !r.establishedNow() {
+		reason := fileversion.FinishSetupNotEstablished
+		if class == ExitCancelledReadOnly {
+			reason = fileversion.FinishCancelledReadOnlyResume
+		}
+		r.closeDuty(work, reason)
+	}
 	r.publishSavepoint(work)
 	r.releaseSeat(work)
 	r.session.release(r)
 	close(r.finished)
 }
 
-// settleDuty records the end of the duty.
+// joinWriters joins the real writers of the run.
 //
-// An established run records its exit. A duty that never reached a run is
-// closed with one of the two no-run reasons: it installs no node and leaves
-// no save point.
-func (r *Run) settleDuty(ctx context.Context, class string) {
+// A call that was admitted and then cancelled leaves its prepared record
+// behind. A record whose writer never started is sealed and it executes
+// nothing. A record whose writer really ran is joined here: the stop
+// comes first and the capture settles after it.
+func (r *Run) joinWriters(ctx context.Context) error {
+	pending := r.takePending()
+	if pending == nil {
+		return nil
+	}
+	proof, err := r.stopProof(ctx, pending)
+	if err != nil {
+		r.setPending(pending)
+		r.owePending(pending)
+		return err
+	}
+	if proof.Disposition == fileversion.DispositionNeverStarted && !r.slot.enteredNow() {
+		err := r.session.withProject(func() error {
+			return r.session.workspace.SealNeverStarted(ctx, pending.handle, proof)
+		})
+		if err != nil {
+			r.setPending(pending)
+			r.owePending(pending)
+			return fmt.Errorf("fileversion/host: the preparation of the call was not sealed: %w", err)
+		}
+		r.settlePending(pending)
+		return nil
+	}
+	err = r.session.withProject(func() error {
+		var err error
+		_, err = r.session.workspace.Post(ctx, fileversion.CapturePostRequest{
+			Seat:    pending.seat,
+			Handle:  pending.handle,
+			Proof:   proof,
+			Outcome: "cancelled",
+		})
+		return err
+	})
+	if err != nil {
+		r.setPending(pending)
+		r.owePending(pending)
+		return fmt.Errorf("fileversion/host: the capture of the interrupted call did not settle: %w", err)
+	}
+	r.settlePending(pending)
+	return nil
+}
+
+// owedCapture reports that the run still owes a prepared record.
+//
+// A record that no Post could settle keeps the round unfinished: the
+// writers of the call are not known to have stopped, and the savepoint is
+// not written.
+func (r *Run) owedCapture() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pending != nil && r.pending.owed
+}
+
+// recordExit records the end of the invocation.
+//
+// The exit record carries the classification of the invocation: the class
+// of the exit, the final sentence of a complete reply and the flag that
+// says the reply was cut short. A run that never entered the session
+// records no exit: it closes its duty with a no-run reason instead.
+func (r *Run) recordExit(ctx context.Context, class string) {
 	r.mu.Lock()
 	duty := r.obligation
 	established := r.established
+	reply := r.reply
 	r.mu.Unlock()
-	if duty.Obligation == "" {
+	if duty.Obligation == "" || !established {
 		return
 	}
 	state, err := r.session.copyState(ctx)
@@ -203,30 +298,57 @@ func (r *Run) settleDuty(ctx context.Context, class string) {
 		r.setSaveError(err)
 		return
 	}
-	if established {
-		err := r.session.withProject(func() error {
-			_, err := r.session.workspace.RecordExecution(ctx, fileversion.ExecutionRecord{
-				Operation:  fileversion.OperationID(string(duty.Obligation) + ":exit"),
-				Obligation: duty.Obligation,
-				Kind:       "exit",
-				Owner:      duty.Owner,
-				ExitClass:  class,
-				LastC:      state,
-			})
-			return err
+	err = r.session.withProject(func() error {
+		_, err := r.session.workspace.RecordExecution(ctx, fileversion.ExecutionRecord{
+			Operation:     r.exitOperation(duty),
+			Obligation:    duty.Obligation,
+			Kind:          "exit",
+			Owner:         duty.Owner,
+			ExitClass:     class,
+			FinalSentence: finalSentence(reply, class),
+			Truncated:     truncated(reply),
+			LastC:         state,
 		})
-		if err != nil {
-			r.setSaveError(err)
-		}
+		return err
+	})
+	if err != nil {
+		r.setSaveError(err)
+	}
+}
+
+// exitOperation names the exit record of one attempt.
+//
+// The epoch of the owner is part of the name: a successor that takes the
+// duty over records its own exit, and the exit of the interrupted
+// attempt never stands in for it.
+func (r *Run) exitOperation(duty fileversion.RunObligation) fileversion.OperationID {
+	return fileversion.OperationID(string(duty.Obligation) + ":exit:" +
+		strconv.FormatUint(duty.Owner.ClaimEpoch, 10))
+}
+
+// closeDuty closes a duty that reached no run.
+//
+// The two no-run reasons install no node: the duty closes with the
+// provisional setup it recorded and the tree stays as it was. A duty whose
+// establishment is ambiguous stays open: it waits for an explicit
+// decision.
+func (r *Run) closeDuty(ctx context.Context, reason string) {
+	r.mu.Lock()
+	duty := r.obligation
+	established := r.established
+	ambiguous := r.ambiguous
+	r.mu.Unlock()
+	if duty.Obligation == "" || established || ambiguous {
 		return
 	}
-	reason := "setupNotEstablished"
-	if class == "cancelledReadOnly" {
-		reason = "cancelledReadOnlyResume"
+	state, err := r.session.copyState(ctx)
+	if err != nil {
+		r.setSaveError(err)
+		return
 	}
 	err = r.session.withProject(func() error {
 		return r.session.workspace.CloseObligation(ctx, fileversion.CloseObligationRequest{
-			Operation:  fileversion.OperationID(string(duty.Obligation) + ":finish"),
+			Operation:  r.finishOperation(duty),
 			Obligation: duty.Obligation,
 			Owner:      duty.Owner,
 			LastC:      state,
@@ -237,4 +359,37 @@ func (r *Run) settleDuty(ctx context.Context, class string) {
 	if err != nil {
 		r.setSaveError(err)
 	}
+}
+
+// finishOperation names the frame that closes one duty.
+//
+// The epoch of the owner is part of the name: the frame of a successor
+// never stands in for the frame of the attempt it took over.
+func (r *Run) finishOperation(duty fileversion.RunObligation) fileversion.OperationID {
+	return fileversion.OperationID(string(duty.Obligation) + ":finish:" +
+		strconv.FormatUint(duty.Owner.ClaimEpoch, 10))
+}
+
+// rememberReply records the final reply of the kernel.
+func (r *Run) rememberReply(reply *agent.DoneEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reply = reply
+}
+
+// markAmbiguous records that the evidence cannot tell a failed setup from
+// an established invocation.
+func (r *Run) markAmbiguous() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ambiguous = true
+}
+
+// startFailure returns the failure of the round-start barrier.
+//
+// The barrier carries the failure of the round-start scan. A run whose
+// round-start failed saved nothing, and the caller has to see it.
+func (r *Run) startFailure() error {
+	_, err := r.barrier.published()
+	return err
 }

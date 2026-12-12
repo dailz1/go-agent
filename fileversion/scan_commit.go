@@ -20,7 +20,7 @@ import (
 // immutable objects and the trees first and writes the record after them.
 
 // scanPhases are the capture phases a scan result may belong to.
-var scanPhases = []string{"opening", "openingHeld", "manual", "refusedPre"}
+var scanPhases = []string{"opening", "openingHeld", "roundEnd", "manual", "refusedPre"}
 
 // ScanCommitRequest is one request to publish the result of a full scan.
 type ScanCommitRequest struct {

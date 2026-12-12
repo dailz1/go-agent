@@ -65,6 +65,11 @@ type Run struct {
 	// established reports that the invocation entered the session.
 	established bool
 
+	// ambiguous reports that the evidence cannot tell a failed setup
+	// from an established invocation. The duty of such a run stays open
+	// and waits for an explicit decision.
+	ambiguous bool
+
 	// finishing reports that the finishing work is running.
 	finishing bool
 
@@ -99,6 +104,12 @@ type Run struct {
 	// token is the exit credential the kernel copied.
 	token *agent.SettlementToken
 
+	// reply is the final reply of the kernel, when it produced one.
+	reply *agent.DoneEvent
+
+	// sessionProof is the session record that proves the invocation.
+	sessionProof *fileversion.SessionRef
+
 	// establishedCh is closed when the invocation entered the session.
 	establishedCh chan struct{}
 
@@ -124,6 +135,9 @@ type Run struct {
 // seat, the binding check, the duty and the round-start scan happen when
 // the first event is pulled. Breaking out of the iteration is safe; the
 // finishing work still runs and the seat is given back.
+//
+// A failed round-start barrier reaches the caller: the run saved nothing,
+// and it must not look like a success.
 func (r *Run) Stream(ctx context.Context) iter.Seq2[agent.AgentEvent, error] {
 	return func(yield func(agent.AgentEvent, error) bool) {
 		if err := r.claim(); err != nil {
@@ -132,21 +146,39 @@ func (r *Run) Stream(ctx context.Context) iter.Seq2[agent.AgentEvent, error] {
 		}
 		if err := r.begin(ctx); err != nil {
 			yield(nil, err)
-			r.finish(ctx, "completed")
+			r.finish(ctx, ExitFailed)
 			return
 		}
 		stream, err := r.agent.RunStream(ctx, r.request.Input, r.runOptions()...)
 		if err != nil {
 			yield(nil, err)
-			r.finish(ctx, "completed")
+			r.finish(ctx, ExitFailed)
 			return
 		}
+		var failure error
+		var reply *agent.DoneEvent
+		broken := false
 		for event, err := range stream {
+			if err != nil && failure == nil {
+				failure = err
+			}
+			if done, ok := event.(agent.DoneEvent); ok {
+				reply = &done
+			}
 			if !yield(event, err) {
+				broken = true
 				break
 			}
 		}
-		r.finish(ctx, "completed")
+		class := exitClass(ctx, reply, failure)
+		r.rememberReply(reply)
+		r.finish(ctx, class)
+		if broken {
+			return
+		}
+		if err := r.startFailure(); err != nil {
+			yield(nil, err)
+		}
 	}
 }
 
@@ -209,22 +241,6 @@ func (r *Run) WaitStart(ctx context.Context) (StartResult, error) {
 	return r.barrier.wait(ctx)
 }
 
-// WaitSaved waits for the finishing work of the run.
-//
-// The wait ends when the finishing work settled. A caller that stops
-// waiting does not cancel the cleanup: the work goes on and the seat is
-// given back anyway.
-func (r *Run) WaitSaved(ctx context.Context) (SavepointResult, error) {
-	select {
-	case <-r.finished:
-	case <-ctx.Done():
-		return SavepointResult{}, ctx.Err()
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.savepoint, r.saveErr
-}
-
 // ToolHook is the mandatory tool hook of the run.
 //
 // The Pre phase admits the call and prepares it at the seat: the guard
@@ -264,17 +280,4 @@ func (r *Run) RoundContext(ctx context.Context, req agent.RoundContextRequest) (
 		return "", err
 	}
 	return fmt.Sprintf("copy=%s generation=%d line=%v", status.Copy, status.Generation, status.Line), nil
-}
-
-// RunExited copies the exit credential of the run.
-//
-// The callback only copies the token: the store and the ledger work happens
-// outside it, so the kernel is never held up by the host.
-func (r *Run) RunExited(token agent.SettlementToken) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.token == nil {
-		copied := token
-		r.token = &copied
-	}
 }

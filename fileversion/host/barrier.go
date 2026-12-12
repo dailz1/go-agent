@@ -53,11 +53,14 @@ type SavepointResult struct {
 	// Saved reports whether the run committed a file savepoint.
 	Saved bool
 
-	// Node is the committed node of the savepoint.
+	// Node is the committed node of the savepoint: the round-end node.
 	Node fileversion.NodeID
 
 	// Line is the line the savepoint belongs to.
 	Line fileversion.LineID
+
+	// Opening is the round-start node the savepoint is paired with.
+	Opening fileversion.NodeID
 
 	// Reason names why there is no savepoint.
 	Reason string
@@ -109,6 +112,13 @@ func (b *startBarrier) wait(ctx context.Context) (StartResult, error) {
 	case <-ctx.Done():
 		return StartResult{}, ctx.Err()
 	}
+	return b.published()
+}
+
+// published returns the published result of the barrier.
+//
+// The call never waits: it is made after the barrier closed.
+func (b *startBarrier) published() (StartResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.result, b.err

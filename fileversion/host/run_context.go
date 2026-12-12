@@ -14,17 +14,204 @@ import (
 	"github.com/dailz1/go-agent/fileversion"
 )
 
+// scanEndWorkspace is the seam of the end-of-round scan.
+//
+// The end-of-round scan is a scan of its own: it never stands in for the
+// round-start scan, and the round-start scan never stands in for it.
+var scanEndWorkspace = func(ctx context.Context, w *fileversion.Workspace, seat *fileversion.Seat, req fileversion.ScanRequest) (fileversion.ScanResult, error) {
+	return w.FullScan(ctx, seat, req)
+}
+
 // publishSavepoint records what the file side of the run committed.
 //
-// The savepoint of a run is the opening it published: a run that never
-// established leaves no save point at all.
+// The savepoint of a run is the pair of the round: the opening the run
+// published and the round-end node the independent end-of-round scan
+// committed. A run that never established or whose round-start failed
+// leaves no save point at all.
 func (r *Run) publishSavepoint(ctx context.Context) {
-	result, err := r.barrier.wait(ctx)
+	start, err := r.barrier.wait(ctx)
 	if err != nil {
 		r.setSavepoint(SavepointResult{Reason: err.Error()})
 		return
 	}
-	r.setSavepoint(SavepointResult{Saved: true, Node: result.Node, Line: result.Line})
+	if !r.establishedNow() {
+		r.setSavepoint(SavepointResult{Reason: "the run was never established"})
+		return
+	}
+	if r.owedCapture() {
+		// The writers of the run are not known to have stopped: the round
+		// is not saved and the duty waits for an explicit decision.
+		r.setSavepoint(SavepointResult{Reason: "the writers of the run did not stop"})
+		return
+	}
+	end, err := r.endScan(ctx, start)
+	if err != nil {
+		r.setSaveError(err)
+		r.setSavepoint(SavepointResult{Reason: err.Error()})
+		return
+	}
+	outcome, err := r.commitSavepoint(ctx, start, end)
+	if err != nil {
+		r.setSaveError(err)
+		r.setSavepoint(SavepointResult{Reason: err.Error()})
+		return
+	}
+	r.setSavepoint(SavepointResult{
+		Saved:   true,
+		Node:    outcome.Node,
+		Line:    outcome.Line,
+		Opening: start.Node,
+	})
+}
+
+// endScan is what the end-of-round scan of a run found.
+type endScan struct {
+	// out is what the commit of the scan produced.
+	out fileversion.ScanResultOut
+
+	// base is the node the scan was taken against.
+	base fileversion.VersionRef
+
+	// window is the window of the scan.
+	window fileversion.ScanWindow
+}
+
+// endScan runs the end-of-round scan of the run and commits its result.
+//
+// The scan is independent of the round-start scan: it reads the managed
+// root again, at the end of the round, and it commits a result of its
+// own. A round with no tool and no dirty program still scans.
+//
+// The scan is taken against the head of the run's own chain: the opening
+// the run published, advanced by the captures the run itself applied. A
+// line head that another holder advanced is not part of that chain, and
+// the scan of such a head is refused: the moved head is retained for an
+// explicit decision and never silently overwritten.
+func (r *Run) endScan(ctx context.Context, start StartResult) (endScan, error) {
+	r.mu.Lock()
+	duty := r.obligation
+	r.mu.Unlock()
+	var head fileversion.NodeID
+	err := r.session.withProject(func() error {
+		var err error
+		head, err = r.session.workspace.RunChainHead(ctx, duty.Obligation, start.Node)
+		return err
+	})
+	if err != nil {
+		return endScan{}, err
+	}
+	base := fileversion.VersionRef{LineID: start.Line, NodeID: head}
+	result, err := scanEndWorkspace(ctx, r.session.workspace, r.seatOf(), r.endScanRequest(base))
+	if err != nil {
+		return endScan{}, fmt.Errorf("fileversion/host: the end-of-round scan failed: %w", err)
+	}
+	state, err := r.session.copyState(ctx)
+	if err != nil {
+		return endScan{}, err
+	}
+	var out fileversion.ScanResultOut
+	err = r.session.withProject(func() error {
+		var err error
+		out, err = r.session.workspace.CommitScan(ctx, fileversion.ScanCommitRequest{
+			Seat:         r.seatOf(),
+			Occasion:     fileversion.ScanRoundEnd,
+			ScanOp:       fileversion.OperationID(string(duty.Obligation) + ":end"),
+			NodeOp:       fileversion.OperationID(string(duty.Obligation) + ":end:node"),
+			Obligation:   &duty.Obligation,
+			Phase:        "roundEnd",
+			Copy:         state,
+			Base:         base,
+			ExpectedHead: head,
+			Generation:   state.Generation,
+			Scope:        result.Scope,
+			Result:       result,
+		})
+		return err
+	})
+	if err != nil {
+		return endScan{}, fmt.Errorf("fileversion/host: the end-of-round scan was not committed: %w", err)
+	}
+	return endScan{out: out, base: base, window: result.Window}, nil
+}
+
+// endScanRequest is the request of the end-of-round scan.
+//
+// The scan reads the whole managed root. The version repository, the locks
+// and the session store are never part of it.
+func (r *Run) endScanRequest(base fileversion.VersionRef) fileversion.ScanRequest {
+	return fileversion.ScanRequest{
+		Occasion: fileversion.ScanRoundEnd,
+		Rules:    r.scopeRules(),
+		Base:     base,
+		Never:    r.session.neverPaths(),
+		Timeout:  r.session.scanTimeout,
+	}
+}
+
+// commitSavepoint writes the frame that closes the duty.
+//
+// The frame installs the pair of the round, advances the ordinary binding
+// to the round-end node and clears the dirty versions that match. The
+// facts of the completion are checked under the project lock: a stale
+// completion releases nothing.
+func (r *Run) commitSavepoint(ctx context.Context, start StartResult, end endScan) (fileversion.SavepointOutcome, error) {
+	r.mu.Lock()
+	duty := r.obligation
+	proof := r.sessionProof
+	r.mu.Unlock()
+	state, err := r.session.copyState(ctx)
+	if err != nil {
+		return fileversion.SavepointOutcome{}, err
+	}
+	var opening fileversion.OpeningRecord
+	err = r.session.withProject(func() error {
+		var err error
+		opening, _, err = r.session.workspace.CommittedOpening(ctx, duty.Obligation)
+		return err
+	})
+	if err != nil {
+		return fileversion.SavepointOutcome{}, err
+	}
+	effect := &fileversion.BindEffect{
+		Reason:        "savepoint",
+		CopyID:        state.CopyID,
+		NewR:          r.session.registration,
+		NewGeneration: state.Generation,
+		NewV:          fileversion.VersionRef{LineID: end.out.Line, NodeID: end.out.Node},
+		Thread:        r.session.threadRef(),
+		ExpectedAfter: fileversion.Expectation{
+			CopyID:             state.CopyID,
+			ExpectedLine:       end.out.Line,
+			ExpectedGeneration: state.Generation,
+			AnchorNode:         end.out.Node,
+		},
+	}
+	request := fileversion.Savepoint{
+		Operation:   r.finishOperation(duty),
+		Obligation:  duty.Obligation,
+		Owner:       duty.Owner,
+		LastC:       state,
+		SaveOp:      fileversion.SaveOperation(duty.Obligation),
+		Opening:     &opening.Ref,
+		OpeningNode: start.Node,
+		BaseNode:    end.base.NodeID,
+		Node:        end.out.Node,
+		Line:        end.out.Line,
+		Window:      end.window,
+		Session:     proof,
+		Binding:     effect,
+		Generation:  state.Generation,
+	}
+	var outcome fileversion.SavepointOutcome
+	err = r.session.withProject(func() error {
+		var err error
+		outcome, err = r.session.workspace.Savepoint(ctx, request)
+		return err
+	})
+	if err != nil {
+		return fileversion.SavepointOutcome{}, err
+	}
+	return outcome, nil
 }
 
 // releaseSeat gives the seat of the run back.

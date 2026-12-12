@@ -142,17 +142,28 @@ func TestOpeningKillRescansSameDutyNewWindow(t *testing.T) {
 	if scans == 0 {
 		t.Fatal("the restarted host reused the interrupted scan instead of scanning again")
 	}
-	duties := f.ledger(t).Obligations
-	if len(duties) != 1 {
-		t.Fatalf("the ledger holds %d duties, want one", len(duties))
+	run.mu.Lock()
+	adopted := run.obligation
+	run.mu.Unlock()
+	if adopted.Obligation != duty.Obligation {
+		t.Fatalf("the restarted host opened the duty %q, want %q", adopted.Obligation, duty.Obligation)
 	}
-	if duties[0].Obligation != duty.Obligation {
-		t.Fatalf("the restarted host opened the duty %q, want %q", duties[0].Obligation, duty.Obligation)
-	}
-	if duties[0].Owner.ClaimEpoch != 2 {
-		t.Fatalf("the restarted host holds the epoch %d, want 2", duties[0].Owner.ClaimEpoch)
+	if adopted.Owner.ClaimEpoch != 2 {
+		t.Fatalf("the restarted host holds the epoch %d, want 2", adopted.Owner.ClaimEpoch)
 	}
 	if _, err := run.WaitStart(t.Context()); err != nil {
 		t.Fatalf("the restarted host published no round-start result: %v", err)
+	}
+	// The round of the successor saves the duty it took over: the duty is
+	// closed and the ledger holds no open duty.
+	savepoint, err := run.WaitSaved(t.Context())
+	if err != nil {
+		t.Fatalf("WaitSaved: %v", err)
+	}
+	if !savepoint.Saved {
+		t.Fatalf("the successor committed no savepoint: %s", savepoint.Reason)
+	}
+	if duties := f.ledger(t).Obligations; len(duties) != 0 {
+		t.Fatalf("the ledger holds %d open duties, want none", len(duties))
 	}
 }
