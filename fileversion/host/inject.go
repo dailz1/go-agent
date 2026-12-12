@@ -98,7 +98,8 @@ func (g *Gate) Admit(ctx context.Context, name string, args json.RawMessage) (*O
 		return nil, fmt.Errorf("fileversion/host: the registration %q is refused: %w", registration.ID, err)
 	}
 	if g.state != nil && g.state.Switched() && !policy.AllowsAfterSwitch() {
-		return nil, fmt.Errorf("fileversion/host: the registration %q touches the workspace and the reply switched lines", registration.ID)
+		return nil, fmt.Errorf("fileversion/host: the registration %q touches the workspace and the reply switched lines: %w",
+			registration.ID, ErrReplan)
 	}
 	op := &Operation{Registration: registration}
 	if policy.Access == KnownTargets {

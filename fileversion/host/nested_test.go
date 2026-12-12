@@ -134,6 +134,11 @@ type nestedChildTool struct {
 	// session is the managed session of the fixture.
 	session *Session
 
+	// noApproval reports that the tool announces no approval. A
+	// registration that touches the workspace and asks for no approval
+	// still has to be refused once the reply switched lines.
+	noApproval bool
+
 	// counter counts the executions and the writes of the fixture.
 	counter *hookCounter
 
@@ -164,7 +169,7 @@ func (t *nestedChildTool) Info() tool.ToolInfo {
 	return tool.ToolInfo{
 		Name:             "nested",
 		Description:      "writes one path under the operation of the parent",
-		RequiresApproval: true,
+		RequiresApproval: !t.noApproval,
 	}
 }
 

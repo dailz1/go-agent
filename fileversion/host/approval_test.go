@@ -486,9 +486,7 @@ func TestSwitchThenReadShellSwitchNoPreviewOrCredential(t *testing.T) {
 // noteRoundOf returns the logical round the run observed.
 func (r *Run) noteRoundOf(t *testing.T) int {
 	t.Helper()
-	r.approvals.mu.Lock()
-	defer r.approvals.mu.Unlock()
-	return r.approvals.round
+	return r.rounds.roundNow()
 }
 
 // TestUnknownWriterTwoApprovals checks that an unknown write set needs two

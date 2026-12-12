@@ -336,7 +336,13 @@ func TestMandatoryOptionsWinOverCallerOptions(t *testing.T) {
 		t.Errorf("the store of the caller holds %d records of the run, want none", len(records))
 	}
 	seen := provider.seenMessages()
-	if !capOverlaySeen(seen, "copy=copy-1") {
+	// The environment of the session carries four short codes and no
+	// name: the marker is the line the session published for the round.
+	line, err := run.RoundContext(t.Context(), agent.RoundContextRequest{Round: 0, ThreadID: "th-1"})
+	if err != nil {
+		t.Fatalf("RoundContext: %v", err)
+	}
+	if !capOverlaySeen(seen, line) {
 		t.Errorf("the model saw no round context of the session: %v", seen)
 	}
 	if capOverlaySeen(seen, "caller-overlay") {

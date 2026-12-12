@@ -214,6 +214,9 @@ func (r *Run) finish(ctx context.Context, class string) {
 		r.closeDuty(work, reason)
 	}
 	r.publishSavepoint(work)
+	// The description of the round goes on the node the run installed.
+	// The nodes the run inherited keep the description they have.
+	r.describeRound(work, class)
 	r.releaseSeat(work)
 	r.session.release(r)
 	close(r.finished)

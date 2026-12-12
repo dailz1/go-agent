@@ -51,9 +51,19 @@ func TestTheMandatoryOptionsSurviveManagedExecution(t *testing.T) {
 	if start.Node == 0 {
 		t.Fatal("the published result carries no node")
 	}
-	if !overlaySeen(f.provider.lastMessages(), "copy=copy-1") {
-		t.Fatalf("the model saw no round context of the host: %v", f.provider.lastMessages())
+	// The environment of the host carries four short codes and no name:
+	// the marker is the line the host published for the round.
+	line, err := run.RoundContext(t.Context(), agent.RoundContextRequest{Round: 0, ThreadID: "th-1"})
+	if err != nil {
+		t.Fatalf("RoundContext: %v", err)
 	}
+	if overlaySeen(f.provider.lastMessages(), line) {
+		return
+	}
+	if overlaySeen(f.provider.lastMessages(), "caller-overlay") {
+		t.Fatal("the model saw the round context of the caller")
+	}
+	t.Fatalf("the model saw no round context of the host: %v", f.provider.lastMessages())
 	records, err := foreign.History(t.Context(), "th-1", 0)
 	if err != nil {
 		t.Fatalf("History: %v", err)

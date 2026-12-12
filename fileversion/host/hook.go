@@ -272,20 +272,19 @@ func (r *Run) postHook(ctx context.Context, call agent.ToolHookCall) (string, er
 
 // guardCall checks the same-round guard and the live context of a call.
 //
-// The real guard belongs to the request machine of row 34: it binds the
-// call to the attempt of the round and to the environment the round
-// published. Until it is wired, the guard refuses the call of another
-// thread and the call of a switched reply. The attempt of the round is
-// checked by the approval layer: the grant of the call carries it.
+// The guard binds the call to the logical round and to the environment
+// the round published: a call of another thread, of another round or of
+// a round without a request is refused, and so is a call of a reply that
+// switched lines.
+//
+// The attempt of the round is checked by the approval layer: the grant of
+// the call carries it.
 func (r *Run) guardCall(ctx context.Context, call agent.ToolHookCall) error {
 	if call.ThreadID != "" && call.ThreadID != r.session.thread {
 		return fmt.Errorf("fileversion/host: the call %q belongs to the thread %q, the run serves %q: %w",
 			call.CallID, call.ThreadID, r.session.thread, ErrNotWired)
 	}
-	if r.approvals.switchedNow() {
-		return fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrSwitched)
-	}
-	return nil
+	return r.guardRound(ctx, call)
 }
 
 // consumeApproval consumes the grant of the call.
@@ -584,6 +583,12 @@ func (g *writeGate) Write(ctx context.Context, path string, content []byte) (fil
 		receipt, err = g.run.session.workspace.Replace(ctx, seat, request)
 		return err
 	})
+	if err == nil {
+		// The verified write is the net change of the tools of the
+		// round: the description of the round reports it and never the
+		// edits the user made by hand.
+		g.run.net.record(receipt)
+	}
 	return receipt, err
 }
 

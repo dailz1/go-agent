@@ -44,6 +44,16 @@ type Run struct {
 	// one-use grant of the call that waits for its Pre.
 	approvals *approvalMachine
 
+	// rounds is the request machine of the run. It holds the state of
+	// the round, the binding of the last direct request and the
+	// environment the round works on.
+	rounds roundMachine
+
+	// net is the net change of the tools of the round. The description
+	// of the round reports it, and never the edits the user made by
+	// hand.
+	net netChange
+
 	// gate is the policy gate of the frozen registrations. It admits a
 	// call under the policy that was frozen with its registration.
 	gate *Gate
@@ -269,15 +279,4 @@ func (r *Run) ToolHook(ctx context.Context, call agent.ToolHookCall) (string, er
 // callback of the owner the approval refuses.
 func (r *Run) Approval(info tool.ToolInfo, args json.RawMessage) bool {
 	return r.approval(info, args)
-}
-
-// RoundContext returns the committed status of the workspace.
-//
-// The snapshot is transient: it never enters the history of the thread.
-func (r *Run) RoundContext(ctx context.Context, req agent.RoundContextRequest) (string, error) {
-	status, err := r.session.Status(ctx)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("copy=%s generation=%d line=%v", status.Copy, status.Generation, status.Line), nil
 }

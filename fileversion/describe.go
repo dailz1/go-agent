@@ -12,6 +12,20 @@ const maxDescriptionCodePoints = 256
 
 // Describe records one description revision on a node.
 //
+// The call is one lock-held transaction of the storage core: it compares
+// the receipt table, checks that the node is alive and that the text
+// fits the cap, appends one describe record, syncs the log and installs
+// the revision in the index.
+//
+// The effective description of a node is the fold's rule: the newest user
+// revision wins over every automatic one, and an automatic revision only
+// replaces another automatic one.
+func (w *Workspace) Describe(ctx context.Context, op OperationID, node NodeID, by DescBy, text string) error {
+	return w.store.Describe(ctx, string(op), node, by, text)
+}
+
+// Describe records one description revision on a node.
+//
 // The call is one lock-held transaction: it compares the receipt table,
 // checks that the node is alive and that the text fits the cap, appends one
 // describe record, syncs the log and installs the revision in the index.

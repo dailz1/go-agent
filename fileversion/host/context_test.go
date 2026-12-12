@@ -1,0 +1,224 @@
+package host
+
+// The tests of the request machine of the managed run.
+//
+// The machine holds the environment the round works on and the guard that
+// closes the workspace to a reply which switched lines. The environment
+// is four short codes and no name, the binding of the round is the last
+// attempt the kernel asked for, and the guard refuses every call of a
+// switched reply until a new logical round builds a new environment.
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/dailz1/go-agent/agent"
+)
+
+// shortAlphabet is the alphabet the environment line is written in.
+const shortAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+// TestFinalAttemptAndAllOrErrorShortEnvironment checks the environment of
+// a direct decision request.
+//
+// The line is exactly 27 bytes of four checked segments, it names no
+// copy and no path, and the binding of the round is the last attempt the
+// kernel asked for: a retry of the same round replaces the binding and
+// keeps the environment. A request that cannot name the copy fails, and
+// it never publishes half a line.
+func TestFinalAttemptAndAllOrErrorShortEnvironment(t *testing.T) {
+	t.Run("the line is four checked segments and no name", func(t *testing.T) {
+		f := newRunFixture(t)
+		run, err := f.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-env-1"})
+		if err != nil {
+			t.Fatalf("NewRun: %v", err)
+		}
+		request := agent.RoundContextRequest{Round: 0, ThreadID: "th-1", Attempt: 1}
+		run.noteRound(request)
+		line, err := run.RoundContext(t.Context(), request)
+		if err != nil {
+			t.Fatalf("RoundContext: %v", err)
+		}
+		if len(line) != 27 {
+			t.Fatalf("the environment line is %d bytes, want 27: %q", len(line), line)
+		}
+		segments := strings.Split(line, "/")
+		if len(segments) != 4 {
+			t.Fatalf("the environment line holds %d segments, want 4: %q", len(segments), line)
+		}
+		for i, segment := range segments {
+			if len(segment) != 6 {
+				t.Fatalf("the segment %d is %d characters, want 6: %q", i, len(segment), segment)
+			}
+			for _, character := range segment {
+				if !strings.ContainsRune(shortAlphabet, character) {
+					t.Fatalf("the segment %d holds %q, which is outside the short alphabet: %q",
+						i, character, segment)
+				}
+			}
+		}
+		if strings.Contains(line, "copy-1") {
+			t.Fatalf("the environment line names the copy: %q", line)
+		}
+		if strings.Contains(line, "main") {
+			t.Fatalf("the environment line names the line: %q", line)
+		}
+	})
+
+	t.Run("the retry of a round replaces the binding and keeps the environment", func(t *testing.T) {
+		f := newRunFixture(t)
+		run, err := f.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-env-2"})
+		if err != nil {
+			t.Fatalf("NewRun: %v", err)
+		}
+		first := agent.RoundContextRequest{Round: 0, ThreadID: "th-1", Attempt: 1}
+		run.noteRound(first)
+		line, err := run.RoundContext(t.Context(), first)
+		if err != nil {
+			t.Fatalf("RoundContext: %v", err)
+		}
+		if binding := run.approvals.binding(); binding.Attempt != 1 {
+			t.Fatalf("the binding carries the attempt %d, want 1", binding.Attempt)
+		}
+		second := agent.RoundContextRequest{Round: 0, ThreadID: "th-1", Attempt: 2}
+		run.noteRound(second)
+		if binding := run.approvals.binding(); binding.Attempt != 2 {
+			t.Fatalf("the binding carries the attempt %d, want 2", binding.Attempt)
+		}
+		again, err := run.RoundContext(t.Context(), second)
+		if err != nil {
+			t.Fatalf("RoundContext: %v", err)
+		}
+		if again != line {
+			t.Fatalf("the retry of the round rebuilt the environment: %q, want %q", again, line)
+		}
+	})
+
+	t.Run("a request that cannot name the copy fails", func(t *testing.T) {
+		f := newRunFixture(t)
+		run, err := f.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-env-3"})
+		if err != nil {
+			t.Fatalf("NewRun: %v", err)
+		}
+		f.session.copyID = "copy-missing"
+		request := agent.RoundContextRequest{Round: 7, ThreadID: "th-1", Attempt: 1}
+		run.noteRound(request)
+		line, err := run.RoundContext(t.Context(), request)
+		if err == nil {
+			t.Fatalf("the request of an unknown copy published the environment %q", line)
+		}
+		if line != "" {
+			t.Fatalf("the failed request published the environment %q", line)
+		}
+	})
+}
+
+// TestSwitchGuardStickyUntilNewLogicalRound checks that the guard of the
+// round closes the workspace to a reply which switched lines.
+//
+// The read, the write and another switch of that reply are refused, and a
+// retry of the same round does not reopen the round. Only a new logical
+// round that built its own environment reopens the workspace.
+func TestSwitchGuardStickyUntilNewLogicalRound(t *testing.T) {
+	f := newRunFixture(t)
+	run, err := f.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-guard"})
+	if err != nil {
+		t.Fatalf("NewRun: %v", err)
+	}
+	request := agent.RoundContextRequest{Round: 0, ThreadID: "th-1", Attempt: 1}
+	run.noteRound(request)
+	if _, err := run.RoundContext(t.Context(), request); err != nil {
+		t.Fatalf("RoundContext: %v", err)
+	}
+	run.MarkSwitched(0)
+
+	// A retry of the same round does not reopen the round.
+	retry := agent.RoundContextRequest{Round: 0, ThreadID: "th-1", Attempt: 2}
+	run.noteRound(retry)
+	if _, err := run.RoundContext(t.Context(), retry); err != nil {
+		t.Fatalf("RoundContext: %v", err)
+	}
+	if state := run.rounds.stateNow(); state != RoundSwitched {
+		t.Fatalf("the retry of the round reopened the workspace: %s", state)
+	}
+
+	// A read of the switched reply is refused.
+	if _, err := run.ReadPath(t.Context(), "a.txt"); !errors.Is(err, ErrReplan) {
+		t.Fatalf("the read of the switched reply returned %v, want ErrReplan", err)
+	}
+
+	// A write of the switched reply is refused.
+	refusal, err := run.ToolHook(t.Context(), agent.ToolHookCall{
+		Phase: agent.ToolHookPre, ThreadID: "th-1", Round: 0, CallID: "call-1", Name: "writer",
+	})
+	if err != nil {
+		t.Fatalf("the Pre returned an error: %v", err)
+	}
+	if !strings.Contains(refusal, "已换线，请重新规划") {
+		t.Fatalf("the write of the switched reply returned %q", refusal)
+	}
+
+	// Another switch of the switched reply is refused, and it never
+	// reaches the version layer.
+	committed := false
+	_, err = run.SwitchLine(t.Context(), 0, "again", func(context.Context) (uint64, error) {
+		committed = true
+		return 2, nil
+	})
+	if !errors.Is(err, ErrReplan) {
+		t.Fatalf("the second switch returned %v, want ErrReplan", err)
+	}
+	if committed {
+		t.Fatal("the refused switch reached the version layer")
+	}
+
+	// A new logical round builds its own environment and reopens the
+	// workspace.
+	next := agent.RoundContextRequest{Round: 1, ThreadID: "th-1", Attempt: 1}
+	run.noteRound(next)
+	if _, err := run.RoundContext(t.Context(), next); err != nil {
+		t.Fatalf("RoundContext: %v", err)
+	}
+	if state := run.rounds.stateNow(); state != RoundCurrent {
+		t.Fatalf("the new round did not reopen the workspace: %s", state)
+	}
+	if run.rounds.builtRound != 1 {
+		t.Fatalf("the new round built the environment of the round %d, want 1", run.rounds.builtRound)
+	}
+}
+
+// TestSwitchedFlagVisibleBeforeNextDispatch checks that the flag of a
+// switch is visible to the callback that follows it.
+//
+// The switched reply no longer describes the workspace, so the next read
+// and the next write of that reply have to see the flag at once.
+func TestSwitchedFlagVisibleBeforeNextDispatch(t *testing.T) {
+	f := newRunFixture(t)
+	run, err := f.session.NewRun(RunRequest{ThreadID: "th-1", Input: "hello", HostRequestID: "req-flag"})
+	if err != nil {
+		t.Fatalf("NewRun: %v", err)
+	}
+	request := agent.RoundContextRequest{Round: 0, ThreadID: "th-1", Attempt: 1}
+	run.noteRound(request)
+	if _, err := run.RoundContext(t.Context(), request); err != nil {
+		t.Fatalf("RoundContext: %v", err)
+	}
+	run.MarkSwitched(0)
+	if !run.Switched() {
+		t.Fatal("the flag of the switch is not visible right after the switch")
+	}
+	refusal, err := run.ToolHook(t.Context(), agent.ToolHookCall{
+		Phase: agent.ToolHookPre, ThreadID: "th-1", Round: 0, CallID: "call-1", Name: "writer",
+	})
+	if err != nil {
+		t.Fatalf("the Pre returned an error: %v", err)
+	}
+	if !strings.Contains(refusal, "已换线，请重新规划") {
+		t.Fatalf("the write after the switch returned %q", refusal)
+	}
+	if _, err := run.ReadPath(t.Context(), "a.txt"); !errors.Is(err, ErrReplan) {
+		t.Fatalf("the read after the switch returned %v, want ErrReplan", err)
+	}
+}

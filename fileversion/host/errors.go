@@ -1,6 +1,9 @@
 package host
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // The host's own refusals. The refusals of the version layer itself live
 // in the fileversion package and are matched with errors.Is there.
@@ -90,6 +93,21 @@ var (
 	// The switched reply no longer describes the workspace the call would
 	// read or write.
 	ErrSwitched = errors.New("fileversion/host: the reply switched lines")
+
+	// ErrReplan is the refusal of a call that belongs to a reply which
+	// switched lines.
+	//
+	// The text is the one the capture contract names: the lines changed,
+	// so the model has to plan again. The refusal reaches the model as a
+	// tool result, and it is a switch refusal as well: errors.Is finds
+	// ErrSwitched through it.
+	ErrReplan = fmt.Errorf("已换线，请重新规划: %w", ErrSwitched)
+
+	// ErrRoundMismatch is returned when a call belongs to a round the run
+	// does not serve, or to a round that never asked for a request. The
+	// round works on the environment it built, and a call of another
+	// round is refused.
+	ErrRoundMismatch = errors.New("fileversion/host: the call belongs to another round")
 
 	// ErrWritebackRefused is returned when the write-back of an unknown
 	// write set carries no approval of its own, or when its plan reaches

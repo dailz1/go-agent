@@ -127,14 +127,21 @@ func (r *Run) ExecuteNestedOn(ctx context.Context, req NestedRequest) (*tool.Too
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("fileversion/host: the parent operation was cancelled: %w", err)
 	}
-	parent, err := r.nestedParent()
-	if err != nil {
-		return nil, err
-	}
 	registration, ok := r.registrationByID(req.ID)
 	if !ok {
 		return nil, fmt.Errorf("fileversion/host: the registration %q is not frozen in this run: %w",
 			req.ID, ErrInvalidConfig)
+	}
+	// The guard of the round comes before the parent operation is
+	// resolved: a nested execution is a composite operation that can
+	// reach the root, and the refusal of a switched reply may not depend
+	// on the call in flight.
+	if err := r.guardNestedSwitch(registration); err != nil {
+		return nil, err
+	}
+	parent, err := r.nestedParent()
+	if err != nil {
+		return nil, err
 	}
 	if err := registration.Policy.Validate(); err != nil {
 		return nil, fmt.Errorf("fileversion/host: the registration %q is refused: %w", registration.ID, err)
@@ -255,6 +262,21 @@ func nestedTargets(registration Registration, args json.RawMessage) ([]string, e
 	return targets, nil
 }
 
+// guardNestedSwitch refuses a nested call of a reply that switched lines.
+//
+// A nested execution is a composite operation that can reach the root, so
+// the guard of the round covers it: a registration that touches the
+// workspace is refused once the reply switched lines, whatever it
+// declares about approvals. A registration that touches no path of the
+// workspace is pure conversation and may continue.
+func (r *Run) guardNestedSwitch(registration Registration) error {
+	if r.approvals.switchedNow() && !registration.Policy.AllowsAfterSwitch() {
+		return fmt.Errorf("fileversion/host: the nested call %q touches the workspace and the reply switched lines: %w",
+			registration.ID, ErrReplan)
+	}
+	return nil
+}
+
 // nestedApproval asks the owner for the approval of one nested call.
 //
 // The nested execution bypasses the approval callback of the kernel, so
@@ -262,6 +284,11 @@ func nestedTargets(registration Registration, args json.RawMessage) ([]string, e
 // the nested call: the write of the nested call is authorized by the
 // grant of the parent, and the write service refuses the grant of
 // another operation.
+//
+// The guard of the round runs at the entry of the lane, before the
+// parent operation is resolved: a nested execution is a composite
+// operation that can reach the root, and the refusal of a switched reply
+// may not depend on the call in flight.
 //
 // The preview of the nested call carries the paths of the nested call
 // and the plan of the parent: the nested call changes nothing the
@@ -271,9 +298,6 @@ func (r *Run) nestedApproval(ctx context.Context, registration Registration, par
 	info := registration.Tool.Info()
 	if !info.RequiresApproval {
 		return nil
-	}
-	if r.approvals.switchedNow() {
-		return fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrSwitched)
 	}
 	if r.session.approval == nil {
 		return fmt.Errorf("fileversion/host: the nested call %q has no approval callback: %w",

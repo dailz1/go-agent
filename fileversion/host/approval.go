@@ -295,16 +295,6 @@ type approvalMachine struct {
 	// died with it.
 	closed bool
 
-	// switched reports that the reply in flight switched lines.
-	switched bool
-
-	// round is the logical round the run observed.
-	round int
-
-	// attempts counts the approval requests of the run. Every request
-	// replaces the attempt binding of the round.
-	attempts uint64
-
 	// ordinal counts the tool calls of the run.
 	ordinal uint64
 
@@ -364,24 +354,24 @@ func (m *approvalMachine) lapse() {
 }
 
 // switchedNow reports that the reply in flight switched lines.
+//
+// The flag lives in the request machine of the round: the machine knows
+// whether the reply in flight switched lines, and the approval layer
+// reads it.
 func (m *approvalMachine) switchedNow() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.switched
+	return m.run.rounds.switchedNow()
 }
 
 // markSwitched records that the reply in flight switched lines.
 //
 // The flag is sticky for the logical round: the switched reply no longer
-// describes the workspace the call would read or write.
+// describes the workspace the call would read or write. The request
+// machine of the round owns the flag, and the approval layer drops the
+// credentials the earlier attempt issued.
 func (m *approvalMachine) markSwitched(round int) {
+	m.run.rounds.markSwitched(round)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if round > m.round {
-		m.round = round
-		m.switched = false
-	}
-	m.switched = true
 	m.pending = nil
 	m.state = approvalEmpty
 	m.reads = make(map[string]fileversion.ReadCredential)
@@ -389,37 +379,41 @@ func (m *approvalMachine) markSwitched(round int) {
 	m.writeback = nil
 }
 
-// noteRound records the logical round the kernel is in.
+// noteRequest forgets the credentials the earlier attempt issued.
 //
-// A new logical round clears the sticky switch flag: only a new round
-// with a fresh environment may be planned again.
-func (m *approvalMachine) noteRound(round int) {
+// A direct retry and a direct fallback ask for the context again, and
+// the attempt they carry replaces the attempt the earlier request bound.
+// The grant of the earlier attempt does not survive it: it stands for a
+// decision nobody made about this request.
+func (m *approvalMachine) noteRequest() {
+	m.destroy()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if round > m.round {
-		m.round = round
-		m.switched = false
-	}
+	m.reads = make(map[string]fileversion.ReadCredential)
+	m.stage = nil
+	m.writeback = nil
 }
 
 // attempt returns the request attempt the machine is bound to.
 //
-// Every approval request replaces the attempt binding of the round: an
-// unused grant of the earlier request does not survive.
+// The binding is the one the last direct request published: the grant of
+// an approval is granted against it, and a direct retry or a fallback
+// replaces it before the reply.
 func (m *approvalMachine) attempt() fileversion.RequestAttempt {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.attempts++
 	return m.binding()
 }
 
-// binding returns the request attempt of the round without replacing it.
+// binding returns the request attempt of the round.
+//
+// The binding is the one the last direct request published, and the
+// serial dispatcher uses it: the Pre of a call checks the grant of the
+// call against it.
 func (m *approvalMachine) binding() fileversion.RequestAttempt {
 	return fileversion.RequestAttempt{
 		HostRunNo: m.run.hostRunNo(),
 		Thread:    m.run.session.threadRef(),
-		Round:     uint64(m.round),
-		Attempt:   m.attempts,
+		Round:     uint64(m.run.rounds.roundNow()),
+		Attempt:   uint64(m.run.rounds.attemptNow()),
 	}
 }
 
@@ -486,8 +480,8 @@ func (m *approvalMachine) checkRead(credential fileversion.ReadCredential, gener
 	if m.closed {
 		return fmt.Errorf("fileversion/host: the run is over: %w", ErrStaleRead)
 	}
-	if m.switched {
-		return fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrSwitched)
+	if m.run.rounds.switchedNow() {
+		return fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrReplan)
 	}
 	current, ok := m.reads[credential.Path]
 	if !ok || current.ReadID != credential.ReadID {
@@ -788,7 +782,7 @@ type ConsumedGrant struct {
 func (r *Run) ConsumeGrant(ctx context.Context, call agent.ToolHookCall, op *Operation) (ConsumedGrant, error) {
 	if r.approvals.switchedNow() {
 		r.approvals.destroy()
-		return ConsumedGrant{}, fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrSwitched)
+		return ConsumedGrant{}, fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrReplan)
 	}
 	pending, ok := r.approvals.pendingApproval()
 	if !ok {
@@ -896,7 +890,7 @@ func (r *Run) recomputedPlan(registration Registration, pending *pendingApproval
 // switched reply reads nothing.
 func (r *Run) ReadPath(ctx context.Context, path string) (fileversion.UpdateRead, error) {
 	if r.approvals.switchedNow() {
-		return fileversion.UpdateRead{}, fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrSwitched)
+		return fileversion.UpdateRead{}, fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrReplan)
 	}
 	state, err := r.session.copyState(ctx)
 	if err != nil {
@@ -1022,6 +1016,9 @@ func (m *approvalMachine) writebackGrant() *WritebackGrant {
 // A switch is a live writer of its own: it needs an approval like every
 // other writer. The preview the owner sees carries the captured edit list
 // of the round start.
+//
+// A reply that already switched lines asks for nothing: the switched
+// reply no longer describes the workspace the switch would move.
 func (r *Run) ApproveSwitch(reason string) bool {
 	if r.approvals.switchedNow() {
 		return false
@@ -1049,6 +1046,43 @@ func (r *Run) ApproveSwitch(reason string) bool {
 	return r.session.approval(tool.ToolInfo{Name: "switch", Description: reason}, json.RawMessage(`{}`))
 }
 
+// SwitchCommitter performs one model switch and reports the generation
+// the committed switch left behind.
+//
+// The switch itself is a transaction of the switch lane of the version
+// layer, and the tool of the model surface supplies the committer. The
+// host owns the guard around it.
+type SwitchCommitter func(ctx context.Context) (uint64, error)
+
+// SwitchLine asks the owner about the switch of the reply in flight and
+// arms the guard of the round.
+//
+// The model asks for a switch through the switch tool of the model
+// surface. The tool asks the owner here, performs the switch through the
+// version layer with the committer and reports the committed switch.
+//
+// The two facts stay apart: the owner's consent is asked first and it
+// never arms the guard, and the guard is armed by the committed switch
+// alone. A switch the owner refused never reaches the version layer, and
+// a switch the version layer refused never arms the guard.
+//
+// A reply that already switched lines is refused: the switched reply no
+// longer describes the workspace the switch would move.
+func (r *Run) SwitchLine(ctx context.Context, round int, reason string, commit SwitchCommitter) (uint64, error) {
+	if r.approvals.switchedNow() {
+		return 0, fmt.Errorf("fileversion/host: the reply switched lines: %w", ErrReplan)
+	}
+	if !r.ApproveSwitch(reason) {
+		return 0, fmt.Errorf("fileversion/host: the owner refused the switch: %w", ErrGrantMissing)
+	}
+	generation, err := commit(ctx)
+	if err != nil {
+		return 0, err
+	}
+	r.MarkSwitched(round)
+	return generation, nil
+}
+
 // Switched reports that the reply in flight switched lines.
 //
 // The flag is sticky for the logical round, and the tools that touch the
@@ -1058,13 +1092,23 @@ func (r *Run) Switched() bool {
 }
 
 // MarkSwitched records that the reply in flight switched lines.
+//
+// The switch of the reply is a fact of the version layer: the switch
+// committed, and the round may not touch the workspace any more. The
+// flag is visible to the next callback before it can dispatch, and the
+// comparison against the committed generation enforces the guard even
+// when the local bookkeeping failed.
 func (r *Run) MarkSwitched(round int) {
 	r.approvals.markSwitched(round)
 }
 
-// noteRound records the logical round the kernel is in.
+// noteRound records the direct request of the kernel.
+//
+// The request replaces the attempt binding of the round, and the
+// credentials the earlier attempt issued do not survive it.
 func (r *Run) noteRound(request agent.RoundContextRequest) {
-	r.approvals.noteRound(request.Round)
+	r.rounds.noteRequest(request.Round, request.Attempt)
+	r.approvals.noteRequest()
 }
 
 // hostRunNo returns the host run number of the duty the run serves.
