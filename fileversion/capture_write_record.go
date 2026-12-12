@@ -189,8 +189,8 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 	refs := recordRefs{
 		Nodes: compactNodes(ask.Head, ask.PreImage, ask.K, ask.ToolImage.NodeID,
 			ask.VisibleImage.NodeID, out.Node),
-		Objects: append(append(observationRoots(&ask.Observed), nodeImageRoots(&ask.VisibleImage)...),
-			observationRoots(ask.BoundaryObservation)...),
+		Objects: append(append(append(observationRoots(&ask.Observed), nodeImageRoots(&ask.VisibleImage)...),
+			observationRoots(ask.BoundaryObservation)...), rootHash(ask.ToolFactsTree)...),
 	}
 	return refs, func() {
 		if ask.BindingEffect != nil {

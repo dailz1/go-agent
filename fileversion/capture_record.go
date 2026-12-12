@@ -246,6 +246,7 @@ func (idx *index) planWritePlan(r record, ask *WritePlanAsk, _ *WritePlanOut) (r
 		return recordRefs{}, nil, fmt.Errorf("the staged plan has no seal")
 	}
 	refs := recordRefs{
+		Objects:      append(rootHash(ask.CandidateTree), rootHash(ask.BlockerTree)...),
 		Reservations: []reservationRef{{Class: reservationStage, ID: ask.StageSealID}},
 	}
 	return refs, func() {

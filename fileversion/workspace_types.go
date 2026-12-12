@@ -1243,6 +1243,16 @@ type WritePlanAsk struct {
 	StageSealID string      `json:"stageSealID"`
 	NetPlanSeal PlanSeal    `json:"netPlanSeal"`
 	Grant       Grant       `json:"grant"`
+
+	// CandidateTree is the root of the tree of the candidate objects
+	// the sealed plan will install. It stays a retention root until the
+	// operation settles.
+	CandidateTree string `json:"candidateTree"`
+
+	// BlockerTree is the root of the tree of the paths the sealed plan
+	// could not import. It stays a retention root until the operation
+	// settles.
+	BlockerTree string `json:"blockerTree"`
 }
 
 // WritePlanOut is the out of a write_plan record.

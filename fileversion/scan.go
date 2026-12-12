@@ -20,6 +20,9 @@ import (
 // locks, the session store and the private staging areas are never part of
 // it.
 
+// scanObserver is a test seam: it sees every full scan that runs.
+var scanObserver func(ScanOccasion)
+
 func scanTimeout(req ScanRequest) (time.Duration, error) {
 	if req.Timeout < 0 {
 		return 0, fmt.Errorf("fileversion: the scan timeout %s is not positive: %w", req.Timeout, ErrInvalid)
@@ -45,6 +48,9 @@ func scanTimeout(req ScanRequest) (time.Duration, error) {
 //
 // A scan that cannot settle within its budget fails and publishes nothing.
 func (w *Workspace) FullScan(ctx context.Context, seat *Seat, req ScanRequest) (ScanResult, error) {
+	if scanObserver != nil {
+		scanObserver(req.Occasion)
+	}
 	if seat == nil {
 		return ScanResult{}, fmt.Errorf("fileversion: the scan has no seat: %w", ErrInvalid)
 	}
