@@ -3,6 +3,7 @@ package fileversion
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strconv"
 )
 
@@ -110,21 +111,42 @@ func decodeRecord(body []byte) (r record, state frameState) {
 	if err := decodeCanonicalShape(body, &r); err != nil || r.Fmt != logFormat || !validOp(r.Op) {
 		return r, frameCorrupt
 	}
-	if r.Step != stepCommit {
-		return r, frameUnsupported
-	}
 	var ask, out any
 	switch r.Kind {
 	case kindNode:
+		if r.Step != stepCommit {
+			return r, frameUnsupported
+		}
 		ask, out = new(nodeAsk), new(nodeOut)
 	case kindLineName:
+		if r.Step != stepCommit {
+			return r, frameUnsupported
+		}
 		ask = new(lineNameAsk)
 	case kindDescribe:
+		if r.Step != stepCommit {
+			return r, frameUnsupported
+		}
 		ask = new(describeAsk)
 	case kindDelete:
+		if r.Step != stepCommit {
+			return r, frameUnsupported
+		}
 		ask, out = new(deleteAsk), new(deleteOut)
 	default:
-		return r, frameUnsupported
+		entry, ok := operationKinds[r.Kind]
+		if !ok || r.Step != r.Kind {
+			return r, frameUnsupported
+		}
+		askValue := reflect.New(reflect.TypeOf(entry.Ask)).Interface().(RecordAsk)
+		outValue := reflect.New(reflect.TypeOf(entry.Out)).Interface().(RecordOut)
+		if err := DecodeAsk(r.Ask, askValue); err != nil {
+			return r, frameCorrupt
+		}
+		if err := DecodeOut(r.Out, outValue); err != nil {
+			return r, frameCorrupt
+		}
+		return r, frameOK
 	}
 	if err := decodeCanonicalShape(r.Ask, ask); err != nil {
 		return r, frameCorrupt

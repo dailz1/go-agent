@@ -38,11 +38,12 @@ func scanLog(f io.ReaderAt) (logScan, error) {
 		if state != frameOK || r.Seq != uint64(len(scan.records))+1 {
 			return logScan{}, fmt.Errorf("fileversion: record at byte %d: %w", scan.end, ErrCorruptLog)
 		}
-		// All supported records currently use step "c".
-		if _, dup := seen[r.Op]; dup {
+		// An operation may carry several steps, so the pair is the unit.
+		key := r.Op + "\x00" + r.Step
+		if _, dup := seen[key]; dup {
 			return logScan{}, fmt.Errorf("fileversion: repeated operation at byte %d: %w", scan.end, ErrCorruptLog)
 		}
-		seen[r.Op] = struct{}{}
+		seen[key] = struct{}{}
 		scan.records = append(scan.records, r)
 		scan.lastStart = scan.end
 		scan.end += int64(frameHeader + len(body) + 1)

@@ -3,6 +3,7 @@ package fileversion
 import (
 	"errors"
 	"io"
+	"os"
 )
 
 // referenced operates only on the final projection. Sharing a block across
@@ -37,6 +38,20 @@ func (s *Store) referenced(idx *index) (map[Hash]byte, int64, error) {
 	}
 	marked := make(map[Hash]byte)
 	var total int64
+	// The object roots of the typed operation records keep their objects
+	// alive: a pending preparation, an observation, an export or the
+	// baseline of an offline copy.
+	for name := range idx.ext.roots {
+		hash, err := parseHash(name)
+		if err != nil {
+			return nil, 0, err
+		}
+		kind, err := s.objectKind(hash)
+		if err != nil {
+			return nil, 0, err
+		}
+		pending = append(pending, objectRef{hash, kind})
+	}
 	for len(pending) > 0 {
 		last := len(pending) - 1
 		ref := pending[last]
@@ -63,6 +78,28 @@ func (s *Store) referenced(idx *index) (map[Hash]byte, int64, error) {
 	}
 	return marked, total, nil
 }
+
+// objectKind reads the kind byte of a published object header.
+func (s *Store) objectKind(h Hash) (byte, error) {
+	fd, err := s.fs.OpenFile(s.objectPath(h), os.O_RDONLY, 0)
+	if err != nil {
+		return 0, objectOpenError(h, err)
+	}
+	defer fd.Close()
+	var header [objectHeaderSize]byte
+	if _, err := io.ReadFull(fd, header[:]); err != nil {
+		return 0, corruptObject(h, "truncated header")
+	}
+	if string(header[:4]) != objectMagic {
+		return 0, corruptObject(h, "invalid magic")
+	}
+	kind := header[4]
+	if kind != blobKind && kind != treeKind {
+		return 0, corruptObject(h, "invalid kind")
+	}
+	return kind, nil
+}
+
 func (s *Store) markObject(h Hash, kind byte) (size int64, entries []treeEntry, err error) {
 	r, err := s.openObjectFile(h, kind)
 	if err != nil {

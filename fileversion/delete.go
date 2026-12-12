@@ -79,7 +79,7 @@ func planDeleteRequest(r DeleteRequest) (deletePlan, error) {
 // (ErrProtected), or when a surviving version still cites it as its origin
 // target (ErrProtected).
 func (s *Store) validateDelete(plan deletePlan) []DeleteRefusal {
-	reasons := make(map[NodeID]error)
+	reasons := s.idx.ext.pinnedDeleteReasons(plan.ids)
 	heads := make(map[NodeID]bool, len(s.idx.lines))
 	for _, line := range s.idx.lines {
 		heads[line.Head] = true
@@ -181,7 +181,10 @@ func cloneIndex(idx *index) *index {
 		lines:    make(map[LineID]LineInfo, len(idx.lines)),
 		names:    make(map[string]LineID, len(idx.names)),
 		receipts: make(map[receiptKey]receipt, len(idx.receipts)),
-		seq:      idx.seq,
+		// The projection of the operation records is read-only here: the
+		// projected deletion rewires the node graph and nothing else.
+		ext: idx.ext,
+		seq: idx.seq,
 	}
 	for id, node := range idx.nodes {
 		copied := *node

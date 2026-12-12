@@ -68,6 +68,9 @@ func (s *Store) takeover(stamp bool) (err error) {
 	if err != nil {
 		return err
 	}
+	if err := verifyReservations(s.idx, idx); err != nil {
+		return err
+	}
 
 	// 4. Protect live holders staging outside the lock.
 	if err := s.cleanTemps(); err != nil {
@@ -96,6 +99,25 @@ func (s *Store) takeover(stamp bool) (err error) {
 		if err := s.stampTail(scan.end); err != nil {
 			s.idx = oldIndex // Only a previously confirmed index may serve faulted reads.
 			return err
+		}
+	}
+	return nil
+}
+
+// verifyReservations checks that the identity of a reserved resource did not
+// change across a takeover.
+func verifyReservations(old, next *index) error {
+	if old == nil || old.ext == nil {
+		return nil
+	}
+	for id, state := range next.ext.reservations {
+		previous, ok := old.ext.reservations[id]
+		if !ok {
+			continue
+		}
+		if previous.Class != state.Class || previous.FsID != state.FsID ||
+			previous.ArenaID != state.ArenaID {
+			return fmt.Errorf("fileversion: reservation %q changed its identity: %w", id, ErrCorruptLog)
 		}
 	}
 	return nil

@@ -1,0 +1,144 @@
+package fileversion
+
+import "testing"
+
+// The cases below cover the kinds of the directory change and of the
+// relocation of a registration.
+
+// dirKindCases returns the cases of the directory change and the relocation.
+func dirKindCases() []kindCase {
+	return []kindCase{
+		{kind: "dir_intent", op: "op:dir-intent", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			return wrap(&DirIntentAsk{
+				Project:      operationProject,
+				SourceRef:    holderRef(t, f.store, "op:switch", "switch_request"),
+				Registration: Registration{RegistrationID: "reg-2", CanonicalPath: "/tmp/other", FsID: "fs-1", HandleType: "dir"},
+				Copy:         f.copyState(),
+				P:            f.first.ID,
+				TargetV:      VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+				TargetScope:  Scope{RuleVersion: 1},
+				Seal:         PlanSeal{PlanID: "plan-2", PartCount: 1, RowCount: 1, Digest: "digest-2"},
+				Consent: Consent{
+					Principal: "model", DecisionID: "decision-4", ActorT: f.thread(),
+					SourceR:         Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
+					SourceC:         f.copyState(),
+					SourceV:         VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+					SourceTree:      f.treeSecond,
+					TargetV:         VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+					SelectionDigest: "digest-2", ScopeHash: "scope-1", SealDigest: "digest-2", ExpiresUTCns: 1000,
+				},
+				Destination: Destination{CanonicalPath: "/tmp/other", ExistingAncestorPath: "/tmp"},
+				NewCopyID:   "copy-2",
+				NewT:        ThreadRef{StoreNamespace: "ns", ThreadID: "th-2"},
+				NewLineName: "other",
+			}, &DirIntentOut{AtUTCns: 47, IntentID: "intent-1", NewCopyCodes: []uint64{2}, CopyCode: 2, Line: f.second.Line})
+		}},
+		{kind: "dir_handoff", op: "op:dir-handoff", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			return wrap(&DirHandoffAsk{
+				Project:   operationProject,
+				IntentRef: holderRef(t, f.store, "op:dir-intent", "dir_intent"),
+				Owner:     Owner{HolderID: "holder-1", ClaimEpoch: 1},
+				SourceC:   f.copyState(),
+			}, &DirHandoffOut{AtUTCns: 48})
+		}},
+		{kind: "dir_prepare", op: "op:dir-prepare", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			return wrap(&DirPrepareAsk{
+				Project:        operationProject,
+				IntentRef:      holderRef(t, f.store, "op:dir-intent", "dir_intent"),
+				HandoffRef:     holderRef(t, f.store, "op:dir-handoff", "dir_handoff"),
+				SourceR:        Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
+				SourceC:        f.copyState(),
+				Destination:    Destination{CanonicalPath: "/tmp/other", ExistingAncestorPath: "/tmp"},
+				Seal:           PlanSeal{PlanID: "plan-2", PartCount: 1, RowCount: 1, Digest: "digest-2"},
+				ReservationIDs: []string{"res-3"},
+			}, &DirPrepareOut{AtUTCns: 49})
+		}},
+		{kind: "dir_identity", op: "op:dir-identity", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			return wrap(&DirIdentityAsk{
+				Project:        operationProject,
+				PrepareRef:     holderRef(t, f.store, "op:dir-prepare", "dir_prepare"),
+				ComponentIndex: 0,
+				ParentIdentity: "parent-1",
+				CanonicalPath:  "/tmp/other",
+				FsID:           "fs-1",
+				HandleType:     "dir",
+			}, &DirIdentityOut{AtUTCns: 50})
+		}},
+		{kind: "dir_complete", op: "op:dir-complete", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			return wrap(&DirCompleteAsk{
+				Project:    operationProject,
+				IntentRef:  holderRef(t, f.store, "op:dir-intent", "dir_intent"),
+				PrepareRef: holderRef(t, f.store, "op:dir-prepare", "dir_prepare"),
+				FinalR:     Registration{RegistrationID: "reg-2", CanonicalPath: "/tmp/other", FsID: "fs-1", HandleType: "dir"},
+				EndCheck: EndCheck{
+					Direction: "forward", ScopeHash: "scope-1",
+					Seal:            PlanSeal{PlanID: "plan-2", PartCount: 1, RowCount: 1, Digest: "digest-2"},
+					ObservationTree: f.treeSecond,
+					Window:          ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1},
+				},
+				PinnedNode: f.first.ID,
+				NewLineID:  f.second.Line,
+				NewT:       ThreadRef{StoreNamespace: "ns", ThreadID: "th-2"},
+				Bind: BindPlus{
+					Reason: "relocate", CopyID: f.copyID,
+					NewR:          Registration{RegistrationID: "reg-2", CanonicalPath: "/tmp/other", FsID: "fs-1", HandleType: "dir"},
+					NewGeneration: 2,
+					NewV:          VersionRef{LineID: f.second.Line, NodeID: f.first.ID},
+					Thread:        f.thread(),
+					ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 2, AnchorNode: f.first.ID},
+				},
+				ProgramState: "clean",
+			}, &DirCompleteOut{AtUTCns: 51, CopyCode: 2, Line: f.second.Line})
+		}},
+		{kind: "operation_cancel", op: "op:cancel", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			return wrap(&OperationCancelAsk{
+				Project:    operationProject,
+				OwnerRef:   holderRef(t, f.store, "op:switch", "switch_request"),
+				DecisionID: "decision-5",
+				Owner:      Owner{HolderID: "holder-1", ClaimEpoch: 1},
+				Reason:     "cancelled",
+			}, &OperationCancelOut{AtUTCns: 52})
+		}},
+		{kind: "rehome_prepared", op: "op:rehome", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			return wrap(&RehomePreparedAsk{
+				Project: operationProject, Kind: "copy",
+				OldR: Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
+				OldC: f.copyState(), OldV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+				ActorT:     f.thread(),
+				OldE:       Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 2, AnchorNode: f.first.ID},
+				CandidateR: Registration{RegistrationID: "reg-3", CanonicalPath: "/tmp/moved", FsID: "fs-1", HandleType: "dir"},
+				DestCopyID: "copy-3", ScopeHash: "scope-1",
+				BaselineI: NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst},
+				Observation: Observation{
+					BaseTree: f.treeFirst, ResultTree: f.treeSecond, ClassificationTree: f.treeFirst,
+					Window: ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1},
+				},
+				StopRef:        holderRef(t, f.store, "op:stopped", "stopped"),
+				ConfirmationID: "confirm-1", SoleSource: true,
+				OldMarkerF: FileState{Type: "regular", Blob: blobPtr(contentHash([]byte("one")).String()), Size: 3, Mode: 0o644},
+				NewMarkerF: FileState{Type: "regular", Blob: blobPtr(contentHash([]byte("two")).String()), Size: 3, Mode: 0o644},
+			}, &RehomePreparedOut{AtUTCns: 53})
+		}},
+		{kind: "rehome_commit", op: "op:rehome-commit", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			return wrap(&RehomeCommitAsk{
+				Project:    operationProject,
+				PrepareRef: holderRef(t, f.store, "op:rehome", "rehome_prepared"),
+				CandidateR: Registration{RegistrationID: "reg-3", CanonicalPath: "/tmp/moved", FsID: "fs-1", HandleType: "dir"},
+				MarkerCheck: EndCheck{
+					Direction: "forward", ScopeHash: "scope-1",
+					ObservationTree: f.treeSecond,
+					Window:          ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1},
+				},
+				ContentCheckRef: holderRef(t, f.store, "op:applied", "applied"),
+				Bind: BindPlus{
+					Reason: "relocate", CopyID: f.copyID,
+					NewR:          Registration{RegistrationID: "reg-3", CanonicalPath: "/tmp/moved", FsID: "fs-1", HandleType: "dir"},
+					NewGeneration: 3,
+					NewV:          VersionRef{LineID: f.second.Line, NodeID: f.first.ID},
+					Thread:        f.thread(),
+					ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 3, AnchorNode: f.first.ID},
+				},
+				LineEffect: LineEffect{Kind: "compareAdvance", Line: f.second.Line, ExpectedHead: f.second.ID, NewHead: f.first.ID},
+			}, &RehomeCommitOut{AtUTCns: 54, Generation: 3})
+		}}}
+}
