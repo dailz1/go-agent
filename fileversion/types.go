@@ -238,8 +238,8 @@ const (
 
 // PathVersion is one entry of a single path's version history: the node
 // carrying it, the entry recorded there, how it changed relative to the
-// previous version, and how many deleted versions were folded into the
-// edge before it.
+// previous version, and how many deleted versions the walk crossed since
+// the previous reported version.
 type PathVersion struct {
 	Node   NodeID
 	Entry  Entry
