@@ -82,6 +82,7 @@ func (idx *index) planReserve(r record, ask *ReserveAsk, out *ReserveOut) (recor
 				FsID:    alloc.FsID,
 				ArenaID: alloc.ArenaID,
 				Bytes:   alloc.AllocatedBytes,
+				Inodes:  alloc.AllocatedInodes,
 			}
 		}
 	}, nil

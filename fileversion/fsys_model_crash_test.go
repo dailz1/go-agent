@@ -66,6 +66,9 @@ func (m *modelFS) collectTrash() {
 		if err := os.RemoveAll(path); err != nil {
 			m.t.Logf("model: collect trash %s: %v", path, err)
 		}
+		// The file is gone, so the filesystem does not hold its blocks
+		// any more.
+		delete(m.inodes, item.entry.ino)
 		delete(m.trash, path)
 	}
 }

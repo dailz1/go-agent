@@ -74,6 +74,7 @@ type reservationState struct {
 	FsID     string
 	ArenaID  string
 	Bytes    int64
+	Inodes   uint64
 	Released bool
 }
 

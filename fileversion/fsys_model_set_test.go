@@ -140,7 +140,17 @@ func (s *modelFSSet) OpenDir(name string) (file, error) {
 	return m.OpenDir(p)
 }
 
-func (s *modelFSSet) Fallocate(f file, off, length int64) error { return nil }
+func (s *modelFSSet) Fallocate(f file, off, length int64) error {
+	mf, ok := f.(*modelFile)
+	if !ok {
+		return fmt.Errorf("fileversion: model: fallocate on %T", f)
+	}
+	m, _, err := s.route(mf.path)
+	if err != nil {
+		return err
+	}
+	return m.Fallocate(f, off, length)
+}
 
 func (s *modelFSSet) freeze() {
 	for _, m := range s.models {

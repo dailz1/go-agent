@@ -283,4 +283,34 @@ func (m *modelFS) OpenDir(name string) (file, error) {
 	return h, nil
 }
 
-func (m *modelFS) Fallocate(f file, off, length int64) error { return nil }
+// Fallocate allocates the blocks of the range and holds them while the file
+// lives. A modeled filesystem that is full refuses the allocation with
+// ENOSPC.
+func (m *modelFS) Fallocate(f file, off, length int64) error {
+	if m.frozen.Load() {
+		return errModelDead
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mf, ok := f.(*modelFile)
+	if !ok {
+		return fmt.Errorf("fileversion: model: fallocate on %T", f)
+	}
+	if mf.node == nil {
+		return fmt.Errorf("fileversion: model: fallocate on an untracked file")
+	}
+	if length < 0 {
+		return fmt.Errorf("fileversion: model: negative allocation")
+	}
+	if !m.admits(mf.node, int64(len(mf.node.volatile)), mf.node.reserved+length) {
+		return &os.PathError{Op: "fallocate", Path: mf.path, Err: syscall.ENOSPC}
+	}
+	// The blocks are real, and the model reports what the filesystem says,
+	// so a filesystem without the call refuses the reservation the same way
+	// the production seam does.
+	if err := syscall.Fallocate(int(mf.real.Fd()), fallocateKeepSize, off, length); err != nil {
+		return os.NewSyscallError("fallocate", err)
+	}
+	mf.node.reserved += length
+	return nil
+}

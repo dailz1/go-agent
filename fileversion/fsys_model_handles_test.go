@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"sync/atomic"
+	"syscall"
 )
 
 type modelFile struct {
@@ -68,6 +69,15 @@ func (f *modelFile) WriteAt(p []byte, off int64) (int, error) {
 	if !f.alive() {
 		return 0, errModelDead
 	}
+	if f.node != nil {
+		f.m.mu.Lock()
+		content := max(int64(len(f.node.volatile)), off+int64(len(p)))
+		if !f.m.admits(f.node, content, f.node.reserved) {
+			f.m.mu.Unlock()
+			return 0, &os.PathError{Op: "write", Path: f.path, Err: syscall.ENOSPC}
+		}
+		f.m.mu.Unlock()
+	}
 	n, err := f.real.WriteAt(p, off)
 	if n > 0 && f.node != nil {
 		f.m.mu.Lock()
@@ -101,6 +111,14 @@ func (f *modelFile) Stat() (os.FileInfo, error) {
 func (f *modelFile) Truncate(size int64) error {
 	if !f.alive() {
 		return errModelDead
+	}
+	if f.node != nil {
+		f.m.mu.Lock()
+		if !f.m.admits(f.node, size, f.node.reserved) {
+			f.m.mu.Unlock()
+			return &os.PathError{Op: "truncate", Path: f.path, Err: syscall.ENOSPC}
+		}
+		f.m.mu.Unlock()
 	}
 	if err := f.real.Truncate(size); err != nil {
 		return err

@@ -58,11 +58,13 @@ type modelFS struct {
 	frozen           atomic.Bool
 	survive          bool
 	cutBeforeDirSync bool
+	capacity         int64
 }
 
 type modelInode struct {
 	volatile []byte
 	durable  []byte
+	reserved int64
 }
 
 type modelDir struct {
@@ -73,6 +75,45 @@ type modelDir struct {
 type modelEntry struct {
 	dir bool
 	ino uint64
+}
+
+// usage returns the bytes an inode holds: its content and the blocks the
+// filesystem allocated beyond the apparent size.
+func (i *modelInode) usage() int64 { return max(int64(len(i.volatile)), i.reserved) }
+
+// setCapacity bounds the bytes the modeled filesystem holds. A write or an
+// allocation beyond the bound fails with ENOSPC, like a full disk.
+func (m *modelFS) setCapacity(bytes int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.capacity = bytes
+}
+
+// used returns the bytes the modeled filesystem holds.
+func (m *modelFS) used() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.usedLocked()
+}
+
+// usedLocked returns the bytes the modeled filesystem holds: the content of
+// the files plus the blocks allocated beyond their apparent size.
+func (m *modelFS) usedLocked() int64 {
+	var used int64
+	for _, node := range m.inodes {
+		used += node.usage()
+	}
+	return used
+}
+
+// admits reports whether the filesystem can hold the projected state of one
+// inode: the content it would have and the blocks allocated for it.
+func (m *modelFS) admits(node *modelInode, content, reserved int64) bool {
+	if m.capacity <= 0 {
+		return true
+	}
+	projected := m.usedLocked() - node.usage() + max(content, reserved)
+	return projected <= m.capacity
 }
 
 // modelTrashItem is one unpromoted removal: the entry it used to name and
