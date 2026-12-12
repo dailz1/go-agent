@@ -10,6 +10,7 @@ type extIndex struct {
 	holderKeys   map[string]bool
 	obligations  map[string]*obligationState
 	copies       map[string]*copyState
+	threads      map[string]Expectation
 	reservations map[string]*reservationState
 	holders      map[string]*pendingHolder
 	pins         map[NodeID]map[string]bool
@@ -136,6 +137,7 @@ func newExtIndex() *extIndex {
 		holderKeys:   make(map[string]bool),
 		obligations:  make(map[string]*obligationState),
 		copies:       make(map[string]*copyState),
+		threads:      make(map[string]Expectation),
 		reservations: make(map[string]*reservationState),
 		holders:      make(map[string]*pendingHolder),
 		pins:         make(map[NodeID]map[string]bool),

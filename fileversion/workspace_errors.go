@@ -40,6 +40,16 @@ var (
 	// ErrReserveUnavailable is returned when the actual reserved capacity
 	// is not available, even though the logical quota allows the work.
 	ErrReserveUnavailable = errors.New("fileversion: reserved capacity unavailable")
+
+	// ErrLockOrder is returned when a lock acquisition would wait for an
+	// outer lock while an inner lock is held. The refusal keeps the fixed
+	// order instead of deadlocking.
+	ErrLockOrder = errors.New("fileversion: lock order violated")
+
+	// ErrControlProjectConflict is returned when a session store and a
+	// thread would get a second control project, or when a project would
+	// control a second session store and thread.
+	ErrControlProjectConflict = errors.New("fileversion: control project conflict")
 )
 
 // The run lifecycle refusals.

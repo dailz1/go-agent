@@ -129,6 +129,11 @@ func (idx *index) planBind(_ record, ask *BindAsk, out *BindOut) (recordRefs, fu
 		copyState.Registration = effect.NewR
 		copyState.Line = effect.NewV.LineID
 		copyState.Node = effect.NewV.NodeID
+		// The thread keeps the expectation of the binding, so a seat can
+		// check it against the copy it is about to claim.
+		if effect.Thread.ThreadID != "" {
+			idx.ext.threads[threadKey(effect.Thread)] = effect.ExpectedAfter
+		}
 	}, nil
 }
 
