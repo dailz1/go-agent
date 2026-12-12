@@ -113,7 +113,7 @@ func (r *Run) Stream(ctx context.Context) iter.Seq2[agent.AgentEvent, error] {
 			r.finish(ctx, "completed")
 			return
 		}
-		stream, err := r.agent.RunStream(ctx, r.request.Input, agent.WithThread(r.request.ThreadID))
+		stream, err := r.agent.RunStream(ctx, r.request.Input, r.runOptions()...)
 		if err != nil {
 			yield(nil, err)
 			r.finish(ctx, "completed")
@@ -126,6 +126,20 @@ func (r *Run) Stream(ctx context.Context) iter.Seq2[agent.AgentEvent, error] {
 		}
 		r.finish(ctx, "completed")
 	}
+}
+
+// runOptions are the kernel options of the run.
+//
+// The thread of the run is named and the iteration cap of the request
+// reaches the kernel as the per-call option of this run: a run that
+// declares no cap keeps the kernel's own default, and the cap of one run
+// never reaches another run.
+func (r *Run) runOptions() []agent.RunOption {
+	options := []agent.RunOption{agent.WithThread(r.request.ThreadID)}
+	if r.request.MaxIterations > 0 {
+		options = append(options, agent.RunWithMaxIter(r.request.MaxIterations))
+	}
+	return options
 }
 
 // Run executes the run and waits for the file savepoint.

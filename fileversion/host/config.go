@@ -135,6 +135,7 @@ type RunRequest struct {
 	HostRequestID string
 
 	// MaxIterations caps the run's iterations; zero means the agent's
-	// own default.
+	// own default. A value below one keeps the agent's own default, the
+	// way the kernel normalizes its own iteration budgets.
 	MaxIterations int
 }
