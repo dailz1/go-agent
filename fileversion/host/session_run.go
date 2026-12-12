@@ -52,6 +52,7 @@ func (s *Session) roundContext(ctx context.Context, req agent.RoundContextReques
 	if err := run.markDirectRequest(ctx); err != nil {
 		return "", err
 	}
+	run.noteRound(req)
 	return run.RoundContext(ctx, req)
 }
 

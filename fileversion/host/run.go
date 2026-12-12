@@ -40,6 +40,10 @@ type Run struct {
 	// barrier is the shared barrier of the round-start result.
 	barrier *startBarrier
 
+	// approvals is the approval state machine of the run. It holds the
+	// one-use grant of the call that waits for its Pre.
+	approvals *approvalMachine
+
 	// mu guards the fields below.
 	mu sync.Mutex
 
@@ -219,26 +223,22 @@ func (r *Run) ToolHook(ctx context.Context, call agent.ToolHookCall) (string, er
 	if err := r.checkStartContext(ctx, result); err != nil {
 		return "", err
 	}
+	if registration, ok := r.session.registrationOf(call.Name); ok {
+		if err := CheckApprovalDeclaration(registration); err != nil {
+			return "", err
+		}
+	}
 	return "", nil
 }
 
 // Approval is the per-run approval closure.
 //
 // The approval waits for the shared round-start result: a preview never
-// runs on a result that was not published. Without a callback of the owner
-// the approval refuses.
+// runs on a result that was not published. The grant of the call is one
+// use, and only the serial Pre that follows may consume it. Without a
+// callback of the owner the approval refuses.
 func (r *Run) Approval(info tool.ToolInfo, args json.RawMessage) bool {
-	if r.session.approval == nil {
-		return false
-	}
-	result, err := r.barrier.wait(context.Background())
-	if err != nil {
-		return false
-	}
-	if err := r.checkStartContext(context.Background(), result); err != nil {
-		return false
-	}
-	return r.session.approval(info, args)
+	return r.approval(info, args)
 }
 
 // RoundContext returns the committed status of the workspace.

@@ -61,6 +61,9 @@ func (r *Run) opening(ctx context.Context) {
 		r.barrier.complete(StartResult{}, err)
 		return
 	}
+	// The scope of the scan is the frozen scope of the operation: an
+	// unknown write set is approved against it.
+	r.approvals.observeScope(result.Scope)
 	r.barrier.complete(published, nil)
 }
 

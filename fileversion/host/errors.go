@@ -62,4 +62,31 @@ var (
 	// a failed setup from an established invocation. The run stays pending
 	// for an explicit decision.
 	ErrAmbiguousEstablishment = errors.New("fileversion/host: ambiguous establishment")
+
+	// ErrGrantMissing is returned when a Pre finds no approval to
+	// consume. The grant of a call is one-use, and a call that never
+	// asked for one holds none.
+	ErrGrantMissing = errors.New("fileversion/host: no grant to consume")
+
+	// ErrGrantMismatch is returned when a grant does not match the call
+	// that presents it: other arguments, another registration, another
+	// attempt, another target or another plan.
+	ErrGrantMismatch = errors.New("fileversion/host: the grant does not match the call")
+
+	// ErrGrantExpired is returned when the grant of a call expired.
+	ErrGrantExpired = errors.New("fileversion/host: the grant expired")
+
+	// ErrStaleRead is returned when a read credential no longer stands
+	// for the state of its path.
+	ErrStaleRead = errors.New("fileversion/host: the read credential is stale")
+
+	// ErrSwitched is returned when the reply in flight switched lines.
+	// The switched reply no longer describes the workspace the call would
+	// read or write.
+	ErrSwitched = errors.New("fileversion/host: the reply switched lines")
+
+	// ErrWritebackRefused is returned when the write-back of an unknown
+	// write set carries no approval of its own, or when its plan reaches
+	// beyond the scope the staged execution ran under.
+	ErrWritebackRefused = errors.New("fileversion/host: the write-back was refused")
 )

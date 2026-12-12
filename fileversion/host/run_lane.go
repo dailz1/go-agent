@@ -82,6 +82,9 @@ func (r *Run) begin(ctx context.Context) error {
 	r.obligation = duty
 	r.scanRunning = true
 	r.mu.Unlock()
+	// The run holds the tool hook and the sticky same-round guard from
+	// here on, so the approval layer may answer.
+	r.approvals.arm()
 	go r.opening(ctx)
 	return nil
 }

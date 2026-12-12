@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,23 @@ type Session struct {
 	// approval is the callback of the owner that decides one tool call
 	// that asks for approval.
 	approval func(info tool.ToolInfo, args json.RawMessage) bool
+
+	// preview receives the preview of one approval request before the
+	// owner confirms it. The preview carries the edit list the
+	// round-start scan captured and the paths of the call, escaped.
+	preview func(Preview)
+
+	// writeback decides one concrete net write-back plan of an unknown
+	// write set. It is the host's own channel: the kernel's approval
+	// callback is never asked for it.
+	writeback func(WritebackPlan) bool
+
+	// approvalTTL is the life of one grant.
+	approvalTTL time.Duration
+
+	// registrations are the frozen registrations the session serves. The
+	// approval layer finds the registration of a call in them.
+	registrations []Registration
 
 	// holderID names the holder of the seat of this session. A successor
 	// that takes a duty over holds a different one.
@@ -157,16 +175,20 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 		return nil, err
 	}
 	session := &Session{
-		store:        cfg.Store,
-		workspace:    workspace,
-		ledger:       workspace,
-		registration: report.Registration,
-		project:      cfg.Project,
-		thread:       cfg.ThreadID,
-		copyID:       cfg.CopyID,
-		approval:     cfg.Approval,
-		holderID:     holder,
-		scanTimeout:  cfg.ScanTimeout,
+		store:         cfg.Store,
+		workspace:     workspace,
+		ledger:        workspace,
+		registration:  report.Registration,
+		project:       cfg.Project,
+		thread:        cfg.ThreadID,
+		copyID:        cfg.CopyID,
+		approval:      cfg.Approval,
+		preview:       cfg.Preview,
+		writeback:     cfg.Writeback,
+		approvalTTL:   cfg.ApprovalTTL,
+		registrations: slices.Clone(cfg.Registrations),
+		holderID:      holder,
+		scanTimeout:   cfg.ScanTimeout,
 	}
 	// The mandatory options are installed last: a managed execution
 	// cannot replace them.

@@ -114,6 +114,21 @@ type Config struct {
 	// needs an approval and has no callback is refused.
 	Approval func(info tool.ToolInfo, args json.RawMessage) bool
 
+	// Preview receives the preview of one approval request before the
+	// owner confirms it. The preview carries the edit list the round-start
+	// scan captured and the paths of the call, all of them escaped.
+	Preview func(Preview)
+
+	// Writeback decides one concrete net write-back plan of an unknown
+	// write set. It is the host's own channel: the kernel's approval
+	// callback is never asked for it, and a plan without an approval of
+	// its own is never imported.
+	Writeback func(WritebackPlan) bool
+
+	// ApprovalTTL is the life of one grant. Zero means the default of the
+	// host.
+	ApprovalTTL time.Duration
+
 	// OperationTimeout bounds one managed operation.
 	OperationTimeout time.Duration
 

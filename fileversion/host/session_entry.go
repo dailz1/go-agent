@@ -36,7 +36,7 @@ func (s *Session) NewRun(req RunRequest) (*Run, error) {
 // The preparation takes no seat and writes nothing: it builds the execution
 // object and the channels of the round-start barrier, and nothing else.
 func (s *Session) newRun(req RunRequest) *Run {
-	return &Run{
+	run := &Run{
 		session:       s,
 		agent:         s.managed,
 		request:       req,
@@ -46,6 +46,8 @@ func (s *Session) newRun(req RunRequest) *Run {
 		scanDone:      make(chan struct{}),
 		finished:      make(chan struct{}),
 	}
+	run.approvals = newApprovalMachine(run)
+	return run
 }
 
 // Status returns the committed status of the session.
