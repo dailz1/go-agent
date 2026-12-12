@@ -16,9 +16,11 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dailz1/go-agent/agent"
 	"github.com/dailz1/go-agent/fileversion"
@@ -61,12 +63,33 @@ type Session struct {
 	// recovery and never before.
 	managed *agent.Agent
 
+	// approval is the callback of the owner that decides one tool call
+	// that asks for approval.
+	approval func(info tool.ToolInfo, args json.RawMessage) bool
+
+	// holderID names the holder of the seat of this session. A successor
+	// that takes a duty over holds a different one.
+	holderID string
+
+	// scanTimeout bounds one full scan of the workspace.
+	scanTimeout time.Duration
+
+	// current is the run that owns the session right now. The kernel
+	// serializes the runs of one thread, so at most one run is live.
+	current *Run
+
 	// registration is the durable identity of the physical root.
 	registration fileversion.Registration
 
 	project string
 	thread  string
 	copyID  string
+
+	// projectMu serializes the calls of the host into the version layer.
+	// The workspace of the session refuses a second project lock instead
+	// of waiting for it, so the host never runs two of its own calls at
+	// the same time.
+	projectMu sync.Mutex
 
 	// mu guards the fields below.
 	mu     sync.Mutex
@@ -128,25 +151,40 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 		_ = workspace.Close()
 		return nil, err
 	}
+	holder, err := newHolderID()
+	if err != nil {
+		_ = workspace.Close()
+		return nil, err
+	}
+	session := &Session{
+		store:        cfg.Store,
+		workspace:    workspace,
+		ledger:       workspace,
+		registration: report.Registration,
+		project:      cfg.Project,
+		thread:       cfg.ThreadID,
+		copyID:       cfg.CopyID,
+		approval:     cfg.Approval,
+		holderID:     holder,
+		scanTimeout:  cfg.ScanTimeout,
+	}
 	// The mandatory options are installed last: a managed execution
 	// cannot replace them.
 	options := append([]agent.Option{}, cfg.AgentOptions...)
-	options = append(options, agent.WithStore(cfg.Store.Store))
+	options = append(options,
+		agent.WithStore(cfg.Store.Store),
+		agent.WithToolExecutionHook(session.toolHook),
+		agent.WithApprovalFn(session.approvalFn),
+		agent.WithRoundContextProvider(session.roundContext),
+		agent.WithRunExitFn(session.runExit),
+	)
 	managed, err := buildAgent(cfg.Provider, registry, options...)
 	if err != nil {
 		_ = workspace.Close()
 		return nil, err
 	}
-	return &Session{
-		store:        cfg.Store,
-		workspace:    workspace,
-		ledger:       workspace,
-		managed:      managed,
-		registration: report.Registration,
-		project:      cfg.Project,
-		thread:       cfg.ThreadID,
-		copyID:       cfg.CopyID,
-	}, nil
+	session.managed = managed
+	return session, nil
 }
 
 // buildRegistry freezes the registrations of the session into the tool

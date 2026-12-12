@@ -1,0 +1,252 @@
+package host
+
+// The managed run.
+//
+// A run is prepared without a seat and without a disk write: NewRun only
+// builds the execution object. The stream is lazy and one-shot: the seat,
+// the binding check, the duty and the round-start scan all happen when the
+// iteration starts, and the scan runs beside the kernel call, so the first
+// model request never waits for it.
+//
+// The round-start result is shared: one barrier, one published result, and
+// every consumer of the run reads that one result.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"iter"
+	"sync"
+
+	"github.com/dailz1/go-agent/agent"
+	"github.com/dailz1/go-agent/fileversion"
+	"github.com/dailz1/go-agent/tool"
+)
+
+// Run is one prepared managed run.
+//
+// The run takes no seat and writes nothing when it is prepared: it is the
+// execution object the run lane starts.
+type Run struct {
+	// session is the session the run belongs to.
+	session *Session
+
+	// agent is the executable agent the run drives.
+	agent *agent.Agent
+
+	// request is the request the run was prepared with.
+	request RunRequest
+
+	// barrier is the shared barrier of the round-start result.
+	barrier *startBarrier
+
+	// mu guards the fields below.
+	mu sync.Mutex
+
+	// establishMu serializes the establishment of the run.
+	establishMu sync.Mutex
+
+	// used reports that the run was started already.
+	used bool
+
+	// established reports that the invocation entered the session.
+	established bool
+
+	// finishing reports that the finishing work is running.
+	finishing bool
+
+	// scanRunning reports that the round-start scan is running.
+	scanRunning bool
+
+	// adopted reports that the run continues the duty of an interrupted
+	// attempt instead of opening one of its own.
+	adopted bool
+
+	// obligation is the duty the run serves.
+	obligation fileversion.RunObligation
+
+	// base is the admitted version the run started from.
+	base fileversion.VersionRef
+
+	// headBefore is the thread revision before the invocation.
+	headBefore int64
+
+	// seat is the seat the run holds.
+	seat *fileversion.Seat
+
+	// token is the exit credential the kernel copied.
+	token *agent.SettlementToken
+
+	// establishedCh is closed when the invocation entered the session.
+	establishedCh chan struct{}
+
+	// over is closed when the invocation is over.
+	over chan struct{}
+
+	// scanDone is closed when the round-start scan settled.
+	scanDone chan struct{}
+
+	// finished is closed when the finishing work is done.
+	finished chan struct{}
+
+	// savepoint is what the file side of the run committed.
+	savepoint SavepointResult
+
+	// saveErr is the failure of the finishing work.
+	saveErr error
+}
+
+// Stream returns the one-shot lazy iterator of the run.
+//
+// Nothing is taken and nothing is written before the iteration starts: the
+// seat, the binding check, the duty and the round-start scan happen when
+// the first event is pulled. Breaking out of the iteration is safe; the
+// finishing work still runs and the seat is given back.
+func (r *Run) Stream(ctx context.Context) iter.Seq2[agent.AgentEvent, error] {
+	return func(yield func(agent.AgentEvent, error) bool) {
+		if err := r.claim(); err != nil {
+			yield(nil, err)
+			return
+		}
+		if err := r.begin(ctx); err != nil {
+			yield(nil, err)
+			r.finish(ctx, "completed")
+			return
+		}
+		stream, err := r.agent.RunStream(ctx, r.request.Input, agent.WithThread(r.request.ThreadID))
+		if err != nil {
+			yield(nil, err)
+			r.finish(ctx, "completed")
+			return
+		}
+		for event, err := range stream {
+			if !yield(event, err) {
+				break
+			}
+		}
+		r.finish(ctx, "completed")
+	}
+}
+
+// Run executes the run and waits for the file savepoint.
+//
+// The call returns when the invocation ended and the finishing work
+// settled. A context that ends stops the wait, never the cleanup.
+func (r *Run) Run(ctx context.Context) (*agent.RunResult, error) {
+	var result *agent.RunResult
+	var failure error
+	for event, err := range r.Stream(ctx) {
+		if err != nil {
+			failure = err
+			break
+		}
+		if done, ok := event.(agent.DoneEvent); ok {
+			result = &agent.RunResult{
+				Message:    done.Message,
+				History:    done.History,
+				ToolCalls:  done.ToolCalls,
+				Truncated:  done.Truncated,
+				Retries:    done.Retries,
+				Usage:      done.Usage,
+				TotalUsage: done.TotalUsage,
+				ThreadID:   done.ThreadID,
+			}
+		}
+	}
+	if _, err := r.WaitSaved(ctx); err != nil && failure == nil {
+		failure = err
+	}
+	if failure != nil {
+		return nil, failure
+	}
+	if result == nil {
+		return nil, fmt.Errorf("fileversion/host: the run produced no result: %w", ErrRunIncomplete)
+	}
+	return result, nil
+}
+
+// WaitStart waits for the single persisted round-start result.
+//
+// Every consumer of the run reads that one result: the barrier closes once
+// and the published result never changes.
+func (r *Run) WaitStart(ctx context.Context) (StartResult, error) {
+	return r.barrier.wait(ctx)
+}
+
+// WaitSaved waits for the finishing work of the run.
+//
+// The wait ends when the finishing work settled. A caller that stops
+// waiting does not cancel the cleanup: the work goes on and the seat is
+// given back anyway.
+func (r *Run) WaitSaved(ctx context.Context) (SavepointResult, error) {
+	select {
+	case <-r.finished:
+	case <-ctx.Done():
+		return SavepointResult{}, ctx.Err()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.savepoint, r.saveErr
+}
+
+// ToolHook is the mandatory tool hook of the run.
+//
+// The Pre phase waits for the shared round-start result and checks it: a
+// tool call never runs on a result that was not published. The Post phase
+// hands the receipt of the call back to the capture lane.
+func (r *Run) ToolHook(ctx context.Context, call agent.ToolHookCall) (string, error) {
+	if call.Phase != agent.ToolHookPre {
+		return "", nil
+	}
+	result, err := r.WaitStart(ctx)
+	if err != nil {
+		return "", fmt.Errorf("fileversion/host: the round-start result is not published: %w", err)
+	}
+	if err := r.checkStartContext(ctx, result); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
+// Approval is the per-run approval closure.
+//
+// The approval waits for the shared round-start result: a preview never
+// runs on a result that was not published. Without a callback of the owner
+// the approval refuses.
+func (r *Run) Approval(info tool.ToolInfo, args json.RawMessage) bool {
+	if r.session.approval == nil {
+		return false
+	}
+	result, err := r.barrier.wait(context.Background())
+	if err != nil {
+		return false
+	}
+	if err := r.checkStartContext(context.Background(), result); err != nil {
+		return false
+	}
+	return r.session.approval(info, args)
+}
+
+// RoundContext returns the committed status of the workspace.
+//
+// The snapshot is transient: it never enters the history of the thread.
+func (r *Run) RoundContext(ctx context.Context, req agent.RoundContextRequest) (string, error) {
+	status, err := r.session.Status(ctx)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("copy=%s generation=%d line=%v", status.Copy, status.Generation, status.Line), nil
+}
+
+// RunExited copies the exit credential of the run.
+//
+// The callback only copies the token: the store and the ledger work happens
+// outside it, so the kernel is never held up by the host.
+func (r *Run) RunExited(token agent.SettlementToken) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.token == nil {
+		copied := token
+		r.token = &copied
+	}
+}

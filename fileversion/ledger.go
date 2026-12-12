@@ -79,6 +79,9 @@ type ObligationSummary struct {
 	// Obligation names the duty.
 	Obligation ObligationID
 
+	// Op is the operation ID of the record that opened the duty.
+	Op OperationID
+
 	// Copy is the copy the duty runs on.
 	Copy CopyState
 
@@ -169,6 +172,7 @@ func ledgerStateOf(idx *index, project string) LedgerState {
 		}
 		state.Obligations = append(state.Obligations, ObligationSummary{
 			Obligation:  ObligationID(id),
+			Op:          OperationID(obligation.Op),
 			Copy:        CopyState{CopyID: obligation.Copy.CopyID, Generation: obligation.Copy.Generation},
 			Owner:       obligation.Owner,
 			Thread:      obligation.Thread,

@@ -76,6 +76,10 @@ var (
 	// ErrDescriptionTooLong is returned when a description revision
 	// exceeds the 256-code-point limit.
 	ErrDescriptionTooLong = errors.New("fileversion: description too long")
+
+	// ErrObligationClosed is returned when a caller tries to open a duty
+	// that was already closed. The caller names the next duty instead.
+	ErrObligationClosed = errors.New("fileversion: obligation closed")
 )
 
 // ErrQuotaExceeded is the sentinel every *QuotaError matches with

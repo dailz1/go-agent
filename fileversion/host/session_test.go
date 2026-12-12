@@ -136,8 +136,8 @@ func TestSessionRefusesUnwiredEntries(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { _ = session.Close(t.Context()) })
-	if _, err := session.ResumeThread(t.Context(), "th-1"); !errors.Is(err, ErrNotWired) {
-		t.Fatalf("the managed resume returned %v, want ErrNotWired", err)
+	if _, err := session.ResumeThread(t.Context(), "th-1"); errors.Is(err, ErrNotWired) {
+		t.Fatalf("the managed resume returned %v, want the wired entry point", err)
 	}
 	if _, err := session.Recover(t.Context()); !errors.Is(err, ErrNotWired) {
 		t.Fatalf("the recovery returned %v, want ErrNotWired", err)

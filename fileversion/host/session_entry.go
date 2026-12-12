@@ -11,26 +11,16 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/dailz1/go-agent/agent"
 	"github.com/dailz1/go-agent/fileversion"
 )
-
-// Run is one prepared managed run.
-//
-// The run takes no seat and writes nothing: it is the execution object
-// the run lane starts. The run lane owns the execution methods.
-type Run struct {
-	// agent is the executable agent the run drives.
-	agent *agent.Agent
-
-	// request is the request the run was prepared with.
-	request RunRequest
-}
 
 // NewRun prepares one managed run.
 //
 // The request must name a durable thread: an ephemeral run, a run without
 // a thread and a history-based run are all refused.
+//
+// The preparation takes no seat and writes nothing: it builds the execution
+// object and the barrier of the round-start result, and nothing else.
 func (s *Session) NewRun(req RunRequest) (*Run, error) {
 	if err := s.checkOpen(); err != nil {
 		return nil, err
@@ -38,23 +28,24 @@ func (s *Session) NewRun(req RunRequest) (*Run, error) {
 	if err := requireExplicitThread(req.ThreadID); err != nil {
 		return nil, err
 	}
-	return &Run{agent: s.managed, request: req}, nil
+	return s.newRun(req), nil
 }
 
-// ResumeThread continues one durable thread.
+// newRun prepares the execution object of one run.
 //
-// The thread must be named: the session never resumes a thread it does
-// not know. The managed resume is wired by the run lane; until then the
-// call refuses instead of running an unmanaged resume.
-func (s *Session) ResumeThread(ctx context.Context, thread string) (*agent.RunResult, error) {
-	if err := s.checkOpen(); err != nil {
-		return nil, err
+// The preparation takes no seat and writes nothing: it builds the execution
+// object and the channels of the round-start barrier, and nothing else.
+func (s *Session) newRun(req RunRequest) *Run {
+	return &Run{
+		session:       s,
+		agent:         s.managed,
+		request:       req,
+		barrier:       newStartBarrier(),
+		establishedCh: make(chan struct{}),
+		over:          make(chan struct{}),
+		scanDone:      make(chan struct{}),
+		finished:      make(chan struct{}),
 	}
-	if err := requireExplicitThread(thread); err != nil {
-		return nil, err
-	}
-	return nil, fmt.Errorf("fileversion/host: the managed resume of the thread %q is not wired yet: %w",
-		thread, ErrNotWired)
 }
 
 // Status returns the committed status of the session.
@@ -66,7 +57,12 @@ func (s *Session) Status(ctx context.Context) (SessionStatus, error) {
 	if err := s.checkOpen(); err != nil {
 		return SessionStatus{}, err
 	}
-	ledger, err := s.ledger.ReadLedger(ctx)
+	var ledger fileversion.LedgerState
+	err := s.withProject(func() error {
+		var err error
+		ledger, err = s.ledger.ReadLedger(ctx)
+		return err
+	})
 	if err != nil {
 		return SessionStatus{}, err
 	}
@@ -168,7 +164,12 @@ func (s *Session) Close(ctx context.Context) error {
 	if work > 0 {
 		return fmt.Errorf("fileversion/host: the session still owns %d runs: %w", work, fileversion.ErrPendingWork)
 	}
-	ledger, err := s.ledger.ReadLedger(ctx)
+	var ledger fileversion.LedgerState
+	err := s.withProject(func() error {
+		var err error
+		ledger, err = s.ledger.ReadLedger(ctx)
+		return err
+	})
 	if err != nil {
 		return err
 	}

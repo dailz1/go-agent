@@ -50,4 +50,21 @@ var (
 	// override a mandatory agent option. The mandatory options are
 	// installed last.
 	ErrMandatoryOptionConflict = errors.New("fileversion/host: mandatory option conflict")
+
+	// ErrRunAlreadyStarted is returned when a run is executed twice. The
+	// iterator of a run is one-shot.
+	ErrRunAlreadyStarted = errors.New("fileversion/host: run already started")
+
+	// ErrRunIncomplete is returned when a managed run ended without a
+	// result of the kernel.
+	ErrRunIncomplete = errors.New("fileversion/host: run incomplete")
+
+	// ErrStartScanFailed is returned when the round-start scan of a run
+	// published no result. A run that never started has no opening.
+	ErrStartScanFailed = errors.New("fileversion/host: start scan failed")
+
+	// ErrAmbiguousEstablishment is returned when the evidence cannot tell
+	// a failed setup from an established invocation. The run stays pending
+	// for an explicit decision.
+	ErrAmbiguousEstablishment = errors.New("fileversion/host: ambiguous establishment")
 )
