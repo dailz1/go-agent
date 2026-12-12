@@ -27,6 +27,19 @@ var (
 	// this process holding its ownership lease.
 	ErrStoreNotOwned = errors.New("fileversion/host: store not owned")
 
+	// ErrStoreAlreadyOwned is returned when another process or another
+	// handle already holds the ownership lease of a session store.
+	ErrStoreAlreadyOwned = errors.New("fileversion/host: store already owned")
+
+	// ErrNotWired is returned by an entry point whose machinery is owned
+	// by a later task. The call refuses instead of running half of a
+	// workflow.
+	ErrNotWired = errors.New("fileversion/host: not wired yet")
+
+	// ErrInvalidConfig is returned when a configuration cannot start a
+	// session at all.
+	ErrInvalidConfig = errors.New("fileversion/host: invalid configuration")
+
 	// ErrMandatoryOptionConflict is returned when managed execution would
 	// override a mandatory agent option. The mandatory options are
 	// installed last.

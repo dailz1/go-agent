@@ -1,0 +1,189 @@
+package host
+
+// The managed entry points of a session.
+//
+// The run lane, the switch lane and the outbox lane own the behavior of
+// the entries below. This task wires the checks that hold for every
+// managed entry point and refuses the entries whose machinery is not
+// wired yet, so a caller never reaches half of a workflow.
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/dailz1/go-agent/agent"
+	"github.com/dailz1/go-agent/fileversion"
+)
+
+// Run is one prepared managed run.
+//
+// The run takes no seat and writes nothing: it is the execution object
+// the run lane starts. The run lane owns the execution methods.
+type Run struct {
+	// agent is the executable agent the run drives.
+	agent *agent.Agent
+
+	// request is the request the run was prepared with.
+	request RunRequest
+}
+
+// NewRun prepares one managed run.
+//
+// The request must name a durable thread: an ephemeral run, a run without
+// a thread and a history-based run are all refused.
+func (s *Session) NewRun(req RunRequest) (*Run, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	if err := requireExplicitThread(req.ThreadID); err != nil {
+		return nil, err
+	}
+	return &Run{agent: s.managed, request: req}, nil
+}
+
+// ResumeThread continues one durable thread.
+//
+// The thread must be named: the session never resumes a thread it does
+// not know. The managed resume is wired by the run lane; until then the
+// call refuses instead of running an unmanaged resume.
+func (s *Session) ResumeThread(ctx context.Context, thread string) (*agent.RunResult, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	if err := requireExplicitThread(thread); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("fileversion/host: the managed resume of the thread %q is not wired yet: %w",
+		thread, ErrNotWired)
+}
+
+// Status returns the committed status of the session.
+//
+// The status is read from the ledger: the outstanding obligations, the
+// open conflicts, the operations that need a recovery and the delivery
+// state of the notifications.
+func (s *Session) Status(ctx context.Context) (SessionStatus, error) {
+	if err := s.checkOpen(); err != nil {
+		return SessionStatus{}, err
+	}
+	ledger, err := s.ledger.ReadLedger(ctx)
+	if err != nil {
+		return SessionStatus{}, err
+	}
+	status := SessionStatus{
+		Namespace:     s.store.Namespace,
+		Thread:        s.thread,
+		Project:       s.project,
+		Copy:          s.copyID,
+		Registration:  s.registration,
+		Obligations:   ledger.Obligations,
+		Conflicts:     ledger.Conflicts,
+		Pending:       ledger.Pending,
+		Notifications: ledger.Notifications,
+	}
+	for _, copy := range ledger.Copies {
+		if copy.CopyID == s.copyID {
+			status.Generation = copy.Generation
+			status.Line = copy.Line
+		}
+	}
+	return status, nil
+}
+
+// Recover advances the recoverable work of the session.
+//
+// The recovery is wired by the recovery lane; until then the call
+// refuses instead of reporting a recovery it did not do.
+func (s *Session) Recover(ctx context.Context) (RecoveryReport, error) {
+	if err := s.checkOpen(); err != nil {
+		return RecoveryReport{}, err
+	}
+	return RecoveryReport{}, fmt.Errorf("fileversion/host: the recovery of the session is not wired yet: %w",
+		ErrNotWired)
+}
+
+// CancelAndRedirect cancels the current run of a thread and moves the
+// thread to another version.
+//
+// The redirect is wired by the redirect lane; until then the call
+// refuses instead of freezing a run it cannot settle.
+func (s *Session) CancelAndRedirect(ctx context.Context, req RedirectRequest) (OperationStatus, error) {
+	if err := s.checkOpen(); err != nil {
+		return OperationStatus{}, err
+	}
+	if err := requireExplicitThread(req.Thread); err != nil {
+		return OperationStatus{}, err
+	}
+	return OperationStatus{}, fmt.Errorf("fileversion/host: the redirect of the thread %q is not wired yet: %w",
+		req.Thread, ErrNotWired)
+}
+
+// ResolveStartConflict records one decision about a start conflict.
+//
+// The conflict decisions are wired by the switch lane; until then the
+// call refuses instead of recording a decision it cannot act on.
+func (s *Session) ResolveStartConflict(ctx context.Context, req ConflictDecision) (OperationStatus, error) {
+	if err := s.checkOpen(); err != nil {
+		return OperationStatus{}, err
+	}
+	if err := requireExplicitThread(req.Thread); err != nil {
+		return OperationStatus{}, err
+	}
+	return OperationStatus{}, fmt.Errorf("fileversion/host: the decision about the conflict %q is not wired yet: %w",
+		req.ConflictID, ErrNotWired)
+}
+
+// WaitOperation waits for one recorded operation.
+//
+// The delivery of the recorded operations is wired by the outbox lane;
+// until then the call refuses instead of waiting for nothing.
+func (s *Session) WaitOperation(ctx context.Context, id fileversion.OperationID) (OperationStatus, error) {
+	if err := s.checkOpen(); err != nil {
+		return OperationStatus{}, err
+	}
+	if id == "" {
+		return OperationStatus{}, fmt.Errorf("fileversion/host: the wait names no operation: %w", ErrInvalidConfig)
+	}
+	return OperationStatus{}, fmt.Errorf("fileversion/host: the wait for the operation %q is not wired yet: %w",
+		id, ErrNotWired)
+}
+
+// Close releases the session.
+//
+// The session closes only after its own work has stopped and the
+// obligations permit the release. While work or an obligation is
+// outstanding it returns ErrPendingWork and changes nothing: it never
+// pretends that the cleanup completed.
+//
+// The session borrows the session store, so closing the session leaves
+// the store and its ownership lease alone.
+func (s *Session) Close(ctx context.Context) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return fmt.Errorf("fileversion/host: the session is closed: %w", ErrSessionClosed)
+	}
+	work := s.work
+	s.mu.Unlock()
+	if work > 0 {
+		return fmt.Errorf("fileversion/host: the session still owns %d runs: %w", work, fileversion.ErrPendingWork)
+	}
+	ledger, err := s.ledger.ReadLedger(ctx)
+	if err != nil {
+		return err
+	}
+	if len(ledger.Obligations) > 0 {
+		return fmt.Errorf("fileversion/host: the session still owes %d obligations: %w",
+			len(ledger.Obligations), fileversion.ErrPendingWork)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("fileversion/host: the session is closed: %w", ErrSessionClosed)
+	}
+	if err := s.workspace.Close(); err != nil {
+		return err
+	}
+	s.closed = true
+	return nil
+}

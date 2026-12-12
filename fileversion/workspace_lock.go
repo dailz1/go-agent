@@ -23,35 +23,11 @@ type heldLocks struct {
 // may only be read under the project lock, and the project lock is the last
 // lock of the order.
 func (w *Workspace) startup(ctx context.Context) error {
-	releaseRegistry, err := w.acquireRegistry(ctx)
+	release, err := w.startupLocks(ctx)
 	if err != nil {
 		return err
 	}
-	defer releaseRegistry()
-
-	registration, err := w.registry.registerRoot(w.path)
-	if err != nil {
-		return err
-	}
-	copies, err := w.registry.copyIDs(registration.RegistrationID)
-	if err != nil {
-		return err
-	}
-	slices.Sort(copies)
-
-	releases := make([]func(), 0, len(copies))
-	defer func() {
-		for i := len(releases) - 1; i >= 0; i-- {
-			releases[i]()
-		}
-	}()
-	for _, copyID := range copies {
-		release, err := w.acquireCopy(ctx, copyID)
-		if err != nil {
-			return err
-		}
-		releases = append(releases, release)
-	}
+	defer release()
 
 	releaseProject, err := w.acquireProject(ctx)
 	if err != nil {
@@ -59,14 +35,79 @@ func (w *Workspace) startup(ctx context.Context) error {
 	}
 	defer releaseProject()
 
-	file, identity, err := openRootDirectory(registration.CanonicalPath)
+	return w.occupyRoot(ctx)
+}
+
+// startupLocks takes the root registry lock, registers the physical root
+// under it and takes the copy locks in sorted copy order. The caller
+// releases them.
+//
+// The registry lock is the outermost one, so nothing else may be held when
+// it is taken, and the copy locks come before the project lock.
+func (w *Workspace) startupLocks(ctx context.Context) (func(), error) {
+	releaseRegistry, err := w.acquireRegistry(ctx)
+	if err != nil {
+		return nil, err
+	}
+	held := false
+	defer func() {
+		if !held {
+			releaseRegistry()
+		}
+	}()
+
+	registration, err := w.registry.registerRoot(w.path)
+	if err != nil {
+		return nil, err
+	}
+	copies, err := w.registry.copyIDs(registration.RegistrationID)
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(copies)
+
+	releases := make([]func(), 0, len(copies))
+	defer func() {
+		if !held {
+			for i := len(releases) - 1; i >= 0; i-- {
+				releases[i]()
+			}
+		}
+	}()
+	for _, copyID := range copies {
+		release, err := w.acquireCopy(ctx, copyID)
+		if err != nil {
+			return nil, err
+		}
+		releases = append(releases, release)
+	}
+	w.registration = registration
+	w.copies = copies
+	held = true
+	return func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+		releaseRegistry()
+	}, nil
+}
+
+// occupyRoot verifies the registered physical root under the held locks
+// and occupies it.
+//
+// The held descriptor is the proof that the path still names the same
+// directory: a tree that was copied over the path carries the marker of
+// the original but is another object.
+func (w *Workspace) occupyRoot(ctx context.Context) error {
+	file, identity, err := openRootDirectory(w.registration.CanonicalPath)
 	if err != nil {
 		return err
 	}
+	if w.root != nil {
+		_ = w.root.Close()
+	}
 	w.root = file
 	w.rootID = identity
-	w.registration = registration
-	w.copies = copies
 	return nil
 }
 

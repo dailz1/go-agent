@@ -1,0 +1,195 @@
+package host
+
+// The managed session.
+//
+// A session borrows an owned session store and drives one physical
+// workspace. The order of the startup is fixed: the session store's
+// process ownership is held first, then the root registry lock, the copy
+// locks in sorted copy order and the project lock. Under the project lock
+// the registered physical root is verified and occupied, the storage core
+// takes over, the ledger is folded in log order and the recovery runs in
+// prerequisite order. Only then the executable agent is built.
+//
+// Every managed entry point is open to an explicit durable thread alone:
+// an ephemeral run, a run without a thread and the two history-based
+// kernel entries are all refused.
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/dailz1/go-agent/agent"
+	"github.com/dailz1/go-agent/fileversion"
+	"github.com/dailz1/go-agent/llm"
+	"github.com/dailz1/go-agent/tool"
+)
+
+// startSession and buildAgent are the seams of the startup: a test
+// observes that the recovery ran before the agent was built.
+var (
+	startSession = func(ctx context.Context, workspace *fileversion.Workspace) (fileversion.StartupReport, error) {
+		return workspace.StartSession(ctx)
+	}
+
+	buildAgent = func(provider llm.Provider, registry *tool.Registry, options ...agent.Option) (*agent.Agent, error) {
+		return agent.New(provider, registry, options...), nil
+	}
+)
+
+// ledgerReader is the part of the version layer the session reads. The
+// workspace is the implementation; the seam keeps the session testable
+// without a repository.
+type ledgerReader interface {
+	// ReadLedger reads the folded state of the project ledger.
+	ReadLedger(ctx context.Context) (fileversion.LedgerState, error)
+}
+
+// Session is one managed host session over a physical workspace.
+type Session struct {
+	// store is the owned session store the session borrows.
+	store *OwnedStore
+
+	// workspace is the version side of the session.
+	workspace *fileversion.Workspace
+
+	// ledger reads the folded state of the project ledger.
+	ledger ledgerReader
+
+	// managed is the executable agent. It is built after the startup
+	// recovery and never before.
+	managed *agent.Agent
+
+	// registration is the durable identity of the physical root.
+	registration fileversion.Registration
+
+	project string
+	thread  string
+	copyID  string
+
+	// mu guards the fields below.
+	mu     sync.Mutex
+	closed bool
+	work   int
+}
+
+// Open opens one managed session.
+//
+// The ownership of the session store is held first: the lease is
+// re-checked against the identity it was taken on, and a store this
+// process does not own is refused. Then the root registry lock, the copy
+// locks in sorted copy order and the project lock are taken. Under the
+// project lock the registered physical root is verified and occupied, the
+// storage core takes over, the ledger is folded in log order and the
+// recovery runs in prerequisite order. Only then the executable agent is
+// built.
+//
+// The session borrows the owned store: the store keeps the lease and the
+// handle, and closing the session closes the workspace.
+func Open(ctx context.Context, cfg Config) (*Session, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("fileversion/host: the session has no owned store: %w", ErrStoreNotOwned)
+	}
+	if err := cfg.Store.Verify(); err != nil {
+		return nil, err
+	}
+	if cfg.Store.Store == nil {
+		return nil, fmt.Errorf("fileversion/host: the owned store carries no store: %w", ErrInvalidConfig)
+	}
+	if cfg.Provider == nil {
+		return nil, fmt.Errorf("fileversion/host: the session has no provider: %w", ErrInvalidConfig)
+	}
+	if cfg.Project == "" || cfg.ThreadID == "" {
+		return nil, fmt.Errorf("fileversion/host: the session has no control project identity: %w", ErrInvalidConfig)
+	}
+	workspace, err := fileversion.OpenWorkspace(ctx, fileversion.WorkspaceConfig{
+		RepositoryPath:   cfg.RepositoryPath,
+		RootRegistryPath: cfg.RootRegistryPath,
+		WorkspacePath:    cfg.WorkspacePath,
+		Project:          cfg.Project,
+		StoreNamespace:   cfg.Store.Namespace,
+		ThreadID:         cfg.ThreadID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	report, err := startSession(ctx, workspace)
+	if err != nil {
+		_ = workspace.Close()
+		return nil, err
+	}
+	if err := workspace.RegisterControlProject(ctx); err != nil {
+		_ = workspace.Close()
+		return nil, err
+	}
+	registry, err := buildRegistry(cfg.Registrations)
+	if err != nil {
+		_ = workspace.Close()
+		return nil, err
+	}
+	// The mandatory options are installed last: a managed execution
+	// cannot replace them.
+	options := append([]agent.Option{}, cfg.AgentOptions...)
+	options = append(options, agent.WithStore(cfg.Store.Store))
+	managed, err := buildAgent(cfg.Provider, registry, options...)
+	if err != nil {
+		_ = workspace.Close()
+		return nil, err
+	}
+	return &Session{
+		store:        cfg.Store,
+		workspace:    workspace,
+		ledger:       workspace,
+		managed:      managed,
+		registration: report.Registration,
+		project:      cfg.Project,
+		thread:       cfg.ThreadID,
+		copyID:       cfg.CopyID,
+	}, nil
+}
+
+// buildRegistry freezes the registrations of the session into the tool
+// registry of the agent.
+//
+// A registration without a tool is refused: the agent would announce a
+// tool it cannot execute.
+func buildRegistry(registrations []Registration) (*tool.Registry, error) {
+	registry := tool.NewRegistry()
+	for _, registration := range registrations {
+		if registration.Tool == nil {
+			return nil, fmt.Errorf("fileversion/host: the registration %q has no tool: %w",
+				registration.ID, ErrInvalidConfig)
+		}
+		if err := registry.Register(registration.Tool); err != nil {
+			return nil, fmt.Errorf("fileversion/host: register the tool of %q: %w", registration.ID, err)
+		}
+	}
+	return registry, nil
+}
+
+// requireExplicitThread refuses a managed entry point that does not name a
+// durable thread.
+//
+// The managed session opens one explicit thread at a time. Run, RunStream
+// and ResumeThread are open to an explicit thread alone: an ephemeral run
+// and a run without a thread identifier are refused. The session has no
+// history-based entry point at all, so the two history-based kernel
+// entries are not reachable from here.
+func requireExplicitThread(thread string) error {
+	if strings.TrimSpace(thread) == "" {
+		return fmt.Errorf("fileversion/host: the managed entry point names no durable thread: %w",
+			fileversion.ErrExplicitThreadRequired)
+	}
+	return nil
+}
+
+// checkOpen refuses an operation on a closed session.
+func (s *Session) checkOpen() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("fileversion/host: the session is closed: %w", ErrSessionClosed)
+	}
+	return nil
+}

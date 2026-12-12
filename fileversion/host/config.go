@@ -55,6 +55,10 @@ type OwnedStore struct {
 
 	// Store is the opened durable store.
 	Store DurableStore
+
+	// lease is the exclusive lease of the store. It is taken before the
+	// store is opened and released with the handle.
+	lease *ownershipLease
 }
 
 // Registration is one tool registration frozen for a managed run: the
@@ -87,6 +91,17 @@ type Config struct {
 
 	// WorkspacePath is the managed physical workspace directory.
 	WorkspacePath string
+
+	// Project names the project ledger of the session. It is the control
+	// project of the session store and the thread, and the uniqueness
+	// check refuses a second project for the same pair.
+	Project string
+
+	// CopyID names the physical copy the session drives.
+	CopyID string
+
+	// ThreadID names the durable thread the session serves.
+	ThreadID string
 
 	// Store is the owned session store the session borrows.
 	Store *OwnedStore
