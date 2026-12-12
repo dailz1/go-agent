@@ -10,14 +10,17 @@ import (
 
 // syncDirByIno promotes the durable entry set of one tracked directory,
 // resolved through its current name: a handle stays bound to the directory
-// it opened, so a sync after a rename promotes the moved directory's
-// state, never a newer directory that reused the old name.
+// it opened, so a sync after a rename promotes the moved directory's state,
+// never a newer directory that reused the old name.
 func (m *modelFS) syncDirByIno(ino uint64) error {
+	if m.frozen.Load() {
+		return errModelDead
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.cutBeforeDirSync {
 		m.cutBeforeDirSync = false
-		m.applyDurableLocked()
+		m.materialize()
 		return errors.New("fileversion: model: power cut before directory sync")
 	}
 	realPath, ok := m.dirPaths[ino]
@@ -31,110 +34,219 @@ func (m *modelFS) syncDirByIno(ino uint64) error {
 	if inodeOf(info) != ino {
 		return fmt.Errorf("fileversion: model: directory %s changed identity", realPath)
 	}
-	entries, err := os.ReadDir(realPath)
-	if err != nil {
-		return err
-	}
-	names := make(map[string]modelEntry, len(entries))
-	for _, e := range entries {
-		ei, err := e.Info()
-		if err != nil {
-			m.t.Fatalf("model: sync dir %d: entry %s: %v", ino, e.Name(), err)
-		}
-		names[e.Name()] = modelEntry{dir: e.IsDir(), ino: inodeOf(ei)}
-	}
-	m.dirs[ino] = &modelDir{durable: names}
+	m.reconcileForeign(ino)
+	dir := m.dirs[ino]
+	dir.durable = cloneEntries(dir.volatile)
+	m.collectTrash()
+	m.events.record("dir", realPath)
 	return nil
 }
 
-// crash discards every unpromoted part by rewriting the real tree back to
-// the durable state tracked in memory.
+// collectTrash really deletes the parked removals nothing points at any
+// more: no volatile name, no durable name and no open handle.
+func (m *modelFS) collectTrash() {
+	refs := make(map[uint64]bool)
+	for _, dir := range m.dirs {
+		for _, entry := range dir.volatile {
+			refs[entry.ino] = true
+		}
+		for _, entry := range dir.durable {
+			refs[entry.ino] = true
+		}
+	}
+	for h := range m.handles {
+		if ino := h.inode(); ino != 0 {
+			refs[ino] = true
+		}
+	}
+	for path, item := range m.trash {
+		if refs[item.entry.ino] {
+			continue
+		}
+		if err := os.RemoveAll(path); err != nil {
+			m.t.Logf("model: collect trash %s: %v", path, err)
+		}
+		delete(m.trash, path)
+	}
+}
+
 func (m *modelFS) crash() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.applyDurableLocked()
+	if !m.survive {
+		m.materialize()
+	}
+	m.discardHandles()
 }
 
-func (m *modelFS) applyDurableLocked() {
+func (m *modelFS) discardHandles() {
+	for h := range m.handles {
+		h.discard()
+		delete(m.handles, h)
+	}
+}
+
+// materialize rewrites the real tree back to the durable image and then
+// re-reads it, so the model's bookkeeping cannot drift from the disk.
+func (m *modelFS) materialize() {
 	baseInfo, err := os.Stat(m.real)
 	if err != nil {
 		m.t.Fatalf("model: crash: stat %s: %v", m.real, err)
 	}
-	base := m.dirs[inodeOf(baseInfo)]
-	rootEntryDurable := false
-	if base != nil {
-		_, rootEntryDurable = base.durable[m.repoName]
+	base := inodeOf(baseInfo)
+	m.reconcileForeign(base)
+	m.dropUnpersisted(m.real, base)
+	paths := m.scanInodePaths()
+	files := make(map[uint64]string)
+	m.materializeDir(m.real, base, paths, files, make(map[uint64]bool))
+	m.restoreBytes(files)
+	m.trash = make(map[string]*modelTrashItem)
+	if err := os.RemoveAll(m.trashDir); err != nil {
+		m.t.Logf("model: crash: empty trash: %v", err)
 	}
-	if !rootEntryDurable {
-		if err := os.RemoveAll(m.repo); err != nil {
-			m.t.Logf("model: crash: remove %s: %v", m.repo, err)
-		}
+	m.inodes = make(map[uint64]*modelInode)
+	m.dirs = make(map[uint64]*modelDir)
+	m.dirPaths = make(map[uint64]string)
+	m.ingestDir(m.real)
+}
+
+func (m *modelFS) dropUnpersisted(realDir string, dirIno uint64) {
+	m.reconcileForeign(dirIno)
+	var durable map[string]modelEntry
+	if dir := m.dirs[dirIno]; dir != nil {
+		durable = dir.durable
 	}
-	_ = filepath.WalkDir(m.real, func(path string, d fs.DirEntry, err error) error {
+	entries, err := os.ReadDir(realDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if m.isTrashName(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
 		if err != nil {
-			return nil
+			continue
 		}
-		if path == m.real {
-			return nil
-		}
-		pInfo, err := os.Stat(filepath.Dir(path))
-		if err != nil {
-			return nil
-		}
-		if dir := m.dirs[inodeOf(pInfo)]; dir != nil {
-			if _, ok := dir.durable[d.Name()]; ok {
-				return nil
+		entry := modelEntry{dir: e.IsDir(), ino: inodeOf(info)}
+		path := filepath.Join(realDir, e.Name())
+		want, ok := durable[e.Name()]
+		if !ok || want.ino != entry.ino || want.dir != entry.dir {
+			if err := m.moveToTrash(path, entry); err != nil {
+				m.t.Fatalf("model: crash: park %s: %v", path, err)
 			}
+			continue
 		}
-		if err := os.RemoveAll(path); err != nil {
-			m.t.Logf("model: crash: remove %s: %v", path, err)
+		if entry.dir {
+			m.dropUnpersisted(path, entry.ino)
 		}
-		if d.IsDir() {
-			return filepath.SkipDir
-		}
-		return nil
-	})
-	if rootEntryDurable && base != nil {
-		m.restoreLocked(m.real, base)
-	}
-	for _, node := range m.inodes {
-		node.volatile = append([]byte(nil), node.durable...)
 	}
 }
 
-// restoreLocked materializes the durable entries of one directory. It
-// reaches a subdirectory only through its parent's durable entry, and the
-// lookup of a child directory's own durable state goes by that child's
-// inode, so a synced rename cannot orphan durable state and an unsynced
-// one cannot resurrect.
-func (m *modelFS) restoreLocked(realDir string, dir *modelDir) {
+func (m *modelFS) scanInodePaths() map[uint64]string {
+	paths := make(map[uint64]string)
+	for path, item := range m.trash {
+		paths[item.entry.ino] = path
+	}
+	record := func(path string, d fs.DirEntry) {
+		info, err := d.Info()
+		if err != nil {
+			return
+		}
+		if _, seen := paths[inodeOf(info)]; !seen {
+			paths[inodeOf(info)] = path
+		}
+	}
+	_ = filepath.WalkDir(m.real, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || path == m.real {
+			return nil
+		}
+		if m.isTrashName(filepath.Base(path)) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		record(path, d)
+		return nil
+	})
+	_ = filepath.WalkDir(m.trashDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || path == m.trashDir {
+			return nil
+		}
+		record(path, d)
+		return nil
+	})
+	return paths
+}
+
+// materializeDir puts every durable name back where the durable image says
+// it is, pulling the inode out of the trash or from another name when the
+// name at that path is gone or holds a different inode.
+func (m *modelFS) materializeDir(realDir string, dirIno uint64, paths, files map[uint64]string, done map[uint64]bool) {
+	dir := m.dirs[dirIno]
+	if dir == nil {
+		return
+	}
+	m.dirPaths[dirIno] = realDir
 	for name, entry := range dir.durable {
-		realPath := filepath.Join(realDir, name)
+		target := filepath.Join(realDir, name)
+		info, err := os.Lstat(target)
+		if err != nil || inodeOf(info) != entry.ino || info.IsDir() != entry.dir {
+			if err == nil {
+				if err := m.moveToTrash(target, modelEntry{dir: info.IsDir(), ino: inodeOf(info)}); err != nil {
+					m.t.Fatalf("model: crash: park %s: %v", target, err)
+				}
+			}
+			src, ok := paths[entry.ino]
+			switch {
+			case !ok:
+				m.t.Fatalf("model: crash: durable inode of %s is gone", target)
+			case entry.dir:
+				if err := os.Rename(src, target); err != nil {
+					m.t.Fatalf("model: crash: restore dir %s: %v", target, err)
+				}
+				m.relocate(src, target)
+				delete(paths, entry.ino)
+			default:
+				if err := os.Link(src, target); err != nil {
+					m.t.Fatalf("model: crash: restore %s: %v", target, err)
+				}
+			}
+		}
 		if entry.dir {
-			if err := os.Mkdir(realPath, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-				m.t.Fatalf("model: crash: restore dir %s: %v", realPath, err)
+			if done[entry.ino] {
+				continue
 			}
-			if sub := m.dirs[entry.ino]; sub != nil {
-				m.restoreLocked(realPath, sub)
-			}
+			done[entry.ino] = true
+			m.materializeDir(target, entry.ino, paths, files, done)
 			continue
 		}
-		node := m.inodes[entry.ino]
+		files[entry.ino] = target
+	}
+}
+
+// restoreBytes rewrites every durable file from its inode's durable copy, so
+// an unpromoted overwrite of the same length is undone as surely as a longer
+// one.
+func (m *modelFS) restoreBytes(files map[uint64]string) {
+	for ino, path := range files {
+		node := m.inodes[ino]
 		if node == nil {
 			continue
 		}
-		f, err := os.OpenFile(realPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
-			m.t.Fatalf("model: crash: restore %s: %v", realPath, err)
+			m.t.Fatalf("model: crash: restore %s: %v", path, err)
 		}
 		if len(node.durable) > 0 {
 			if _, err := f.WriteAt(node.durable, 0); err != nil {
 				f.Close()
-				m.t.Fatalf("model: crash: write %s: %v", realPath, err)
+				m.t.Fatalf("model: crash: write %s: %v", path, err)
 			}
 		}
 		if err := f.Close(); err != nil {
-			m.t.Fatalf("model: crash: close %s: %v", realPath, err)
+			m.t.Fatalf("model: crash: close %s: %v", path, err)
 		}
 	}
 }

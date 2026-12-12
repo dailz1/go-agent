@@ -117,11 +117,11 @@ func TestQuota_EqualityPasses(t *testing.T) {
 	requireOK(t, s.admit(1<<30))
 }
 
-// TestSweep_QuotaRefusedUntilDeleteAndSweep walks the whole cycle through the
-// public calls: the quota is below the current usage, so a commit is
-// refused; the deletion succeeds without writing an object; the sweep
+// TestDeleteThenSweepReclaimsSpace walks the whole cycle through the public
+// calls: the quota is below the current usage, so a commit is refused; the
+// deletion succeeds without writing an object; a separate sweep call
 // reclaims the space; the refused commit now fits.
-func TestSweep_QuotaRefusedUntilDeleteAndSweep(t *testing.T) {
+func TestDeleteThenSweepReclaimsSpace(t *testing.T) {
 	s := logRepo(t, osFS{})
 	first := commitNode(t, s, "op:cycle-first", NodeRequest{
 		NewLine: "main", Changes: []Change{blobChange("a.txt", strings.Repeat("x", 5000), 0o644)},
@@ -143,6 +143,7 @@ func TestSweep_QuotaRefusedUntilDeleteAndSweep(t *testing.T) {
 	if publishedObjects(t, s) != published {
 		t.Fatal("the refused commit published an object")
 	}
+	logged := len(logBytes(t, s))
 	deleted, err := s.Delete(t.Context(), "op:cycle-delete", DeleteRequest{Nodes: []NodeID{first.ID}})
 	requireOK(t, err)
 	if deleted.Reclaimable <= 0 {
@@ -151,7 +152,16 @@ func TestSweep_QuotaRefusedUntilDeleteAndSweep(t *testing.T) {
 	if publishedObjects(t, s) != published {
 		t.Fatal("the deletion published an object")
 	}
+	if len(logBytes(t, s)) <= logged {
+		t.Fatal("the deletion appended no record")
+	}
 	assertNoStageTemps(t, s)
+	if _, err := s.Usage(t.Context()); err != nil {
+		t.Fatalf("usage between the deletion and the sweep: %v", err)
+	}
+	if publishedObjects(t, s) != published {
+		t.Fatal("the deletion alone reclaimed an object file")
+	}
 	result, err := s.Sweep(t.Context())
 	requireOK(t, err)
 	if result.Removed != 2 || result.Bytes != deleted.Reclaimable {

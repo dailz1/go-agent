@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func (m *modelFS) toReal(p string) (string, error) {
@@ -19,37 +20,58 @@ func (m *modelFS) tracked(realPath string) bool {
 	return realPath == m.real || strings.HasPrefix(realPath, m.real+string(filepath.Separator))
 }
 
+func (m *modelFS) parentIno(realPath string) uint64 {
+	info, err := os.Stat(filepath.Dir(realPath))
+	if err != nil {
+		return 0
+	}
+	return inodeOf(info)
+}
+
 func (m *modelFS) OpenFile(name string, flag int, perm os.FileMode) (file, error) {
+	if m.frozen.Load() {
+		return nil, errModelDead
+	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	realPath, err := m.toReal(name)
 	if err != nil {
-		m.mu.Unlock()
 		return nil, err
 	}
+	_, statErr := os.Lstat(realPath)
+	existed := statErr == nil
 	f, err := os.OpenFile(realPath, flag, perm)
 	if err != nil {
-		m.mu.Unlock()
 		return nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
-		m.mu.Unlock()
 		f.Close()
 		return nil, err
 	}
 	var node *modelInode
 	if m.tracked(realPath) {
-		node = m.inodes[inodeOf(info)]
-		if node == nil {
+		ino := inodeOf(info)
+		switch node = m.inodes[ino]; {
+		case node != nil:
+		case existed:
 			m.ingestFile(realPath)
-			node = m.inodes[inodeOf(info)]
+			node = m.inodes[ino]
+		default:
+			node = &modelInode{}
+			m.inodes[ino] = node
+			m.volatileSet(m.parentIno(realPath), filepath.Base(realPath), modelEntry{ino: ino})
 		}
 	}
-	m.mu.Unlock()
-	return &modelFile{m: m, node: node, real: f}, nil
+	h := &modelFile{m: m, node: node, real: f, path: realPath, ino: inodeOf(info)}
+	m.handles[h] = struct{}{}
+	return h, nil
 }
 
 func (m *modelFS) Mkdir(name string, perm os.FileMode) error {
+	if m.frozen.Load() {
+		return errModelDead
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	realPath, err := m.toReal(name)
@@ -63,31 +85,67 @@ func (m *modelFS) Mkdir(name string, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	m.dirPaths[inodeOf(info)] = realPath
+	ino := inodeOf(info)
+	m.dirs[ino] = &modelDir{volatile: map[string]modelEntry{}, durable: map[string]modelEntry{}}
+	m.dirPaths[ino] = realPath
+	m.volatileSet(m.parentIno(realPath), filepath.Base(realPath), modelEntry{dir: true, ino: ino})
 	return nil
 }
 
+// Remove takes the name out of the volatile entry set and parks the real
+// file in the model's trash, so a crash can put it back and only a directory
+// Sync really deletes it.
 func (m *modelFS) Remove(name string) error {
+	if m.frozen.Load() {
+		return errModelDead
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	realPath, err := m.toReal(name)
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(realPath)
+	info, err := os.Lstat(realPath)
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(realPath); err != nil {
+	if info.IsDir() {
+		entries, err := os.ReadDir(realPath)
+		if err != nil {
+			return err
+		}
+		if len(entries) > 0 {
+			return &os.PathError{Op: "remove", Path: name, Err: syscall.ENOTEMPTY}
+		}
+	}
+	parent, base := m.parentIno(realPath), filepath.Base(realPath)
+	if err := m.moveToTrash(realPath, modelEntry{dir: info.IsDir(), ino: inodeOf(info)}); err != nil {
 		return err
 	}
-	if info.IsDir() {
-		m.forgetPathUnder(realPath)
+	m.volatileDelete(parent, base)
+	return nil
+}
+
+func (m *modelFS) moveToTrash(realPath string, entry modelEntry) error {
+	if err := os.MkdirAll(m.trashDir, 0o700); err != nil {
+		return err
+	}
+	m.trashSeq++
+	trashPath := filepath.Join(m.trashDir, fmt.Sprintf("%d-%s", m.trashSeq, filepath.Base(realPath)))
+	if err := os.Rename(realPath, trashPath); err != nil {
+		return err
+	}
+	m.trash[trashPath] = &modelTrashItem{entry: entry, path: trashPath}
+	if entry.dir {
+		m.relocate(realPath, trashPath)
 	}
 	return nil
 }
 
 func (m *modelFS) Link(oldname, newname string) error {
+	if m.frozen.Load() {
+		return errModelDead
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	realOld, err := m.toReal(oldname)
@@ -98,10 +156,25 @@ func (m *modelFS) Link(oldname, newname string) error {
 	if err != nil {
 		return err
 	}
-	return os.Link(realOld, realNew)
+	if err := os.Link(realOld, realNew); err != nil {
+		return err
+	}
+	info, err := os.Lstat(realNew)
+	if err != nil {
+		return err
+	}
+	ino := inodeOf(info)
+	if _, ok := m.inodes[ino]; !ok {
+		m.ingestFile(realNew)
+	}
+	m.volatileSet(m.parentIno(realNew), filepath.Base(realNew), modelEntry{ino: ino})
+	return nil
 }
 
 func (m *modelFS) Rename(oldname, newname string) error {
+	if m.frozen.Load() {
+		return errModelDead
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	realOld, err := m.toReal(oldname)
@@ -112,46 +185,41 @@ func (m *modelFS) Rename(oldname, newname string) error {
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(realOld)
+	info, err := os.Lstat(realOld)
 	if err != nil {
 		return err
 	}
+	oldParent, newParent := m.parentIno(realOld), m.parentIno(realNew)
 	if err := os.Rename(realOld, realNew); err != nil {
 		return err
 	}
-	if info.IsDir() {
-		m.movePathUnder(realOld, realNew)
+	entry := modelEntry{dir: info.IsDir(), ino: inodeOf(info)}
+	m.volatileDelete(oldParent, filepath.Base(realOld))
+	m.volatileSet(newParent, filepath.Base(realNew), entry)
+	if entry.dir {
+		m.relocate(realOld, realNew)
 	}
 	return nil
 }
 
-// movePathUnder re-points the tracked directory and all directories below
-// it to their paths after a rename; durable state itself stays keyed by
-// inode.
-func (m *modelFS) movePathUnder(realOld, realNew string) {
-	prefix := realOld + string(filepath.Separator)
+// relocate re-points the tracked directories at and below oldPrefix to
+// newPrefix. Durable state itself stays keyed by inode.
+func (m *modelFS) relocate(oldPrefix, newPrefix string) {
+	prefix := oldPrefix + string(filepath.Separator)
 	for tracked, path := range m.dirPaths {
 		switch {
-		case path == realOld:
-			m.dirPaths[tracked] = realNew
+		case path == oldPrefix:
+			m.dirPaths[tracked] = newPrefix
 		case strings.HasPrefix(path, prefix):
-			m.dirPaths[tracked] = realNew + strings.TrimPrefix(path, realOld)
-		}
-	}
-}
-
-// forgetPathUnder drops the path tracking of a removed directory and
-// everything below it.
-func (m *modelFS) forgetPathUnder(realPath string) {
-	prefix := realPath + string(filepath.Separator)
-	for tracked, path := range m.dirPaths {
-		if path == realPath || strings.HasPrefix(path, prefix) {
-			delete(m.dirPaths, tracked)
+			m.dirPaths[tracked] = newPrefix + strings.TrimPrefix(path, oldPrefix)
 		}
 	}
 }
 
 func (m *modelFS) Stat(name string) (os.FileInfo, error) {
+	if m.frozen.Load() {
+		return nil, errModelDead
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	realPath, err := m.toReal(name)
@@ -162,6 +230,9 @@ func (m *modelFS) Stat(name string) (os.FileInfo, error) {
 }
 
 func (m *modelFS) Lstat(name string) (os.FileInfo, error) {
+	if m.frozen.Load() {
+		return nil, errModelDead
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	path, err := m.toReal(name)
@@ -172,6 +243,9 @@ func (m *modelFS) Lstat(name string) (os.FileInfo, error) {
 }
 
 func (m *modelFS) ReadDir(name string) ([]os.DirEntry, error) {
+	if m.frozen.Load() {
+		return nil, errModelDead
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	realPath, err := m.toReal(name)
@@ -182,32 +256,31 @@ func (m *modelFS) ReadDir(name string) ([]os.DirEntry, error) {
 }
 
 func (m *modelFS) OpenDir(name string) (file, error) {
+	if m.frozen.Load() {
+		return nil, errModelDead
+	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	realPath, err := m.toReal(name)
 	if err != nil {
-		m.mu.Unlock()
 		return nil, err
 	}
 	f, err := os.Open(realPath)
 	if err != nil {
-		m.mu.Unlock()
 		return nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
-		m.mu.Unlock()
 		f.Close()
 		return nil, err
 	}
 	if !info.IsDir() {
-		m.mu.Unlock()
 		f.Close()
 		return nil, fmt.Errorf("fileversion: model: %s is not a directory", name)
 	}
-	m.mu.Unlock()
-	return &modelDirHandle{m: m, real: f, ino: inodeOf(info)}, nil
+	h := &modelDirHandle{m: m, real: f, ino: inodeOf(info), path: realPath}
+	m.handles[h] = struct{}{}
+	return h, nil
 }
 
-func (m *modelFS) Fallocate(f file, off, length int64) error {
-	return nil
-}
+func (m *modelFS) Fallocate(f file, off, length int64) error { return nil }
