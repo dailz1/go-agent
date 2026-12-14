@@ -340,12 +340,20 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 	if state.Registration.RegistrationID != req.Copy.RegistrationID {
 		return fmt.Errorf("fileversion: the copy %q belongs to another root: %w", req.Copy.CopyID, ErrRootChanged)
 	}
-	if req.Base.LineID != 0 && state.Line != req.Base.LineID {
-		return fmt.Errorf("fileversion: the copy %q is on the line %v: %w",
-			req.Copy.CopyID, state.Line, ErrBindingConfirmationRequired)
+	if state.Line != 0 && req.Base.LineID != state.Line {
+		return fmt.Errorf("fileversion: the copy %q is on the line %v, not %v: %w",
+			req.Copy.CopyID, state.Line, req.Base.LineID, ErrBindingConfirmationRequired)
+	}
+	if state.Node != 0 && req.Base.NodeID != state.Node {
+		return fmt.Errorf("fileversion: the copy %q is bound to the node %v, not %v: %w",
+			req.Copy.CopyID, state.Node, req.Base.NodeID, ErrBindingConfirmationRequired)
 	}
 	if req.Expect != nil {
 		want := *req.Expect
+		if want.CopyID != "" && want.CopyID != state.CopyID {
+			return fmt.Errorf("fileversion: the expectation names the copy %q, not %q: %w",
+				want.CopyID, state.CopyID, ErrInvalid)
+		}
 		if want.ExpectedGeneration != 0 && want.ExpectedGeneration != state.Generation {
 			return fmt.Errorf("fileversion: the copy %q is at generation %d: %w",
 				req.Copy.CopyID, state.Generation, ErrGenerationChanged)
@@ -354,25 +362,59 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 			return fmt.Errorf("fileversion: the copy %q is on the line %v: %w",
 				req.Copy.CopyID, state.Line, ErrBindingConfirmationRequired)
 		}
-		if want.AnchorNode != 0 && want.AnchorNode != req.Base.NodeID {
+		if want.AnchorNode != 0 && ((state.Node != 0 && want.AnchorNode != state.Node) || want.AnchorNode != req.Base.NodeID) {
 			return fmt.Errorf("fileversion: the copy %q shows the node %v, not %v: %w",
-				req.Copy.CopyID, state.Node, req.Base.NodeID, ErrBindingConfirmationRequired)
+				req.Copy.CopyID, state.Node, want.AnchorNode, ErrBindingConfirmationRequired)
 		}
 	}
 	// A frozen thread waits for its token: it does not switch.
 	if frozen, ok := idx.ext.redirects[string(req.Thread.ThreadID)]; ok && frozen.Frozen {
 		return fmt.Errorf("fileversion: the thread %q is frozen: %w", req.Thread.ThreadID, ErrPendingWork)
 	}
+	if req.Thread.ThreadID != "" {
+		if recorded, ok := idx.ext.threads[threadKey(req.Thread)]; ok {
+			if recorded.CopyID != "" && recorded.CopyID != state.CopyID {
+				return fmt.Errorf("fileversion: the thread %q expects the copy %q, not %q: %w",
+					req.Thread.ThreadID, recorded.CopyID, state.CopyID, ErrBindingConfirmationRequired)
+			}
+			if recorded.ExpectedGeneration != 0 && recorded.ExpectedGeneration != state.Generation {
+				return fmt.Errorf("fileversion: the thread %q expects generation %d, copy is at %d: %w",
+					req.Thread.ThreadID, recorded.ExpectedGeneration, state.Generation, ErrGenerationChanged)
+			}
+			if recorded.ExpectedLine != 0 && recorded.ExpectedLine != state.Line {
+				return fmt.Errorf("fileversion: the thread %q expects the line %v, copy is on %v: %w",
+					req.Thread.ThreadID, recorded.ExpectedLine, state.Line, ErrBindingConfirmationRequired)
+			}
+			if recorded.AnchorNode != 0 && state.Node != 0 && recorded.AnchorNode != state.Node {
+				return fmt.Errorf("fileversion: the thread %q expects the node %v, copy shows %v: %w",
+					req.Thread.ThreadID, recorded.AnchorNode, state.Node, ErrBindingConfirmationRequired)
+			}
+		}
+	}
 	duty, ok := idx.ext.obligations[string(req.Obligation)]
 	if !ok {
 		return fmt.Errorf("fileversion: the duty %q is not open: %w", req.Obligation, ErrNotFound)
 	}
-	if duty.Copy.CopyID != req.Copy.CopyID {
-		return fmt.Errorf("fileversion: the duty %q belongs to another copy: %w", req.Obligation, ErrInvalid)
+	if duty.Copy != req.Copy {
+		return fmt.Errorf("fileversion: the duty %q belongs to copy %q at generation %d, not %q at generation %d: %w",
+			req.Obligation, duty.Copy.CopyID, duty.Copy.Generation, req.Copy.CopyID, req.Copy.Generation, ErrInvalid)
 	}
 	if duty.Owner != req.Owner {
 		return fmt.Errorf("fileversion: the duty %q belongs to the holder %q at the epoch %d: %w",
 			req.Obligation, duty.Owner.HolderID, duty.Owner.ClaimEpoch, ErrInvalid)
+	}
+	if dutyThread, ok := switchDutyThread(idx, duty); ok && req.Thread != dutyThread {
+		return fmt.Errorf("fileversion: the duty %q belongs to the thread %q/%q, not %q/%q: %w",
+			req.Obligation, dutyThread.StoreNamespace, dutyThread.ThreadID,
+			req.Thread.StoreNamespace, req.Thread.ThreadID, ErrInvalid)
+	}
+	if duty.Version.LineID != 0 && req.Base.LineID != duty.Version.LineID {
+		return fmt.Errorf("fileversion: the duty %q opened on the line %v, not %v: %w",
+			req.Obligation, duty.Version.LineID, req.Base.LineID, ErrBindingConfirmationRequired)
+	}
+	if duty.Version.NodeID != 0 && req.Base.NodeID != duty.Version.NodeID {
+		return fmt.Errorf("fileversion: the duty %q opened at the node %v, not %v: %w",
+			req.Obligation, duty.Version.NodeID, req.Base.NodeID, ErrBindingConfirmationRequired)
 	}
 	if err := checkSwitchIdle(idx, req); err != nil {
 		return err
@@ -380,28 +422,52 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 	if err := checkSwitchWriters(idx, req); err != nil {
 		return err
 	}
-	if err := checkSwitchConflict(idx, req); err != nil {
+	if err := checkSwitchConflict(idx, duty, req); err != nil {
 		return err
 	}
 	return checkSwitchSelection(idx, req)
+}
+
+// switchDutyThread returns the durable thread recorded when a duty opened.
+//
+// An obligation_open record stores its thread on the folded obligation
+// state; a boundary_open record keeps its optional thread on the opening
+// record in the log.
+func switchDutyThread(idx *index, duty *obligationState) (ThreadRef, bool) {
+	if duty.Thread != (ThreadRef{}) {
+		return duty.Thread, true
+	}
+	stored, ok := idx.receipts[receiptKey{duty.Op, "boundary_open"}]
+	if !ok {
+		return ThreadRef{}, false
+	}
+	var ask BoundaryOpenAsk
+	if err := decodeCanonicalShape(stored.ask, &ask); err != nil || ask.Thread == nil {
+		return ThreadRef{}, false
+	}
+	if *ask.Thread == (ThreadRef{}) {
+		return ThreadRef{}, false
+	}
+	return *ask.Thread, true
 }
 
 // checkSwitchConflict checks the conflict a switch answers.
 //
 // The opening of the duty decides whether an ordinary switch may start: a
 // recorded conflict closes the ordinary admission of the duty, decided or
-// not, and a request without a reference cannot opt out of that. A request
-// that names a conflict must name a recorded conflict of its own duty,
-// and the conflict must carry a decision that authorizes exactly the
-// selection of the request: the decision was recorded by the owner and
+// not and regardless of whether its ID is empty, and a request without a
+// reference cannot opt out of that. A request that names a conflict must
+// name the latest active conflict of its own duty after the run has
+// exited, and that conflict must carry a decision that authorizes exactly
+// the selection of the request: the decision was recorded by the owner and
 // epoch that held the duty at that time, and it chose the whole-switch
 // target on its line, by the one route its choice answers, with a matching
-// selection digest. A conflict without a decision authorizes nothing, and
-// a decision that chose another target, another route or another selection
-// authorizes nothing.
-func checkSwitchConflict(idx *index, req SwitchRequest) error {
+// selection digest. A conflict without a decision authorizes nothing, an
+// older conflict cannot skip a newer one, and a decision that chose
+// another target, another route or another selection authorizes nothing.
+func checkSwitchConflict(idx *index, duty *obligationState, req SwitchRequest) error {
 	if req.ConflictRef == nil {
-		if conflict := switchOpeningConflict(idx, req.Obligation); conflict != "" {
+		if _, conflict, ok := latestOpeningConflict(idx, req.Obligation); ok {
 			return fmt.Errorf("fileversion: the opening of the duty %q has the conflict %q, "+
 				"which the switch must name: %w", req.Obligation, conflict, ErrPendingWork)
 		}
@@ -430,8 +496,25 @@ func checkSwitchConflict(idx *index, req SwitchRequest) error {
 		return fmt.Errorf("fileversion: the conflict %q belongs to the duty %q, not %q: %w",
 			conflict.ConflictID, state.Obligation, req.Obligation, ErrInvalid)
 	}
+	latestSeq, latestID, hasLatest := latestOpeningConflict(idx, req.Obligation)
+	if !hasLatest {
+		return fmt.Errorf("fileversion: the duty %q has no recorded opening conflict: %w",
+			req.Obligation, ErrNotFound)
+	}
+	if ref.Seq != latestSeq {
+		if latest, exists := idx.ext.conflicts[latestID]; !exists || latest.Decision == "" {
+			return fmt.Errorf("fileversion: the conflict %q at seq %d cannot bypass newer pending conflict %q at seq %d: %w",
+				conflict.ConflictID, ref.Seq, latestID, latestSeq, ErrPendingWork)
+		}
+		return fmt.Errorf("fileversion: the conflict %q at seq %d is superseded by conflict %q at seq %d: %w",
+			conflict.ConflictID, ref.Seq, latestID, latestSeq, ErrApprovalStale)
+	}
 	if state.Decision == "" {
 		return fmt.Errorf("fileversion: the conflict %q has no decision: %w", conflict.ConflictID, ErrPendingWork)
+	}
+	if !duty.Exited {
+		return fmt.Errorf("fileversion: the duty %q has not exited before executing conflict %q: %w",
+			req.Obligation, conflict.ConflictID, ErrPendingWork)
 	}
 	decision, seq, ok := findConflictDecision(idx, conflict.ConflictID, state.Decision)
 	if !ok {
@@ -487,22 +570,33 @@ func checkSwitchConflict(idx *index, req SwitchRequest) error {
 	return nil
 }
 
-// switchOpeningConflict returns the ID of a conflict the opening of a duty
-// recorded, the smallest one when there are several, or an empty string
-// when the opening is clean.
+// latestOpeningConflict returns the latest head_conflict record recorded
+// for a duty: its log sequence number, its conflict ID (which may be
+// empty) and whether any such conflict exists.
 //
-// A head conflict closes the ordinary admission of its duty. The
-// projection keeps every conflict of the log, and a decision does not
-// reopen the ordinary route: the switch that answers the conflict names
-// it, and a switch that names nothing answers nothing.
-func switchOpeningConflict(idx *index, duty ObligationID) string {
-	found := ""
-	for id, conflict := range idx.ext.conflicts {
-		if conflict.Obligation == duty && (found == "" || id < found) {
-			found = id
+// A head conflict closes the ordinary admission of its duty even when its
+// conflict ID is empty, and when several conflicts exist on one duty only
+// the latest conflict is active. The log holds the exact sequence order.
+func latestOpeningConflict(idx *index, duty ObligationID) (uint64, string, bool) {
+	var seq uint64
+	var id string
+	found := false
+	for _, stored := range idx.receipts {
+		if stored.kind != "head_conflict" {
+			continue
+		}
+		var ask HeadConflictAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			continue
+		}
+		if ask.Obligation != duty {
+			continue
+		}
+		if !found || stored.seq > seq {
+			seq, id, found = stored.seq, ask.ConflictID, true
 		}
 	}
-	return found
+	return seq, id, found
 }
 
 // switchConflictRoute returns the one route a conflict choice answers.
@@ -607,6 +701,12 @@ func dutyOwnerRecord(stored receipt) (ObligationID, Owner, bool) {
 // cleanup still run. An ordinary switch needs the idle admission, so an
 // open duty of the copy refuses it.
 func checkSwitchIdle(idx *index, req SwitchRequest) error {
+	if req.FrontEnd == "ui" && req.ConflictRef == nil {
+		if own, ok := idx.ext.obligations[string(req.Obligation)]; ok && own.Established && !own.Exited {
+			return fmt.Errorf("fileversion: the duty %q of the copy %q has not exited: %w",
+				req.Obligation, req.Copy.CopyID, ErrBusy)
+		}
+	}
 	for id, duty := range idx.ext.obligations {
 		if id == string(req.Obligation) || duty.Copy.CopyID != req.Copy.CopyID {
 			continue

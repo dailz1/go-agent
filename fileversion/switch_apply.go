@@ -141,10 +141,11 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 	if err := checkSwitchApproval(req); err != nil {
 		return SwitchApplyOutcome{}, err
 	}
-	if _, err := w.verifySwitchTarget(ctx, req.Plan.Target.NodeID); err != nil {
+	target, err := w.verifySwitchTarget(ctx, req.Plan.Target.NodeID)
+	if err != nil {
 		return SwitchApplyOutcome{}, err
 	}
-	rows, err := w.switchRowsFromPlan(ctx, req.Plan)
+	rows, err := w.switchRowsFromPlan(ctx, req.Plan, target)
 	if err != nil {
 		return SwitchApplyOutcome{}, err
 	}
@@ -256,9 +257,29 @@ func checkSwitchApproval(req SwitchApplyRequest) error {
 		return fmt.Errorf("fileversion: the consent belongs to the copy %q, the plan names %q: %w",
 			consent.SourceC.CopyID, req.Plan.Copy.CopyID, ErrApprovalRequired)
 	}
-	if consent.SourceV.NodeID != req.Plan.Source {
+	if consent.SourceC != req.Plan.Copy || consent.SourceC.Generation != req.Plan.Generation {
+		return fmt.Errorf("fileversion: the consent names the copy %q at generation %d (registration %q), "+
+			"the plan names %q at generation %d (registration %q): %w",
+			consent.SourceC.CopyID, consent.SourceC.Generation, consent.SourceC.RegistrationID,
+			req.Plan.Copy.CopyID, req.Plan.Generation, req.Plan.Copy.RegistrationID,
+			ErrApprovalStale)
+	}
+	if consent.SourceV != req.Plan.SourceV || consent.SourceV.NodeID != req.Plan.Source {
 		return fmt.Errorf("fileversion: the consent names the source %v, the plan saved %v: %w",
-			consent.SourceV.NodeID, req.Plan.Source, ErrApprovalStale)
+			consent.SourceV, req.Plan.SourceV, ErrApprovalStale)
+	}
+	if consent.SourceTree == "" || consent.SourceTree != req.Plan.SourceTree {
+		return fmt.Errorf("fileversion: the consent names the source tree %q, the plan saved %q: %w",
+			consent.SourceTree, req.Plan.SourceTree, ErrApprovalStale)
+	}
+	if consent.SourceR.RegistrationID != "" && consent.SourceR.RegistrationID != req.Plan.Copy.RegistrationID {
+		return fmt.Errorf("fileversion: the consent names the registration %q, the plan names %q: %w",
+			consent.SourceR.RegistrationID, req.Plan.Copy.RegistrationID, ErrApprovalStale)
+	}
+	if consent.ActorT != (ThreadRef{}) && req.Plan.Thread != (ThreadRef{}) && consent.ActorT != req.Plan.Thread {
+		return fmt.Errorf("fileversion: the consent names the thread %q/%q, the plan names %q/%q: %w",
+			consent.ActorT.StoreNamespace, consent.ActorT.ThreadID,
+			req.Plan.Thread.StoreNamespace, req.Plan.Thread.ThreadID, ErrApprovalStale)
 	}
 	if consent.TargetV != req.Plan.Target {
 		return fmt.Errorf("fileversion: the consent names the target %v, the plan names %v: %w",
@@ -287,6 +308,15 @@ func checkSwitchApproval(req SwitchApplyRequest) error {
 	if consent.SealDigest != seal.Digest {
 		return fmt.Errorf("fileversion: the consent names the plan %q, the rows seal %q: %w",
 			consent.SealDigest, seal.Digest, ErrApprovalStale)
+	}
+	if req.Grant.SourceC != req.Plan.Copy || req.Grant.RegistrationID != req.Plan.Copy.RegistrationID {
+		return fmt.Errorf("fileversion: the grant names the copy %q at generation %d, the plan names %q at generation %d: %w",
+			req.Grant.SourceC.CopyID, req.Grant.SourceC.Generation,
+			req.Plan.Copy.CopyID, req.Plan.Copy.Generation, ErrApprovalStale)
+	}
+	if req.Grant.SourceV != req.Plan.SourceV {
+		return fmt.Errorf("fileversion: the grant names the source %v, the plan saved %v: %w",
+			req.Grant.SourceV, req.Plan.SourceV, ErrApprovalStale)
 	}
 	if req.Grant.PlanOrScopeDigest != seal.Digest {
 		return fmt.Errorf("fileversion: the grant names the plan %q, the rows seal %q: %w",
@@ -356,19 +386,72 @@ func (w *Workspace) buildSwitchRows(ctx context.Context, seat *Seat, plan Switch
 	return append(ancestors, rows...), nil
 }
 
-// switchRowsFromPlan turns the approved rows of a plan into the rows the
-// write service gets.
+// switchRowsFromPlan validates the approved rows of a plan against the
+// saved source, the verified target and the selection, and turns them into
+// the rows the write service gets.
 //
+// An approval cannot widen the selection: every file row must belong to
+// the exact paths implied by the saved source, the verified target and the
+// selection, with the exact desired state of the target (or absent when
+// the target omits the path), every parent row must name an ancestor of an
+// allowed target file, and every target file in the selection must appear.
 // The action of a row is the one action its approval names, and the bytes
 // of a row come from the object store of the target, never from the site.
-func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan) ([]switchRow, error) {
+func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan,
+	target []ManifestEntry) ([]switchRow, error) {
+	source, err := w.store.Manifest(ctx, plan.Source)
+	if err != nil {
+		return nil, fmt.Errorf("fileversion: read the source of the switch: %w", err)
+	}
+	desired := map[string]Entry{}
+	for _, entry := range target {
+		desired[entry.Path] = entry.Entry
+	}
+	known := map[string]bool{}
+	for _, entry := range source {
+		known[entry.Path] = true
+	}
+	for name := range desired {
+		known[name] = true
+	}
+	allPaths := make([]string, 0, len(known))
+	for name := range known {
+		allPaths = append(allPaths, name)
+	}
+	slices.Sort(allPaths)
+	selected := switchSelectionPaths(plan.Selection, allPaths)
+	allowedFiles := make(map[string]bool, len(selected))
+	allowedParents := map[string]bool{}
+	for _, name := range selected {
+		allowedFiles[name] = true
+		if _, inTarget := desired[name]; inTarget {
+			for current := path.Dir(name); current != "." && current != "/"; current = path.Dir(current) {
+				allowedParents[current] = true
+			}
+		}
+	}
+
+	seen := make(map[string]bool, len(plan.Rows))
+	seenFiles := make(map[string]bool, len(plan.Rows))
 	rows := make([]switchRow, 0, len(plan.Rows))
 	for _, approved := range plan.Rows {
 		if len(approved.AllowedActions) != 1 {
 			return nil, fmt.Errorf("fileversion: the row of %q names %d actions: %w",
 				approved.Path, len(approved.AllowedActions), ErrInvalid)
 		}
-		row := switchRow{path: approved.Path, action: approved.AllowedActions[0], row: approved}
+		if seen[approved.Path] {
+			return nil, fmt.Errorf("fileversion: the plan repeats the path %q: %w",
+				approved.Path, ErrInvalid)
+		}
+		seen[approved.Path] = true
+		action := approved.AllowedActions[0]
+		if err := validateSwitchPlanRow(approved, action, allowedFiles, allowedParents, desired); err != nil {
+			return nil, err
+		}
+		if action != writeActionEnsureParent {
+			seenFiles[approved.Path] = true
+		}
+		row := switchRow{path: approved.Path, action: action, row: approved}
 		if approved.DesiredF != nil && sameFileState(approved.ExpectedF, *approved.DesiredF) {
 			// The site already holds the content of the target: the row is
 			// checked, it is not written.
@@ -396,7 +479,57 @@ func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan) ([]
 		}
 		rows = append(rows, row)
 	}
+	for _, name := range selected {
+		if _, inTarget := desired[name]; inTarget && !seenFiles[name] {
+			return nil, fmt.Errorf("fileversion: the plan omits the target path %q: %w", name, ErrInvalid)
+		}
+	}
 	return rows, nil
+}
+
+// validateSwitchPlanRow verifies that one approved row belongs to the
+// selection implied by the saved source and verified target and names the
+// exact desired state of the target.
+func validateSwitchPlanRow(approved PlanRow, action string, allowedFiles, allowedParents map[string]bool,
+	desired map[string]Entry) error {
+	if action == writeActionEnsureParent {
+		if !allowedParents[approved.Path] {
+			return fmt.Errorf("fileversion: the parent row %q does not belong to the selection: %w",
+				approved.Path, ErrInvalid)
+		}
+		if approved.DesiredF == nil || approved.DesiredF.Type != fileTypeDirectory {
+			return fmt.Errorf("fileversion: the parent row %q does not name a directory: %w",
+				approved.Path, ErrInvalid)
+		}
+		return nil
+	}
+	if !allowedFiles[approved.Path] {
+		return fmt.Errorf("fileversion: the row %q does not belong to the selected target or source: %w",
+			approved.Path, ErrInvalid)
+	}
+	want, inTarget := desired[approved.Path]
+	if !inTarget {
+		if action != writeActionDelete {
+			return fmt.Errorf("fileversion: the row %q requests %q for a path the target does not hold: %w",
+				approved.Path, action, ErrInvalid)
+		}
+		if approved.DesiredF != nil && approved.DesiredF.Type != fileTypeAbsent {
+			return fmt.Errorf("fileversion: the delete row %q names a non-absent desired state: %w",
+				approved.Path, ErrInvalid)
+		}
+		return nil
+	}
+	if action != writeActionCreate && action != writeActionReplace {
+		return fmt.Errorf("fileversion: the row %q requests %q for a path the target holds: %w",
+			approved.Path, action, ErrInvalid)
+	}
+	blob := want.Hash.String()
+	wantState := FileState{Type: fileTypeRegular, Blob: &blob, Size: want.Size, Mode: want.Mode}
+	if approved.DesiredF == nil || !sameFileState(*approved.DesiredF, wantState) {
+		return fmt.Errorf("fileversion: the row %q does not match the target's file state: %w",
+			approved.Path, ErrInvalid)
+	}
+	return nil
 }
 
 // switchSelectionPaths narrows the paths of the plan to the selection.

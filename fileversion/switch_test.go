@@ -727,6 +727,421 @@ func TestSwitchWithoutReferenceRefusesAConflictedOpening(t *testing.T) {
 	}
 }
 
+// newManagedSwitchFixture opens a real managed duty, runs a genuine opening
+// FullScan + CommitScan and leaves a.txt dirty ("three").
+//
+// opening selects the opening history:
+//   - "clean": clean opening + run_exit
+//   - "conflict": competing head v3 + ErrStartConflict + run_exit
+//   - "multi": two competing heads v3 then v4, two CommitScan conflicts + run_exit
+//   - "preexit": competing head v3 + ErrStartConflict, no run_exit
+func newManagedSwitchFixture(t *testing.T, opening string) (*switchFixture, RecordRef, NodeID) {
+	t.Helper()
+	ctx := t.Context()
+	s := &scanFixture{workspaceFixture: newWorkspaceFixture(t)}
+	writeFile(t, s.root, "a.txt", "two")
+	seat := s.seat(t)
+	duty := s.openObligation(t)
+	owner := Owner{HolderID: "holder-1", ClaimEpoch: 1}
+	state := CopyState{
+		CopyID:         "copy-1",
+		RegistrationID: s.workspace.Registration().RegistrationID,
+		Generation:     1,
+	}
+	f := &switchFixture{
+		workspaceFixture: s.workspaceFixture,
+		t:                t,
+		seat:             seat,
+		obligation:       duty,
+		owner:            owner,
+		state:            state,
+		base:             s.base(),
+		target:           VersionRef{LineID: s.line, NodeID: s.parentNode(t)},
+		capacity:         newSwitchCapacity(t),
+		limits: CaptureLimits{
+			MaxPaths: 64, MaxWrites: 64, MaxFileBytes: 1 << 20,
+			MaxStageBytes: 1 << 20, MaxPublishedBytes: 1 << 20, MaxRecoveryBytes: 1 << 20,
+		},
+	}
+	scan, err := s.workspace.FullScan(ctx, seat, ScanRequest{Occasion: ScanOpening, Base: s.base()})
+	requireOK(t, err)
+	observed := f.node
+	var ref RecordRef
+	if opening != "clean" {
+		observed = commitNode(t, f.store, "op:switch-head", NodeRequest{
+			Line: f.line, Parent: f.node, Changes: []Change{blobChange("b.txt", "winner", 0o644)},
+		}).ID
+	}
+	commitOpening := func(op OperationID) error {
+		_, err := s.workspace.CommitScan(ctx, ScanCommitRequest{
+			Seat: seat, Occasion: ScanOpening, ScanOp: op, Obligation: &duty,
+			Phase: "opening", Copy: state, Base: s.base(), ExpectedHead: f.node,
+			Generation: 1, Scope: scan.Scope, Result: scan,
+		})
+		return err
+	}
+	err = commitOpening("op:switch-start")
+	if opening == "clean" {
+		requireOK(t, err)
+	} else {
+		if !errors.Is(err, ErrStartConflict) {
+			t.Fatalf("the opening CommitScan returned %v, want ErrStartConflict", err)
+		}
+		ref = holderRef(t, f.workspace.store, "op:switch-start", "head_conflict")
+	}
+	if opening == "multi" {
+		commitNode(t, f.store, "op:switch-head-2", NodeRequest{
+			Line: f.line, Parent: observed, Changes: []Change{blobChange("b.txt", "winner2", 0o644)},
+		})
+		if err := commitOpening("op:switch-another"); !errors.Is(err, ErrStartConflict) {
+			t.Fatalf("the second opening CommitScan returned %v, want ErrStartConflict", err)
+		}
+	}
+	if opening != "preexit" {
+		appendRecord(t, f.store, "op:switch-exit", &RunExitAsk{
+			Project: operationProject, Obligation: duty, Owner: owner,
+			LastC: state, ExitToken: "exit", ExitClass: "done",
+		}, &RunExitOut{AtUTCns: 40})
+	}
+	writeFile(t, s.root, "a.txt", "three")
+	return f, ref, observed
+}
+
+// TestSwitchEmptyIDConflictRefusesNoRef checks that a head_conflict whose
+// ConflictID is empty still closes ordinary admission: a request without
+// ConflictRef is refused before switch_request or boundary_saved is logged,
+// while a genuinely clean opening without ConflictRef is admitted.
+func TestSwitchEmptyIDConflictRefusesNoRef(t *testing.T) {
+	for _, shape := range []string{"emptyID", "cleanControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			if shape == "emptyID" {
+				moved := commitNode(t, f.store, "op:switch-move", NodeRequest{
+					Line: f.line, Parent: f.node, Changes: []Change{blobChange("b.txt", "winner", 0o644)},
+				})
+				appendRecord(t, f.store, "op:switch-noid", &HeadConflictAsk{
+					Project: operationProject, Obligation: f.obligation, ConflictID: "",
+					Copy: f.state, OriginalV: f.base, ObservedHead: moved.ID, ScanOp: "op:switch-scan",
+				}, &HeadConflictOut{AtUTCns: 60})
+			}
+			before, err := f.workspace.LineHead(ctx, f.line)
+			requireOK(t, err)
+			request := f.requestTo("op:switch", f.target)
+			plan, planErr := f.seat.PlanSwitch(ctx, request)
+			after, err := f.workspace.LineHead(ctx, f.line)
+			requireOK(t, err)
+			requests := countRecords(t, f.store, "switch_request")
+			saves := countRecords(t, f.store, "boundary_saved")
+			if shape == "cleanControl" {
+				requireOK(t, planErr)
+				if requests != 1 || saves != 1 || plan.Source == 0 {
+					t.Fatalf("the clean control recorded request=%d save=%d source=%v, want 1/1/nonzero",
+						requests, saves, plan.Source)
+				}
+				return
+			}
+			if !errors.Is(planErr, ErrPendingWork) {
+				t.Fatalf("the switch over an empty-ID conflict returned %v, want ErrPendingWork", planErr)
+			}
+			if requests != 0 || saves != 0 || after != before || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the refused switch persisted request=%d save=%d head=%v->%v site=%q",
+					requests, saves, before, after, f.siteContent(t, "a.txt"))
+			}
+		})
+	}
+}
+
+// TestSwitchOlderConflictDecisionCannotSkipNewerPendingConflict checks that
+// when a duty has two recorded opening conflicts, a decision on the older
+// conflict cannot bypass the newer unresolved conflict; only an authorized
+// decision on the latest active conflict admits the switch.
+func TestSwitchOlderConflictDecisionCannotSkipNewerPendingConflict(t *testing.T) {
+	for _, shape := range []string{"olderRef", "latestRef"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, firstRef, firstObs := newManagedSwitchFixture(t, "multi")
+			latestRef := holderRef(t, f.workspace.store, "op:switch-another", "head_conflict")
+			latestHead, err := f.workspace.LineHead(ctx, f.line)
+			requireOK(t, err)
+
+			request := f.requestTo("op:switch", f.base)
+			request.Selection.Route = switchRouteHistory
+			digest, err := switchSelectionDigest(request.Selection)
+			requireOK(t, err)
+
+			conflictID := "conflict-op:switch-start"
+			observed := firstObs
+			ref := firstRef
+			if shape == "latestRef" {
+				conflictID = "conflict-op:switch-another"
+				observed = latestHead
+				ref = latestRef
+			}
+			appendRecord(t, f.store, "op:switch-decision", &ConflictDecisionAsk{
+				Project: operationProject, Obligation: f.obligation, ConflictID: conflictID,
+				DecisionID: "decision-1", Copy: f.state, Choice: "returnOriginal",
+				TargetV: request.Selection.TargetV, ObservedHead: observed,
+				Extension: ConflictDecisionExt{Holder: f.owner, SelectionDigest: digest},
+			}, &ConflictDecisionOut{AtUTCns: 55})
+			request.ConflictRef = &ref
+
+			plan, planErr := f.seat.PlanSwitch(ctx, request)
+			after, err := f.workspace.LineHead(ctx, f.line)
+			requireOK(t, err)
+			requests := countRecords(t, f.store, "switch_request")
+			saves := countRecords(t, f.store, "boundary_saved")
+			if shape == "latestRef" {
+				requireOK(t, planErr)
+				if requests != 1 || saves != 1 || plan.Route != switchSaveHeld || after != latestHead {
+					t.Fatalf("the latest conflict switch got request=%d save=%d route=%q head=%v->%v",
+						requests, saves, plan.Route, latestHead, after)
+				}
+				outcome, err := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+				requireOK(t, err)
+				if !outcome.Prepared || f.siteContent(t, "a.txt") != "two" {
+					t.Fatalf("the latest conflict apply got prepared=%t a=%q",
+						outcome.Prepared, f.siteContent(t, "a.txt"))
+				}
+				return
+			}
+			if !errors.Is(planErr, ErrPendingWork) {
+				t.Fatalf("naming the older conflict returned %v, want ErrPendingWork", planErr)
+			}
+			if requests != 0 || saves != 0 || after != latestHead || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the refused switch persisted request=%d save=%d head=%v->%v site=%q",
+					requests, saves, latestHead, after, f.siteContent(t, "a.txt"))
+			}
+		})
+	}
+}
+
+// TestSwitchConflictRequiresRunExitBeforeSwitch checks that an authorized
+// conflict decision cannot execute before run_exit has been recorded on the
+// duty, and succeeds once run_exit is recorded.
+func TestSwitchConflictRequiresRunExitBeforeSwitch(t *testing.T) {
+	for _, shape := range []string{"preexit", "afterExit"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			opening := "preexit"
+			if shape == "afterExit" {
+				opening = "conflict"
+			}
+			f, ref, observed := newManagedSwitchFixture(t, opening)
+			request := f.requestTo("op:switch", f.base)
+			request.Selection.Route = switchRouteHistory
+			request.ConflictRef = &ref
+			digest, err := switchSelectionDigest(request.Selection)
+			requireOK(t, err)
+			appendRecord(t, f.store, "op:switch-decision", &ConflictDecisionAsk{
+				Project: operationProject, Obligation: f.obligation,
+				ConflictID: "conflict-op:switch-start", DecisionID: "decision-1",
+				Copy: f.state, Choice: "returnOriginal", TargetV: request.Selection.TargetV,
+				ObservedHead: observed,
+				Extension:    ConflictDecisionExt{Holder: f.owner, SelectionDigest: digest},
+			}, &ConflictDecisionOut{AtUTCns: 55})
+
+			before, err := f.workspace.LineHead(ctx, f.line)
+			requireOK(t, err)
+			plan, planErr := f.seat.PlanSwitch(ctx, request)
+			after, err := f.workspace.LineHead(ctx, f.line)
+			requireOK(t, err)
+			requests := countRecords(t, f.store, "switch_request")
+			saves := countRecords(t, f.store, "boundary_saved")
+			if shape == "afterExit" {
+				requireOK(t, planErr)
+				if requests != 1 || saves != 1 || plan.Route != switchSaveHeld || after != before {
+					t.Fatalf("the post-exit switch got request=%d save=%d route=%q head=%v->%v",
+						requests, saves, plan.Route, before, after)
+				}
+				outcome, err := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+				requireOK(t, err)
+				if !outcome.Prepared || f.siteContent(t, "a.txt") != "two" {
+					t.Fatalf("the post-exit apply got prepared=%t a=%q",
+						outcome.Prepared, f.siteContent(t, "a.txt"))
+				}
+				return
+			}
+			if countRecords(t, f.store, "run_exit") != 0 {
+				t.Fatal("preexit fixture unexpectedly contains run_exit")
+			}
+			if !errors.Is(planErr, ErrPendingWork) {
+				t.Fatalf("the pre-exit conflict switch returned %v, want ErrPendingWork", planErr)
+			}
+			if requests != 0 || saves != 0 || after != before || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the pre-exit switch persisted request=%d save=%d head=%v->%v site=%q",
+					requests, saves, before, after, f.siteContent(t, "a.txt"))
+			}
+		})
+	}
+}
+
+// TestSwitchAdmissionRequiresExactThreadExpectationCopyAndBase checks that
+// PlanSwitch refuses a mismatched thread, a mismatched expectation CopyID
+// or a mismatched source base node before persisting switch_request or
+// boundary_saved, while an exact request succeeds and restores cleanly.
+func TestSwitchAdmissionRequiresExactThreadExpectationCopyAndBase(t *testing.T) {
+	for _, shape := range []string{"thread", "expectCopy", "base", "exactControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			request := f.requestTo("op:switch", f.target)
+			request.Expect = &Expectation{
+				CopyID:             f.state.CopyID,
+				ExpectedLine:       f.line,
+				ExpectedGeneration: f.state.Generation,
+				AnchorNode:         f.node,
+			}
+			var want error
+			switch shape {
+			case "thread":
+				request.Thread.ThreadID = "alien"
+				want = ErrInvalid
+			case "expectCopy":
+				request.Expect.CopyID = "other"
+				want = ErrInvalid
+			case "base":
+				request.Base.NodeID = f.parentNode(t)
+				request.Expect = nil
+				want = ErrBindingConfirmationRequired
+			}
+			plan, planErr := f.seat.PlanSwitch(ctx, request)
+			requests := countRecords(t, f.store, "switch_request")
+			saves := countRecords(t, f.store, "boundary_saved")
+			if shape == "exactControl" {
+				requireOK(t, planErr)
+				if requests != 1 || saves != 1 {
+					t.Fatalf("the exact control recorded request=%d save=%d, want 1/1", requests, saves)
+				}
+				outcome, err := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+				requireOK(t, err)
+				if !outcome.Prepared || f.siteContent(t, "a.txt") != "one" {
+					t.Fatalf("the exact control apply got prepared=%t a=%q",
+						outcome.Prepared, f.siteContent(t, "a.txt"))
+				}
+				return
+			}
+			if !errors.Is(planErr, want) {
+				t.Fatalf("the switch with mismatched %s returned %v, want %v", shape, planErr, want)
+			}
+			if requests != 0 || saves != 0 || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the refused %s switch persisted request=%d save=%d site=%q",
+					shape, requests, saves, f.siteContent(t, "a.txt"))
+			}
+		})
+	}
+}
+
+// TestSwitchApprovalRequiresExactSourceLineGenerationAndTree checks that
+// ApplySwitch refuses a consent whose source line, copy generation or
+// source tree hash disagrees with the saved source of the plan before
+// committing restore_prepared or writing to disk.
+func TestSwitchApprovalRequiresExactSourceLineGenerationAndTree(t *testing.T) {
+	for _, shape := range []string{"consentLine", "consentGen", "consentTree", "exactControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			plan, err := f.seat.PlanSwitch(ctx, f.requestTo("op:switch", f.target))
+			requireOK(t, err)
+			applyReq := f.applyRequest(plan)
+			switch shape {
+			case "consentLine":
+				applyReq.Consent.SourceV.LineID = 99
+			case "consentGen":
+				applyReq.Consent.SourceC.Generation = 2
+			case "consentTree":
+				if f.tree == plan.SourceTree {
+					t.Fatal("fixture source tree unexpectedly equals base tree")
+				}
+				applyReq.Consent.SourceTree = f.tree
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, applyReq)
+			prepared := countRecords(t, f.store, "restore_prepared")
+			if shape == "exactControl" {
+				requireOK(t, applyErr)
+				if !outcome.Prepared || prepared != 1 || len(outcome.Writes) != 1 || f.siteContent(t, "a.txt") != "one" {
+					t.Fatalf("the exact control got prepared=%t (%d) writes=%d a=%q",
+						outcome.Prepared, prepared, len(outcome.Writes), f.siteContent(t, "a.txt"))
+				}
+				return
+			}
+			if !errors.Is(applyErr, ErrApprovalStale) {
+				t.Fatalf("ApplySwitch with stale %s returned %v, want ErrApprovalStale", shape, applyErr)
+			}
+			if outcome.Prepared || prepared != 0 || len(outcome.Writes) != 0 || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the refused %s apply got prepared=%t (%d) writes=%d a=%q",
+					shape, outcome.Prepared, prepared, len(outcome.Writes), f.siteContent(t, "a.txt"))
+			}
+		})
+	}
+}
+
+// TestSwitchApplyRefusesFullyApprovedExtraRowOutsideSelection checks that
+// even when the caller recomputes the plan seal and supplies a matching
+// consent and grant for an expanded row list, ApplySwitch refuses an extra
+// row outside the selected target and source before preparation or disk
+// writes, and does not create the extra file on disk.
+func TestSwitchApplyRefusesFullyApprovedExtraRowOutsideSelection(t *testing.T) {
+	for _, shape := range []string{"wholeExtra", "singleFileExtra", "wholeControl", "singleFileControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			req := f.requestTo("op:switch", f.target)
+			if shape == "singleFileExtra" || shape == "singleFileControl" {
+				req.Selection = Selection{
+					Action:  switchActionSingleFile,
+					Route:   switchRouteAppendSource,
+					TargetV: f.target,
+					Path:    "a.txt",
+				}
+			}
+			plan, err := f.seat.PlanSwitch(ctx, req)
+			requireOK(t, err)
+
+			applyReq := f.applyRequest(plan)
+			if shape == "wholeExtra" || shape == "singleFileExtra" {
+				absent := FileState{Type: fileTypeAbsent}
+				extra := PlanRow{
+					Path:           "z.txt",
+					AllowedActions: []string{writeActionCreate},
+					ExpectedF:      absent,
+					DesiredF:       plan.Rows[0].DesiredF,
+					ReadID:         readIDOf(UpdateRequest{Path: "z.txt", Copy: f.state}, absent),
+				}
+				expanded := plan
+				expanded.Rows = append(append([]PlanRow{}, plan.Rows...), extra)
+				seal, err := SealPlanRows(string(switchPlanOp(plan.Operation)), expanded.Rows)
+				requireOK(t, err)
+				expanded.Seal = seal
+				// Issue fresh matching consent and grant covering the expanded plan.
+				applyReq = f.applyRequest(expanded)
+			}
+
+			outcome, applyErr := f.seat.ApplySwitch(ctx, applyReq)
+			prepared := countRecords(t, f.store, "restore_prepared")
+			_, zErr := os.Lstat(filepath.Join(f.root, "z.txt"))
+			if shape == "wholeControl" || shape == "singleFileControl" {
+				requireOK(t, applyErr)
+				if !outcome.Prepared || prepared != 1 || len(outcome.Writes) != 1 || f.siteContent(t, "a.txt") != "one" || !errors.Is(zErr, os.ErrNotExist) {
+					t.Fatalf("the control %s got prepared=%t (%d) writes=%d a=%q zErr=%v",
+						shape, outcome.Prepared, prepared, len(outcome.Writes), f.siteContent(t, "a.txt"), zErr)
+				}
+				return
+			}
+			if !errors.Is(applyErr, ErrInvalid) {
+				t.Fatalf("ApplySwitch with fully approved extra row (%s) returned %v, want ErrInvalid", shape, applyErr)
+			}
+			if !errors.Is(zErr, os.ErrNotExist) {
+				t.Fatalf("the extra file z.txt was created on disk (%s): lstat err=%v", shape, zErr)
+			}
+			if outcome.Prepared || prepared != 0 || len(outcome.Writes) != 0 || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the refused %s apply got prepared=%t (%d) writes=%d a=%q",
+					shape, outcome.Prepared, prepared, len(outcome.Writes), f.siteContent(t, "a.txt"))
+			}
+		})
+	}
+}
+
 // TestRestoreRequiresDurableFullSource checks that the restore needs a
 // source that was saved durably. A plan without a source, a plan whose
 // source save never committed and a scan that never settled all refuse
