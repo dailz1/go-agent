@@ -469,9 +469,6 @@ type SwitchBase struct {
 	Obligation   *ObligationID `json:"obligation"`
 	Owner        Owner         `json:"owner"`
 	ScopeHash    string        `json:"scopeHash"`
-	// SaveOp names the save operation of the duty the switch serves. A
-	// retry that names another save operation is another request.
-	SaveOp *OperationID `json:"saveOp"`
 }
 
 // Selection is what a switch request selects (Selection): the whole
@@ -1825,10 +1822,6 @@ type BoundarySavedAsk struct {
 	RequestRef      *RecordRef   `json:"requestRef"`
 	ExpectedHead    NodeID       `json:"expectedHead"`
 	ScanWindows     []ScanWindow `json:"scanWindows"`
-	// HandEdits are the paths the source scan found changed, in order. A
-	// retry of the plan answers with these and not with a new read of the
-	// site, so the plan a retry returns is the plan the approval saw.
-	HandEdits []string `json:"handEdits"`
 }
 
 // BoundarySavedOut is the out of a boundary_saved record.

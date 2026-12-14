@@ -15,16 +15,11 @@ type ManifestEntry struct {
 	Entry
 }
 
-// Lines lists the public lines with their name and current head. A held
-// line of a switch source is private to the switch that saved it: it is
-// not a line of the project and no listing shows it.
+// Lines lists every line with its name and current head.
 func (s *Store) Lines(ctx context.Context) ([]LineInfo, error) {
 	var lines []LineInfo
 	err := s.withReadIndex(ctx, func(idx *index) error {
 		for _, line := range idx.lines {
-			if switchHeldLine(line.Name) {
-				continue
-			}
 			lines = append(lines, line)
 		}
 		slices.SortFunc(lines, func(a, b LineInfo) int {

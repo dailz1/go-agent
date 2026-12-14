@@ -42,6 +42,10 @@ func (idx *index) planSwitchRequest(r record, ask *SwitchRequestAsk, out *Switch
 	}
 	refs := recordRefs{
 		Nodes: compactNodes(ask.Base.Version.NodeID, ask.Selection.TargetV.NodeID),
+		// The frozen scope is pinned by its hash as a reservation of the
+		// request: the scope the request froze stays the scope the plan
+		// applies under, whatever a later request of the same operation says.
+		Reservations: []reservationRef{{Class: reservationScope, ID: ask.Base.ScopeHash}},
 	}
 	return refs, func() {
 		idx.ext.switches[out.RequestID] = &stageState{Stage: "requested"}
@@ -73,9 +77,15 @@ func (idx *index) planRestorePrepared(r record, ask *RestorePreparedAsk, out *Re
 	if err := idx.checkSeal(ask.Seal); err != nil {
 		return recordRefs{}, nil, err
 	}
+	objects := rootHash(ask.SiteBeforeTree)
+	if ask.ResultI != nil {
+		// The independent result candidate is rooted with the old site
+		// objects: a sweep keeps both while the preparation is pending.
+		objects = append(objects, rootHash(ask.ResultI.Tree)...)
+	}
 	refs := recordRefs{
 		Nodes:   compactNodes(ask.P, ask.TargetV.NodeID),
-		Objects: rootHash(ask.SiteBeforeTree),
+		Objects: objects,
 		Reservations: []reservationRef{
 			{Class: reservationSeat, ID: ask.SourceC.CopyID},
 		},

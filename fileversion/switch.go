@@ -223,7 +223,7 @@ func (s *Seat) checkLive(reqSeat *Seat, copyID string) error {
 	// token. The copy lock and the process claim say the copy is seated,
 	// never that this seat is the one seated.
 	key := seatKey{repo: s.workspace.store.info.id, copyID: s.copyID}
-	current, ok := seatTokens.Load(key)
+	current, ok := activeSeats.Load(key)
 	held, same := current.(*seatToken)
 	if !ok || !same || s.token == nil || held.serial != s.token.serial {
 		return fmt.Errorf("fileversion: the seat of the copy %q is not the current acquisition: %w", s.copyID, ErrInvalid)
@@ -233,9 +233,6 @@ func (s *Seat) checkLive(reqSeat *Seat, copyID string) error {
 	s.workspace.mu.Unlock()
 	if !locked {
 		return fmt.Errorf("fileversion: the seat of the copy %q was released: %w", s.copyID, ErrInvalid)
-	}
-	if _, active := activeSeats.Load(key); !active {
-		return fmt.Errorf("fileversion: the seat of the copy %q is no longer active: %w", s.copyID, ErrInvalid)
 	}
 	return s.workspace.verifyRoot()
 }
@@ -261,6 +258,14 @@ func (s *Seat) PlanSwitch(ctx context.Context, req SwitchRequest) (SwitchPlan, e
 	if !req.Operation.Valid() {
 		return SwitchPlan{}, fmt.Errorf("fileversion: the switch names no operation: %w", ErrInvalid)
 	}
+	// The children of the operation name the request, the source save, the
+	// plan parts, the preview, the preparation, the stop, the reservation
+	// and every write receipt. The long children are digested; the source
+	// save keeps its plain suffix, so an operation too long for it is
+	// refused before any record is written.
+	if !validOp(string(req.Operation) + ":source") {
+		return SwitchPlan{}, fmt.Errorf("fileversion: the operation %q names child IDs past the bound: %w", req.Operation, ErrInvalid)
+	}
 	if req.Obligation == "" {
 		return SwitchPlan{}, fmt.Errorf("fileversion: the switch names no duty: %w", ErrInvalid)
 	}
@@ -278,6 +283,22 @@ func (s *Seat) PlanSwitch(ctx context.Context, req SwitchRequest) (SwitchPlan, e
 		return SwitchPlan{}, fmt.Errorf("fileversion: the front end %q is unknown: %w", req.FrontEnd, ErrInvalid)
 	}
 	if err := checkSwitchSelectionShape(req.Selection); err != nil {
+		return SwitchPlan{}, err
+	}
+	// The save operation is the duty's: it is checked before the operation
+	// is looked up, so a retry that names another save is refused like a
+	// first request, and nothing of the request is recorded.
+	if err := w.withProject(ctx, func(idx *index) error {
+		duty, ok := idx.ext.obligations[string(req.Obligation)]
+		if !ok {
+			return fmt.Errorf("fileversion: the duty %q is not open: %w", req.Obligation, ErrNotFound)
+		}
+		if duty.SaveOp != "" && duty.SaveOp != req.SaveOp {
+			return fmt.Errorf("fileversion: the duty %q saves through %q, the request names %q: %w",
+				req.Obligation, duty.SaveOp, req.SaveOp, ErrInvalid)
+		}
+		return nil
+	}); err != nil {
 		return SwitchPlan{}, err
 	}
 	scope, err := w.FrozenScope(req.Rules, req.Never)
@@ -320,15 +341,28 @@ func (s *Seat) PlanSwitch(ctx context.Context, req SwitchRequest) (SwitchPlan, e
 	}
 	plan.Rows = rows
 	plan.Seal = seal
-	if err := w.commitSwitchPreview(ctx, req, plan); err != nil {
+	if !switchPreviewDisabled {
+		if err := w.commitSwitchPreview(ctx, req, plan); err != nil {
+			return SwitchPlan{}, err
+		}
+	}
+	// The seat is revalidated after the save and the preview: a handoff
+	// during either is caught before the plan is handed out.
+	if err := s.checkLive(req.Seat, req.Copy.CopyID); err != nil {
 		return SwitchPlan{}, err
 	}
 	return plan, nil
 }
 
+// switchPreviewDisabled skips recording the preview part of a plan. It is
+// a package seam for the tests that exercise the row validation of an
+// application directly, on a plan whose rows they change on purpose.
+var switchPreviewDisabled = false
+
 // commitSwitchPreview records the sealed rows of a plan as its preview
 // part. The part grants no write authority: the application verifies the
 // rows against the saved source, the verified target and the site again.
+// The part is appended under the project lock, like every other record.
 func (w *Workspace) commitSwitchPreview(ctx context.Context, req SwitchRequest, plan SwitchPlan) error {
 	partAsk := &PlanPartAsk{
 		Project: w.project,
@@ -342,13 +376,15 @@ func (w *Workspace) commitSwitchPreview(ctx context.Context, req SwitchRequest, 
 		Digest:   planPartDigest(plan.Rows),
 		RowCount: uint64(len(plan.Rows)),
 	}
-	_, err := w.appendSwitchRecord(switchPreviewOp(req.Operation), partAsk, partOut, nil)
-	return err
+	return w.withProject(ctx, func(idx *index) error {
+		_, err := w.appendSwitchRecord(switchPreviewOp(req.Operation), partAsk, partOut, nil)
+		return err
+	})
 }
 
 // switchPreviewOp and switchPreviewPlanID name the operation and the plan
 // of the preview part of a switch.
-func switchPreviewOp(op OperationID) OperationID { return op + ":preview" }
+func switchPreviewOp(op OperationID) OperationID { return switchChildOp(op, ":preview") }
 
 func switchPreviewPlanID(op OperationID) string { return string(op) + ":preview" }
 
@@ -366,7 +402,6 @@ func (w *Workspace) switchRequestAsk(req SwitchRequest, scope ScanScope) *Switch
 			Obligation:   &req.Obligation,
 			Owner:        req.Owner,
 			ScopeHash:    scope.Hash,
-			SaveOp:       &req.SaveOp,
 		},
 		Selection:   req.Selection,
 		FrontEnd:    req.FrontEnd,
@@ -458,16 +493,9 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 				req.Copy.CopyID, state.Node, want.AnchorNode, ErrBindingConfirmationRequired)
 		}
 	}
-	// A thread frozen under a redirect waits for its token: it does not
-	// switch. The freeze is keyed by the redirect ID, so the thread is
-	// looked up through the redirects of the projection, never by its own
-	// ID.
-	for id, redirect := range idx.ext.redirects {
-		if !redirect.Frozen || id != req.Thread.ThreadID {
-			continue
-		}
-		return fmt.Errorf("fileversion: the thread %q is frozen: %w", req.Thread.ThreadID, ErrPendingWork)
-	}
+	// The freeze is keyed by the redirect ID, so a freeze that merely
+	// reuses this thread's ID as its redirect key freezes another thread:
+	// the thread of the request is compared, never the key.
 	if switchThreadFrozen(idx, req.Thread) {
 		return fmt.Errorf("fileversion: the thread %q is frozen: %w", req.Thread.ThreadID, ErrPendingWork)
 	}
@@ -502,6 +530,13 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 	if duty.Owner != req.Owner {
 		return fmt.Errorf("fileversion: the duty %q belongs to the holder %q at the epoch %d: %w",
 			req.Obligation, duty.Owner.HolderID, duty.Owner.ClaimEpoch, ErrInvalid)
+	}
+	// The save operation of the request is the save operation the duty
+	// opened with: a request that names another save belongs to another
+	// duty, whatever its obligation says.
+	if duty.SaveOp != "" && duty.SaveOp != req.SaveOp {
+		return fmt.Errorf("fileversion: the duty %q saves through %q, the request names %q: %w",
+			req.Obligation, duty.SaveOp, req.SaveOp, ErrInvalid)
 	}
 	if dutyThread, ok := switchDutyThread(idx, duty); ok && req.Thread != dutyThread {
 		return fmt.Errorf("fileversion: the duty %q belongs to the thread %q/%q, not %q/%q: %w",
@@ -644,6 +679,14 @@ func checkSwitchConflict(idx *index, duty *obligationState, req SwitchRequest) e
 	}
 	switch decision.Choice {
 	case "adoptObserved", "returnOriginal":
+	case "newDirectory":
+		// A new directory answers a branch: a whole selection on a new
+		// line with a destination and the thread of the new copy. A
+		// switch without them answers nothing of that decision.
+		if req.Selection.Route != switchRouteNewLine || req.Selection.Destination == "" || req.Selection.NewT == nil {
+			return fmt.Errorf("fileversion: the decision %q chose a new directory, which answers a branch and not a %q switch: %w",
+				state.Decision, req.Selection.Route, ErrInvalid)
+		}
 	default:
 		return fmt.Errorf("fileversion: the decision %q chose %q, which no switch answers: %w",
 			state.Decision, decision.Choice, ErrInvalid)
@@ -658,7 +701,13 @@ func checkSwitchConflict(idx *index, duty *obligationState, req SwitchRequest) e
 			state.Decision, decision.TargetV.LineID, decision.TargetV.NodeID,
 			req.Selection.TargetV.LineID, req.Selection.TargetV.NodeID, ErrBindingConfirmationRequired)
 	}
-	if route := switchConflictRoute(decision.Choice); route != req.Selection.Route {
+	route := switchConflictRoute(decision.Choice)
+	if decision.Choice == "returnOriginal" && req.Selection.Route == switchRouteNewLine {
+		// Returning on a new line is a route only the selection the
+		// decision digested names.
+		route = switchRouteNewLine
+	}
+	if route != req.Selection.Route {
 		return fmt.Errorf("fileversion: the decision %q chose %q, which answers a %q switch and not a %q one: %w",
 			state.Decision, decision.Choice, route, req.Selection.Route, ErrInvalid)
 	}
@@ -846,11 +895,28 @@ func switchThreadFrozen(idx *index, thread ThreadRef) bool {
 // without a start, a restore write whose intent stands without a receipt
 // and a resident program with dirt the save lane did not reach.
 func checkSwitchEarlierWork(idx *index, req SwitchRequest) error {
+	// A pending preparation of another switch on this copy holds the copy
+	// until its commit or its cancel: a second request on the same copy
+	// waits for it, whatever its own duty says.
+	for op, holder := range idx.ext.holders {
+		if holder.Kind != "restore_prepared" || op == string(switchPrepareOp(req.Operation)) {
+			continue
+		}
+		if switchPreparedCopy(idx, op) == req.Copy.CopyID {
+			return fmt.Errorf("fileversion: the switch %q of the copy %q is prepared and not committed: %w",
+				op, req.Copy.CopyID, ErrPendingWork)
+		}
+	}
 	for op, holder := range idx.ext.holders {
 		switch holder.Kind {
 		case "save_intent":
 			ask, ok := idx.saveIntentAsk(op)
 			if !ok || ask.Copy.CopyID != req.Copy.CopyID {
+				continue
+			}
+			// A retired attempt is over: its intent stays in the log as the
+			// record of what was abandoned, and it holds nothing.
+			if _, retired := idx.ext.retired[ask.Credential.CredentialID]; retired {
 				continue
 			}
 			if _, started := idx.receipts[receiptKey{string(ask.AttemptOp), "program_start"}]; !started {
@@ -874,6 +940,20 @@ func checkSwitchEarlierWork(idx *index, req SwitchRequest) error {
 		}
 	}
 	return nil
+}
+
+// switchPreparedCopy returns the copy a pending preparation belongs to,
+// through the restore_prepared record of its operation.
+func switchPreparedCopy(idx *index, holderOp string) string {
+	stored, ok := idx.receipts[receiptKey{holderOp, "restore_prepared"}]
+	if !ok {
+		return ""
+	}
+	var ask RestorePreparedAsk
+	if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+		return ""
+	}
+	return ask.SourceC.CopyID
 }
 
 // switchIntentCopy returns the copy a write intent of a restore belongs
@@ -924,10 +1004,14 @@ func checkSwitchWriters(idx *index, req SwitchRequest) error {
 // here; checkSwitchSelection does that under the project lock.
 func checkSwitchSelectionShape(selection Selection) error {
 	switch selection.Action {
-	case switchActionWhole, switchActionDirectory:
+	case switchActionWhole:
 	case switchActionSingleFile:
 		if err := validChangePath(selection.Path); err != nil {
 			return fmt.Errorf("fileversion: the single file names an unusable path: %w", ErrInvalid)
+		}
+	case switchActionDirectory:
+		if err := validChangePath(selection.Path); err != nil {
+			return fmt.Errorf("fileversion: the directory names an unusable path: %w", ErrInvalid)
 		}
 	default:
 		return fmt.Errorf("fileversion: unknown selection action %q: %w", selection.Action, ErrInvalid)
@@ -937,10 +1021,8 @@ func checkSwitchSelectionShape(selection Selection) error {
 	default:
 		return fmt.Errorf("fileversion: unknown route %q: %w", selection.Route, ErrInvalid)
 	}
-	if selection.Route == switchRouteNewLine {
-		if err := validChangePath(selection.NewLineName); err != nil || strings.Contains(selection.NewLineName, "/") {
-			return fmt.Errorf("fileversion: the new line names an unusable name %q: %w", selection.NewLineName, ErrInvalid)
-		}
+	if selection.Route == switchRouteNewLine && !validLineName(selection.NewLineName) {
+		return fmt.Errorf("fileversion: the new line names an unusable name %q: %w", selection.NewLineName, ErrInvalid)
 	}
 	return nil
 }
@@ -1063,6 +1145,13 @@ func (w *Workspace) saveSwitchSource(ctx context.Context, req SwitchRequest, sco
 	if req.ConflictRef != nil || req.Selection.Route == switchRouteHistory {
 		route = switchSaveHeld
 	}
+	// A conflict that adopts the observed head makes that head the source
+	// the save compares with: the copy is bound to the node it showed when
+	// the conflict was recorded, and the decision moves it to the head the
+	// other copy published.
+	if req.ConflictRef != nil && req.Selection.Route == switchRouteHead {
+		req.Base = VersionRef{LineID: req.Selection.TargetV.LineID, NodeID: req.Selection.TargetV.NodeID}
+	}
 	source, tree, err := w.commitSwitchSource(ctx, req, scan, route)
 	if err != nil {
 		return SwitchPlan{}, err
@@ -1169,6 +1258,12 @@ func (w *Workspace) switchSourceChanges(scan ScanResult) ([]Change, error) {
 // node on a private line, so the shared head of the source stays where it
 // was. A held route moves no shared head, so it compares none.
 func (w *Workspace) commitSwitchNode(ctx context.Context, req SwitchRequest, changes []Change, route string) (NodeID, error) {
+	// The seat is revalidated before the source node is committed: a
+	// handoff during the scan stops the save before any node or record
+	// lands, so nothing of the source moves.
+	if err := req.Seat.checkLive(req.Seat, req.Copy.CopyID); err != nil {
+		return 0, err
+	}
 	request := NodeRequest{Line: req.Base.LineID, Parent: req.Base.NodeID, Changes: changes}
 	if route == switchSaveHeld {
 		request = NodeRequest{NewLine: switchPrivateLineName(req.Operation), Parent: req.Base.NodeID, Changes: changes}
@@ -1211,20 +1306,12 @@ func (w *Workspace) revalidateSwitchHead(ctx context.Context, req SwitchRequest)
 
 // switchPrivateLineName names the private line of a held source save.
 func switchPrivateLineName(op OperationID) string {
-	name := heldLinePrefix + strings.ReplaceAll(string(op), ":", "-")
+	name := "held-" + strings.ReplaceAll(string(op), ":", "-")
 	if len(name) > 64 {
 		name = name[:64]
 	}
 	return name
 }
-
-// heldLinePrefix is the name prefix of every private line a held source
-// save creates.
-const heldLinePrefix = "held-"
-
-// switchHeldLine reports whether a line is the private line of a held
-// source save.
-func switchHeldLine(name string) bool { return strings.HasPrefix(name, heldLinePrefix) }
 
 // commitBoundarySaved commits the boundary save of the source.
 //
@@ -1261,7 +1348,6 @@ func (w *Workspace) commitBoundarySaved(ctx context.Context, req SwitchRequest, 
 		RequestRef:     &requestRef,
 		ExpectedHead:   req.Base.NodeID,
 		ScanWindows:    scan.Attempts,
-		HandEdits:      switchHandEdits(scan),
 	}
 	out := &BoundarySavedOut{
 		AtUTCns: timeNow().UnixNano(),
@@ -1269,6 +1355,12 @@ func (w *Workspace) commitBoundarySaved(ctx context.Context, req SwitchRequest, 
 		Line:    req.Base.LineID,
 	}
 	return w.withProject(ctx, func(idx *index) error {
+		// The seat is revalidated under the lock, right before the source
+		// save lands: a handoff during the source scan stops the save with
+		// nothing committed for the source.
+		if err := req.Seat.checkLive(req.Seat, req.Copy.CopyID); err != nil {
+			return err
+		}
 		_, err := w.appendSwitchRecord(OperationID(string(req.Operation)+":source"), ask, out, nil)
 		return err
 	})
@@ -1353,7 +1445,6 @@ func (w *Workspace) lookupSwitchPlan(ctx context.Context, req SwitchRequest, sco
 			Reused:     savedOut.Node == savedAsk.ExpectedHead,
 			Window:     savedAsk.Window,
 			Attempts:   savedAsk.ScanWindows,
-			HandEdits:  savedAsk.HandEdits,
 			Target:     ask.Selection.TargetV,
 			Selection:  ask.Selection,
 			Scope:      scope,
@@ -1362,11 +1453,13 @@ func (w *Workspace) lookupSwitchPlan(ctx context.Context, req SwitchRequest, sco
 			SaveOp:     savedAsk.SaveOp,
 		}
 		// The sealed rows of the plan are the preview part the plan
-		// committed. A plan whose preview did not finish answers nothing:
-		// the caller rebuilds nothing, the operation is recovered by hand.
+		// committed. A plan whose preview did not finish answers an error:
+		// the operation is recovered by hand, never rebuilt from a site
+		// that may have changed since.
 		preview, ok := idx.receipts[receiptKey{string(switchPreviewOp(op)), "plan_part"}]
 		if !ok {
-			return nil
+			return fmt.Errorf("fileversion: the switch %q was saved but its preview did not finish: %w",
+				op, ErrRecoveryRequired)
 		}
 		var part PlanPartAsk
 		if err := decodeCanonicalShape(preview.ask, &part); err != nil {
@@ -1378,6 +1471,14 @@ func (w *Workspace) lookupSwitchPlan(ctx context.Context, req SwitchRequest, sco
 		}
 		plan.Rows = part.Rows
 		plan.Seal = seal
+		// The hand edits of a retried plan are the paths its recorded rows
+		// name: the preview part is the plan the approval saw.
+		edits := make([]string, 0, len(part.Rows))
+		for _, row := range part.Rows {
+			edits = append(edits, row.Path)
+		}
+		slices.Sort(edits)
+		plan.HandEdits = edits
 		return nil
 	})
 	if err != nil || plan == nil {

@@ -64,10 +64,6 @@ type seatToken struct {
 // seatSerial numbers the acquisitions of the process.
 var seatSerial atomic.Uint64
 
-// seatTokens holds the live token of every copy of every open workspace
-// handle: the seat that took the copy last.
-var seatTokens sync.Map
-
 // seatKey names one physical copy: the copy inside the repository that
 // owns it. Two runs that claim the same key contend for the same copy, even
 // when they sit on different roots.
@@ -104,16 +100,21 @@ func (w *Workspace) Acquire(ctx context.Context, req AdmissionRequest) (*Seat, e
 	if err := claimSeat(key); err != nil {
 		return nil, err
 	}
+	// The claim of the process is the acquisition: the seat's token
+	// replaces the bare claim under the same key, so one registry answers
+	// both "is the copy seated" and "is this seat the acquisition".
+	token := &seatToken{serial: seatSerial.Add(1)}
+	activeSeats.CompareAndSwap(key, seatClaim{}, token)
 	releaseCopy, err := w.acquireCopy(ctx, req.CopyID)
 	if err != nil {
-		releaseSeat(key)
+		releaseSeatClaim(key, token)
 		return nil, err
 	}
 	held := false
 	defer func() {
 		if !held {
 			releaseCopy()
-			releaseSeat(key)
+			releaseSeatClaim(key, token)
 		}
 	}()
 	// The path of the workspace must still name the physical root this
@@ -135,8 +136,6 @@ func (w *Workspace) Acquire(ctx context.Context, req AdmissionRequest) (*Seat, e
 		return nil, err
 	}
 	held = true
-	token := &seatToken{serial: seatSerial.Add(1)}
-	seatTokens.Store(key, token)
 	return &Seat{
 		copyID:    req.CopyID,
 		identity:  w.rootID,
@@ -144,9 +143,8 @@ func (w *Workspace) Acquire(ctx context.Context, req AdmissionRequest) (*Seat, e
 		workspace: w,
 		token:     token,
 		release: func() {
-			seatTokens.CompareAndDelete(key, token)
 			releaseCopy()
-			releaseSeat(key)
+			releaseSeatClaim(key, token)
 		},
 	}, nil
 }
@@ -279,9 +277,13 @@ func threadKey(thread ThreadRef) string {
 	return thread.StoreNamespace + "\x00" + thread.ThreadID
 }
 
+// seatClaim is the bare claim of a copy: the copy is seated, and the
+// seat that seated it holds a token in place of the bare claim.
+type seatClaim struct{}
+
 // claimSeat takes the claim of a physical copy in this process.
 func claimSeat(key seatKey) error {
-	if _, loaded := activeSeats.LoadOrStore(key, struct{}{}); loaded {
+	if _, loaded := activeSeats.LoadOrStore(key, seatClaim{}); loaded {
 		return fmt.Errorf("fileversion: the copy %q is already owned by a run: %w", key.copyID, ErrBusy)
 	}
 	return nil
@@ -290,4 +292,11 @@ func claimSeat(key seatKey) error {
 // releaseSeat gives the claim of a physical copy back.
 func releaseSeat(key seatKey) {
 	activeSeats.Delete(key)
+}
+
+// releaseSeatClaim gives the claim back only while it still holds the
+// token it was given: a claim that another acquisition replaced is not
+// this one's to release.
+func releaseSeatClaim(key seatKey, token *seatToken) {
+	activeSeats.CompareAndDelete(key, token)
 }

@@ -8,6 +8,7 @@ import "strconv"
 const (
 	reservationLine     = "line"
 	reservationLineName = "line-name"
+	reservationScope    = "scope"
 )
 
 // lineReservationID names the reservation of one reserved line ID.
