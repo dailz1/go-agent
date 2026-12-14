@@ -101,6 +101,12 @@ var (
 	// or the verified tree was not published.
 	ErrSaveUnconfirmed = errors.New("fileversion: save unconfirmed")
 
+	// ErrLoadUnconfirmed is returned when a load cannot be believed: the
+	// receipt is incomplete, the program holds another content hash than
+	// the target, the instance holds unresolved dirt, or the workspace
+	// writes of the materialization are not durable.
+	ErrLoadUnconfirmed = errors.New("fileversion: load unconfirmed")
+
 	// ErrInPlaceSaveUnsupported is returned when an in-place save is asked
 	// of an adapter that cannot replace a path through the write service.
 	ErrInPlaceSaveUnsupported = errors.New("fileversion: in-place save unsupported")
