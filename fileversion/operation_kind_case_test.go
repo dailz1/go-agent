@@ -115,7 +115,7 @@ func captureKindCases() []kindCase {
 				Project: operationProject, Obligation: f.obligation, ConflictID: "conflict-1",
 				DecisionID: "decision-2", Copy: f.copyState(), Choice: "newDirectory",
 				TargetV:      VersionRef{LineID: f.first.Line, NodeID: f.first.ID},
-				ObservedHead: f.first.ID,
+				ObservedHead: f.first.ID, SupersedesDecisionID: "decision-1",
 				Extension: ConflictDecisionExt{
 					Holder: Owner{HolderID: "holder-1", ClaimEpoch: 2}, SelectionDigest: "digest-2",
 				},

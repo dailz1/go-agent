@@ -16,6 +16,11 @@ var switchRelocateRecordPlanners = map[string]operationPlanner{
 
 // planOperationCancel withdraws the right of one operation and the
 // references it no longer needs. It touches no other operation.
+//
+// The owner is the switch request of a switch or of a directory branch. A
+// branch keeps the stage of its lane under its intent, so the expected
+// stage is compared with that stage first, and a cancelled branch is
+// marked cancelled under both.
 func (idx *index) planOperationCancel(r record, ask *OperationCancelAsk, _ *OperationCancelOut) (recordRefs, func(), error) {
 	owner, err := idx.resolveRef(ask.OwnerRef)
 	if err != nil {
@@ -27,9 +32,13 @@ func (idx *index) planOperationCancel(r record, ask *OperationCancelAsk, _ *Oper
 	if ask.DecisionID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the cancellation has no decision ID")
 	}
+	_, branch := idx.ext.dirs[ask.OwnerRef.Op]
 	if ask.ExpectedStage != "" {
-		state, ok := idx.ext.switches[ask.OwnerRef.Op]
-		if !ok {
+		state := idx.ext.switches[ask.OwnerRef.Op]
+		if branch {
+			state = idx.ext.dirs[ask.OwnerRef.Op]
+		}
+		if state == nil {
 			return recordRefs{}, nil, fmt.Errorf("the request %q is unknown", ask.OwnerRef.Op)
 		}
 		if state.Stage != ask.ExpectedStage {
@@ -40,7 +49,10 @@ func (idx *index) planOperationCancel(r record, ask *OperationCancelAsk, _ *Oper
 		if state, ok := idx.ext.switches[ask.OwnerRef.Op]; ok {
 			state.Stage = "cancelled"
 		}
-		idx.releaseHolders("operation_cancel")
+		if branch {
+			idx.ext.dirs[ask.OwnerRef.Op].Stage = "cancelled"
+		}
+		idx.releaseHolderOps("operation_cancel", ask.OwnerRef.Op, ask.OwnerRef.Op+":prepare")
 		idx.addHolder(r.Op, "operation_cancel", r.Seq, recordRefs{}, "the cancellation holds no reference")
 	}, nil
 }

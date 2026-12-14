@@ -62,6 +62,14 @@ type RedirectRequest struct {
 }
 
 // ConflictDecision is one decision about a recorded start conflict.
+//
+// The decision restates the conflict as the owner saw it in the status
+// of the session: the conflict, the copy and generation, the original
+// version and the observed head. The selection is the exact one the
+// decision authorizes; a changed selection is a new decision that names
+// the one it supersedes, and Expected is the decision the caller believes
+// the conflict holds, so a retry that arrives after the state moved on
+// authorizes nothing.
 type ConflictDecision struct {
 	// Thread names the durable thread the conflict belongs to.
 	Thread string
@@ -69,8 +77,36 @@ type ConflictDecision struct {
 	// ConflictID names the recorded conflict.
 	ConflictID string
 
-	// Choice is one of the three permitted choices.
+	// Choice is one of the three permitted choices: adoptObserved,
+	// returnOriginal or newDirectory.
 	Choice string
+
+	// Operation is the host-issued operation ID the decision is recorded
+	// under.
+	Operation fileversion.OperationID
+
+	// DecisionID is the immutable identifier of the decision.
+	DecisionID string
+
+	// Copy is the copy, its root and its generation the owner saw.
+	Copy fileversion.CopyState
+
+	// OriginalV is the version the run opened at, as the owner saw it.
+	OriginalV fileversion.VersionRef
+
+	// ObservedHead is the competing head the owner saw.
+	ObservedHead fileversion.NodeID
+
+	// Selection is the exact selection the decision authorizes.
+	Selection fileversion.Selection
+
+	// Supersedes names the decision this one replaces, when the selection
+	// changed.
+	Supersedes string
+
+	// Expected is the decision the caller believes the conflict holds,
+	// empty when none was made.
+	Expected string
 }
 
 // OperationStatus is the state of one recorded operation.

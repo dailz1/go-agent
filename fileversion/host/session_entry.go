@@ -118,21 +118,6 @@ func (s *Session) CancelAndRedirect(ctx context.Context, req RedirectRequest) (O
 		req.Thread, ErrNotWired)
 }
 
-// ResolveStartConflict records one decision about a start conflict.
-//
-// The conflict decisions are wired by the switch lane; until then the
-// call refuses instead of recording a decision it cannot act on.
-func (s *Session) ResolveStartConflict(ctx context.Context, req ConflictDecision) (OperationStatus, error) {
-	if err := s.checkOpen(); err != nil {
-		return OperationStatus{}, err
-	}
-	if err := requireExplicitThread(req.Thread); err != nil {
-		return OperationStatus{}, err
-	}
-	return OperationStatus{}, fmt.Errorf("fileversion/host: the decision about the conflict %q is not wired yet: %w",
-		req.ConflictID, ErrNotWired)
-}
-
 // WaitOperation waits for one recorded operation.
 //
 // The delivery of the recorded operations is wired by the outbox lane;

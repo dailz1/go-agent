@@ -702,9 +702,10 @@ func checkSwitchConflict(idx *index, duty *obligationState, req SwitchRequest) e
 			req.Selection.TargetV.LineID, req.Selection.TargetV.NodeID, ErrBindingConfirmationRequired)
 	}
 	route := switchConflictRoute(decision.Choice)
-	if decision.Choice == "returnOriginal" && req.Selection.Route == switchRouteNewLine {
-		// Returning on a new line is a route only the selection the
-		// decision digested names.
+	if req.Selection.Route == switchRouteNewLine &&
+		(decision.Choice == "returnOriginal" || decision.Choice == "newDirectory") {
+		// A new line is a route only the selection the decision digested
+		// names: a return on a new line, or the branch of a new directory.
 		route = switchRouteNewLine
 	}
 	if route != req.Selection.Route {
@@ -1209,11 +1210,15 @@ func (w *Workspace) commitSwitchSource(ctx context.Context, req SwitchRequest, s
 			return 0, "", err
 		}
 		source = node
-	} else if err := w.revalidateSwitchHead(ctx, req); err != nil {
+	} else if req.ConflictRef == nil {
 		// A source that did not change reuses the node of the head. The
 		// head is compared again right here: a head that moved under the
-		// scan is never reused as if it were still the head.
-		return 0, "", err
+		// scan is never reused as if it were still the head. A switch that
+		// answers a start conflict reuses the node the conflict retained,
+		// and the competing head is not its base.
+		if err := w.revalidateSwitchHead(ctx, req); err != nil {
+			return 0, "", err
+		}
 	}
 	root, err := w.nodeRoot(ctx, source)
 	if err != nil {

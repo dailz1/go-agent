@@ -144,8 +144,10 @@ func TestSessionRefusesUnwiredEntries(t *testing.T) {
 	if _, err := session.CancelAndRedirect(t.Context(), RedirectRequest{Thread: "th-1"}); !errors.Is(err, ErrNotWired) {
 		t.Fatalf("the redirect returned %v, want ErrNotWired", err)
 	}
-	if _, err := session.ResolveStartConflict(t.Context(), ConflictDecision{Thread: "th-1"}); !errors.Is(err, ErrNotWired) {
-		t.Fatalf("the conflict decision returned %v, want ErrNotWired", err)
+	if _, err := session.ResolveStartConflict(t.Context(), ConflictDecision{
+		Thread: "th-1", ConflictID: "conflict-none", Operation: "op-1",
+	}); !errors.Is(err, fileversion.ErrNotFound) {
+		t.Fatalf("the conflict decision returned %v, want the wired entry refusing an unknown conflict", err)
 	}
 	if _, err := session.WaitOperation(t.Context(), "op-1"); !errors.Is(err, ErrNotWired) {
 		t.Fatalf("the wait returned %v, want ErrNotWired", err)

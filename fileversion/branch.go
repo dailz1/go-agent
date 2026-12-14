@@ -2183,6 +2183,15 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 		Writes:       writes,
 	}
 	err = w.withProject(ctx, func(idx *index) error {
+		if bind.DecisionFinish != nil {
+			// The directory decision completes with the directory: the
+			// conflict and the decision the intent answered are named.
+			finish, err := decisionFinishOfIntent(idx, &prepared.intent)
+			if err != nil {
+				return err
+			}
+			bind.DecisionFinish = finish
+		}
 		ask := &DirCompleteAsk{
 			Project:    w.project,
 			IntentRef:  prepared.intentRef,
@@ -2214,6 +2223,45 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 	}
 	outcome.Completed = true
 	return outcome, nil
+}
+
+// decisionFinishOfIntent names the conflict decision a directory intent
+// answers: the conflict it names, the duty of the intent and the decision
+// its consent approved. The conflict has to still hold exactly that
+// decision.
+func decisionFinishOfIntent(idx *index, intent *DirIntentAsk) (*DecisionFinish, error) {
+	if intent.ConflictRef == nil || intent.Obligation == nil {
+		return nil, fmt.Errorf("fileversion: the intent names no conflict decision: %w", ErrInvalid)
+	}
+	ref, err := idx.resolveRef(*intent.ConflictRef)
+	if err != nil {
+		return nil, fmt.Errorf("fileversion: the conflict of the intent does not resolve: %w", err)
+	}
+	if ref.Kind != "head_conflict" {
+		return nil, fmt.Errorf("fileversion: the conflict reference of the intent is a %s record: %w", ref.Kind, ErrInvalid)
+	}
+	var conflict HeadConflictAsk
+	if err := idx.receiptInto(ref.Op, ref.Step, &conflict, nil); err != nil {
+		return nil, err
+	}
+	state, ok := idx.ext.conflicts[conflict.ConflictID]
+	if !ok {
+		return nil, fmt.Errorf("fileversion: the conflict %q is not recorded: %w", conflict.ConflictID, ErrNotFound)
+	}
+	if state.Obligation != *intent.Obligation || conflict.Obligation != *intent.Obligation {
+		return nil, fmt.Errorf("fileversion: the conflict %q belongs to another duty than the intent: %w", conflict.ConflictID, ErrInvalid)
+	}
+	if state.Decision == "" {
+		return nil, fmt.Errorf("fileversion: the conflict %q has no decision: %w", conflict.ConflictID, ErrPendingWork)
+	}
+	if state.Decision != intent.Consent.DecisionID {
+		return nil, fmt.Errorf("fileversion: the conflict %q holds the decision %q, the consent of the intent names %q: %w",
+			conflict.ConflictID, state.Decision, intent.Consent.DecisionID, ErrApprovalStale)
+	}
+	return &DecisionFinish{
+		Obligation: *intent.Obligation, ConflictID: conflict.ConflictID, DecisionID: state.Decision,
+		ConflictRef: intent.ConflictRef,
+	}, nil
 }
 
 // controlSetDigest digests a sorted list of identities.
@@ -2389,7 +2437,7 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 			OwnerRef:       RecordRef{Seq: intentInfo.Seq, Op: string(req.Intent), Step: "switch_request"},
 			DecisionID:     req.DecisionID,
 			Owner:          req.Owner,
-			ExpectedStage:  "requested",
+			ExpectedStage:  state.Stage,
 			Reason:         req.Reason,
 			DispositionRef: req.DispositionRef,
 		}

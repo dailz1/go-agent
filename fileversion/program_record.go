@@ -75,6 +75,7 @@ func (idx *index) planBoundaryOpen(r record, ask *BoundaryOpenAsk, out *Boundary
 			ParentO:    ask.ParentO,
 			Copy:       ask.Copy,
 			Owner:      ask.Owner,
+			Thread:     boundaryThread(ask.Thread),
 			Version:    ask.Version,
 			Mode:       ask.Purpose,
 			SaveOp:     ask.SaveOp,
@@ -86,6 +87,14 @@ func (idx *index) planBoundaryOpen(r record, ask *BoundaryOpenAsk, out *Boundary
 		}
 		idx.addHolder(r.Op, "boundary_open", r.Seq, refs, "the boundary holds its source")
 	}, nil
+}
+
+// boundaryThread returns the thread a boundary names, or none.
+func boundaryThread(thread *ThreadRef) ThreadRef {
+	if thread == nil {
+		return ThreadRef{}
+	}
+	return *thread
 }
 
 // checkBoundaryRun verifies the host run number of a boundary.

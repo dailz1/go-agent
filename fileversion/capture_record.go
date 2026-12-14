@@ -159,6 +159,9 @@ func (idx *index) planHeadConflict(r record, ask *HeadConflictAsk, _ *HeadConfli
 			ID:         ask.ConflictID,
 			Obligation: ask.Obligation,
 			Target:     ask.OriginalV.NodeID,
+			Copy:       ask.Copy,
+			Original:   ask.OriginalV,
+			Observed:   ask.ObservedHead,
 		}
 		idx.addHolder(r.Op, "head_conflict", r.Seq, refs, "the conflict holds both heads")
 	}, nil
@@ -166,6 +169,10 @@ func (idx *index) planHeadConflict(r record, ask *HeadConflictAsk, _ *HeadConfli
 
 // planConflictDecision records the decision the seat owner made. The
 // decision is recorded before the action it allows.
+//
+// The decision restates the copy and the observed head of its conflict, and
+// a second decision on one conflict names the decision it supersedes: a
+// changed selection is an explicit replacement, never a silent retarget.
 func (idx *index) planConflictDecision(r record, ask *ConflictDecisionAsk, _ *ConflictDecisionOut) (recordRefs, func(), error) {
 	conflict, ok := idx.ext.conflicts[ask.ConflictID]
 	if !ok {
@@ -183,8 +190,25 @@ func (idx *index) planConflictDecision(r record, ask *ConflictDecisionAsk, _ *Co
 	if obligation == nil {
 		return recordRefs{}, nil, fmt.Errorf("obligation %q is not open", ask.Obligation)
 	}
+	if conflict.Obligation != ask.Obligation {
+		return recordRefs{}, nil, fmt.Errorf("the decision belongs to the duty %q, not %q", conflict.Obligation, ask.Obligation)
+	}
 	if ask.Extension.Holder.HolderID != obligation.Owner.HolderID {
 		return recordRefs{}, nil, fmt.Errorf("the decision comes from another holder")
+	}
+	if ask.Copy != conflict.Copy {
+		return recordRefs{}, nil, fmt.Errorf("the conflict is on the copy %q at generation %d, the decision names %q at generation %d",
+			conflict.Copy.CopyID, conflict.Copy.Generation, ask.Copy.CopyID, ask.Copy.Generation)
+	}
+	if ask.ObservedHead != conflict.Observed {
+		return recordRefs{}, nil, fmt.Errorf("the conflict observed the head %v, the decision names %v", conflict.Observed, ask.ObservedHead)
+	}
+	if conflict.Decision != "" && ask.SupersedesDecisionID != conflict.Decision {
+		return recordRefs{}, nil, fmt.Errorf("the conflict holds the decision %q; the decision %q supersedes %q and not that one",
+			conflict.Decision, ask.DecisionID, ask.SupersedesDecisionID)
+	}
+	if !idx.alive(ask.TargetV.NodeID) {
+		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", ask.TargetV.NodeID)
 	}
 	refs := recordRefs{Nodes: compactNodes(ask.TargetV.NodeID)}
 	return refs, func() {

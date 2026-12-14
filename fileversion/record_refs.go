@@ -1,6 +1,9 @@
 package fileversion
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // The reference classes of R2 and the holders that hold them: a node
 // pin, an object root and a reservation that is not an object.
@@ -219,6 +222,31 @@ func (idx *index) releaseHolders(kind string) {
 			idx.ext.releaseRefs(op)
 		}
 	}
+}
+
+// releaseHolderOps releases the holders of the named operations that a
+// terminal record of the kind ends, and no other: a cancellation or a
+// completion of one operation never releases what another operation of
+// the same kind still holds.
+func (idx *index) releaseHolderOps(kind string, ops ...string) {
+	for _, op := range ops {
+		holder, pending := idx.ext.holders[op]
+		if !pending || !slices.Contains(holderReleases[kind], holder.Kind) {
+			continue
+		}
+		idx.releaseHolder(op)
+	}
+}
+
+// releaseHolder releases the pending holder of one operation, whatever
+// its kind, together with the references it declares. An operation that
+// holds nothing is left alone.
+func (idx *index) releaseHolder(op string) {
+	if _, pending := idx.ext.holders[op]; !pending {
+		return
+	}
+	delete(idx.ext.holders, op)
+	idx.ext.releaseRefs(op)
 }
 
 // pendingHolders lists the operations that still hold references.

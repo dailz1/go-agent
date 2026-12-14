@@ -117,11 +117,17 @@ type planState struct {
 }
 
 // conflictState is the folded state of one head conflict.
+//
+// The copy, the original version and the observed head are the facts a
+// decision has to restate; the decision is the latest one recorded.
 type conflictState struct {
 	ID         string
 	Obligation ObligationID
 	Decision   string
 	Target     NodeID
+	Copy       CopyState
+	Original   VersionRef
+	Observed   NodeID
 }
 
 // intentState is the folded state of one write intent.

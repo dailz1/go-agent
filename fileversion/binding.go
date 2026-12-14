@@ -60,6 +60,10 @@ type BindingTransfer struct {
 	// DecisionID names the decision this transfer completes.
 	DecisionID string
 
+	// DecisionFinish is the conflict decision the binding closes, when
+	// the transfer lands the decision of a start conflict.
+	DecisionFinish *DecisionFinish
+
 	// Outbox is the notification this transfer queues.
 	Outbox *OutboxItem
 
@@ -169,8 +173,9 @@ func (w *Workspace) planTransfer(idx *index, req BindingTransfer) (BindEffect, u
 			ExpectedGeneration: generation,
 			AnchorNode:         req.Version.NodeID,
 		},
-		DecisionID: req.DecisionID,
-		Outbox:     req.Outbox,
+		DecisionID:     req.DecisionID,
+		DecisionFinish: req.DecisionFinish,
+		Outbox:         req.Outbox,
 	}
 	return effect, generation, nil
 }

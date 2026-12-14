@@ -111,6 +111,9 @@ type ObligationSummary struct {
 }
 
 // ConflictSummary is one open start conflict of the ledger.
+//
+// The copy, the original version and the observed head are the facts a
+// decision restates; a caller that decides hands back what it saw here.
 type ConflictSummary struct {
 	// ConflictID names the conflict.
 	ConflictID string
@@ -123,6 +126,15 @@ type ConflictSummary struct {
 
 	// Target is the node the conflict holds.
 	Target NodeID
+
+	// Copy is the copy and generation the conflict is on.
+	Copy CopyState
+
+	// OriginalV is the version the run opened at.
+	OriginalV VersionRef
+
+	// ObservedHead is the competing head the opening saw.
+	ObservedHead NodeID
 }
 
 // PendingSummary is one operation that needs a recovery.
@@ -193,6 +205,7 @@ func ledgerStateOf(idx *index, project string) LedgerState {
 		state.Conflicts = append(state.Conflicts, ConflictSummary{
 			ConflictID: id, Obligation: conflict.Obligation,
 			Decision: conflict.Decision, Target: conflict.Target,
+			Copy: conflict.Copy, OriginalV: conflict.Original, ObservedHead: conflict.Observed,
 		})
 	}
 	sort.Slice(state.Conflicts, func(i, j int) bool {

@@ -171,7 +171,14 @@ func (idx *index) planDirIdentity(r record, ask *DirIdentityAsk, _ *DirIdentityO
 
 // planDirComplete publishes the new copy in one frame: the new line points
 // at the pinned node, the copy becomes public, the new thread binding is
-// installed and the intent ends.
+// installed, the intent ends and, when the intent answers a conflict
+// decision, that decision completes.
+//
+// A directory decision completes with its directory: the conflict the
+// intent named has to still hold exactly the decision the consent
+// approved. Its completion closes the conflict, releases the decision and
+// the finished source it waited for, and finishes the duty of a cancelled
+// run whose files were finished while this decision waited.
 func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirCompleteOut) (recordRefs, func(), error) {
 	intent, err := idx.resolveRef(ask.IntentRef)
 	if err != nil {
@@ -200,6 +207,28 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 	if len(out.NewCopyCodes) == 1 && out.CopyCode != out.NewCopyCodes[0] {
 		return recordRefs{}, nil, fmt.Errorf("the copy code %d is not the assigned one", out.CopyCode)
 	}
+	var finished *decisionClosure
+	if ask.Bind.DecisionFinish != nil {
+		stored, ok := idx.receipts[receiptKey{intent.Op, intent.Step}]
+		if !ok {
+			return recordRefs{}, nil, fmt.Errorf("the intent %q is not in the log", intent.Op)
+		}
+		var named DirIntentAsk
+		if err := decodeCanonicalShape(stored.ask, &named); err != nil {
+			return recordRefs{}, nil, fmt.Errorf("the intent %q is not readable: %w", intent.Op, err)
+		}
+		if named.ConflictRef == nil || named.Obligation == nil {
+			return recordRefs{}, nil, fmt.Errorf("the intent %q answers no conflict decision", intent.Op)
+		}
+		if named.Consent.DecisionID != ask.Bind.DecisionFinish.DecisionID {
+			return recordRefs{}, nil, fmt.Errorf("the consent of the intent approved the decision %q, the completion finishes %q",
+				named.Consent.DecisionID, ask.Bind.DecisionFinish.DecisionID)
+		}
+		finished, err = idx.checkDecisionClosure(*named.Obligation, ask.Bind.DecisionFinish)
+		if err != nil {
+			return recordRefs{}, nil, err
+		}
+	}
 	refs := recordRefs{
 		Nodes: compactNodes(ask.PinnedNode, ask.Bind.NewV.NodeID),
 		Reservations: []reservationRef{
@@ -216,7 +245,14 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 		if len(out.NewCopyCodes) == 1 {
 			idx.ext.nextCopyCode++
 		}
-		idx.releaseHolders("dir_complete")
+		idx.releaseHolderOps("dir_complete", intent.Op)
+		if finished != nil {
+			idx.close(finished)
+			idx.releaseHolder(intent.Op + ":source-finished")
+			if duty := idx.ext.obligations[finished.obligation]; duty != nil && duty.SourceDone && duty.Exited && !duty.Finished {
+				duty.Finished = true
+			}
+		}
 		idx.addHolder(r.Op, "dir_complete", r.Seq, refs, "the new copy holds its node")
 	}, nil
 }

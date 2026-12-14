@@ -282,7 +282,14 @@ func (w *Workspace) adoptSwitchIfCurrent(idx *index, req SwitchCommitRequest, re
 	if route.newNode || route.line != copyState.Line || route.result != copyState.Node {
 		return fmt.Errorf("fileversion: the switch was not prepared: %w", ErrInvalid)
 	}
-	return w.adoptSwitch(idx, plan, route, req.Consent.DecisionID, result)
+	// A request that answered a start conflict completes its decision with
+	// the binding: the conflict the request named has to still hold the
+	// decision the consent names.
+	finish, _, err := idx.decisionFinishOfRequest(string(plan.Operation), plan.Obligation, req.Consent.DecisionID)
+	if err != nil {
+		return err
+	}
+	return w.adoptSwitch(idx, plan, route, req.Consent.DecisionID, finish, result)
 }
 
 // checkSwitchCommitConsent checks that the approval names the plan the
@@ -995,7 +1002,7 @@ func (w *Workspace) commitSwitch(idx *index, req SwitchCommitRequest, observatio
 // adoptSwitch moves the expectation of the thread to the binding the copy
 // already shows, through the ordinary bind.
 func (w *Workspace) adoptSwitch(idx *index, plan SwitchPlan, route switchRoute, decisionID string,
-	result *SwitchCommitResult) error {
+	finish *DecisionFinish, result *SwitchCommitResult) error {
 	transfer := BindingTransfer{
 		Project:   w.project,
 		CopyID:    plan.Copy.CopyID,
@@ -1008,9 +1015,10 @@ func (w *Workspace) adoptSwitch(idx *index, plan SwitchPlan, route switchRoute, 
 			ExpectedGeneration: plan.Generation,
 			AnchorNode:         route.result,
 		},
-		Registration: idx.ext.copies[plan.Copy.CopyID].Registration,
-		Version:      VersionRef{LineID: route.line, NodeID: route.result},
-		DecisionID:   decisionID,
+		Registration:   idx.ext.copies[plan.Copy.CopyID].Registration,
+		Version:        VersionRef{LineID: route.line, NodeID: route.result},
+		DecisionID:     decisionID,
+		DecisionFinish: finish,
 	}
 	effect, generation, err := w.planTransfer(idx, transfer)
 	if err != nil {
@@ -1082,7 +1090,29 @@ func (idx *index) decisionFinishOf(prepared *RestorePreparedAsk, duty Obligation
 			decisionOp = key.op
 		}
 	}
-	return &DecisionFinish{Obligation: duty, ConflictID: conflict.ConflictID, DecisionID: decisionID}, ref.Op, decisionOp, nil
+	return &DecisionFinish{
+		Obligation: duty, ConflictID: conflict.ConflictID, DecisionID: decisionID,
+		ConflictRef: prepared.ConflictRef,
+	}, ref.Op, decisionOp, nil
+}
+
+// decisionFinishOfRequest returns the completion of the conflict decision a
+// switch request answered, for a commit that lands without a preparation.
+// A request that answered no conflict completes nothing.
+func (idx *index) decisionFinishOfRequest(requestOp string, duty ObligationID, decisionID string) (*DecisionFinish, string, error) {
+	stored, ok := idx.receipts[receiptKey{requestOp, "switch_request"}]
+	if !ok {
+		return nil, "", fmt.Errorf("fileversion: the switch %q has no request: %w", requestOp, ErrNotFound)
+	}
+	var request SwitchRequestAsk
+	if err := decodeCanonicalShape(stored.ask, &request); err != nil {
+		return nil, "", err
+	}
+	if request.ConflictRef == nil {
+		return nil, "", nil
+	}
+	finish, _, decisionOp, err := idx.decisionFinishOf(&RestorePreparedAsk{ConflictRef: request.ConflictRef}, duty, decisionID)
+	return finish, decisionOp, err
 }
 
 // provedSwitchWrites derives the writes of a switch from the log alone:
@@ -1639,7 +1669,7 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 		if finish, conflictOp, decisionOp, err = idx.decisionFinishOf(prepared, records.saved.Obligation, ask.Bind.DecisionFinish.DecisionID); err != nil {
 			return recordRefs{}, nil, err
 		}
-		if *finish != *ask.Bind.DecisionFinish {
+		if !sameDecisionFinish(finish, ask.Bind.DecisionFinish) {
 			return recordRefs{}, nil, fmt.Errorf("the completion names another duty or conflict than the one the switch answers")
 		}
 	} else if ask.Bind.DecisionFinish != nil {
