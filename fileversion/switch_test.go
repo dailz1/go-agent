@@ -1717,7 +1717,7 @@ func TestSwitchSeatIsFencedByAcquisition(t *testing.T) {
 // intent, and a durable interrupted restore write intent, refuse a second
 // ordinary request on the copy.
 func TestSwitchAdmissionEnforcesFreezeFrontEndAndEarlierWork(t *testing.T) {
-	for _, shape := range []string{"frozen", "freezeEqualControl", "invalidFront", "activeUIControl", "modelControl", "pendingSave", "startedSaveControl", "pendingWrite"} {
+	for _, shape := range []string{"frozen", "freezeEqualControl", "invalidFront", "activeUIControl", "modelControl", "pendingSave", "pendingCleanSave", "startedSaveControl", "pendingWrite"} {
 		t.Run(shape, func(t *testing.T) {
 			ctx := t.Context()
 			f := newSwitchFixture(t)
@@ -1742,24 +1742,33 @@ func TestSwitchAdmissionEnforcesFreezeFrontEndAndEarlierWork(t *testing.T) {
 				q.FrontEnd = "not-ui-or-model"
 			case "modelControl":
 				q.FrontEnd = "model"
-			case "pendingSave", "startedSaveControl":
+			case "pendingSave", "pendingCleanSave", "startedSaveControl":
+				// pendingCleanSave is the save intent alone: the program holds
+				// no unsaved change, so only the never-started intent stands
+				// between the copy and the switch.
 				g := Program{InstanceID: "editor5", EngineeringProjectID: "proj5"}
 				_, err := f.seat.PlanSwitch(ctx, f.request("op:stageOwner"))
 				requireOK(t, err)
 				appendRecord(t, f.store, "op:attach", &ProgramAttachAsk{
 					Project: operationProject, Obligation: f.obligation, Copy: f.state, Program: g, State: "clean", PairedNode: &f.base.NodeID, PairedTree: f.tree,
 				}, &ProgramAttachOut{AtUTCns: 12})
-				appendRecord(t, f.store, "op:dirty", &DirtyBumpAsk{
-					Project: operationProject, Obligation: f.obligation, CausingOp: "op:cause", Copy: f.state, Program: g, PreviousVersion: 1, NewVersion: 2,
-				}, &DirtyBumpOut{AtUTCns: 13})
+				if shape != "pendingCleanSave" {
+					appendRecord(t, f.store, "op:dirty", &DirtyBumpAsk{
+						Project: operationProject, Obligation: f.obligation, CausingOp: "op:cause", Copy: f.state, Program: g, PreviousVersion: 1, NewVersion: 2,
+					}, &DirtyBumpOut{AtUTCns: 13})
+				}
 				appendRecord(t, f.store, "op:stage-res", &ReserveAsk{
 					Project: operationProject, OwnerOp: "op:stageOwner", Copy: f.state,
 					Allocations: []Allocation{{ReservationID: "stage-res", FsID: "fs-1", Class: "stage", ArenaID: "arena-5", AllocatedBytes: 4096, AllocatedInodes: 2}},
 				}, &ReserveOut{AtUTCns: 14, ReservationIDs: []string{"stage-res"}})
-				cred := ProgramCredential{CredentialID: "cred5", Project: operationProject, Copy: f.state, HostRunNo: 1, OperationID: "op:att5", Program: g, DirtyVersion: 2, ExportDirID: "stage5"}
+				high := uint64(2)
+				if shape == "pendingCleanSave" {
+					high = 1
+				}
+				cred := ProgramCredential{CredentialID: "cred5", Project: operationProject, Copy: f.state, HostRunNo: 1, OperationID: "op:att5", Program: g, DirtyVersion: high, ExportDirID: "stage5"}
 				appendRecord(t, f.store, "op:save", &SaveIntentAsk{
 					Project: operationProject, Obligation: f.obligation, SaveOp: "op:save", AttemptOp: "op:att5", Owner: f.owner,
-					Copy: f.state, SourceV: f.base, Program: g, SavedThrough: 1, High: 2, Credential: cred, Mode: "export",
+					Copy: f.state, SourceV: f.base, Program: g, SavedThrough: high - 1, High: high, Credential: cred, Mode: "export",
 					Stage: ProgramStage{StageID: "stage5", ParentRegistration: f.state.RegistrationID, RelativeEntry: "out", FsID: "fs-1", HandleType: "dir", ReservationID: "stage-res"},
 				}, &SaveIntentOut{AtUTCns: 15})
 				if shape == "startedSaveControl" {
@@ -1798,10 +1807,13 @@ func TestSwitchAdmissionEnforcesFreezeFrontEndAndEarlierWork(t *testing.T) {
 				if planErr == nil || requests != 0 || saves != 0 || !errors.Is(planErr, ErrInvalid) {
 					t.Fatalf("an unknown front end was admitted: err=%v request=%d save=%d", planErr, requests, saves)
 				}
-			case "pendingSave", "startedSaveControl":
+			case "pendingSave", "pendingCleanSave", "startedSaveControl":
 				stage := countRecords(t, f.store, "switch_request")
 				if planErr == nil {
-					t.Fatalf("a copy with an unresolved export save admitted a second switch: requests=%d saves=%d", stage, saves)
+					t.Fatalf("a copy with an unresolved export save admitted a second switch (%s): requests=%d saves=%d", shape, stage, saves)
+				}
+				if shape == "pendingCleanSave" && !strings.Contains(fmt.Sprint(planErr), "never started") {
+					t.Fatalf("the never-started save was refused by another check: %v", planErr)
 				}
 				if stage != 1 || saves != 1 {
 					t.Fatalf("the refused request left records: request=%d save=%d", stage, saves)
