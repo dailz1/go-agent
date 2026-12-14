@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -77,6 +78,73 @@ func stageRunOverChild(t *testing.T, scope StageScope, launch string, waiter sta
 		t.Fatalf("the run cannot be bound: %v", err)
 	}
 	return run, child, init
+}
+
+// stageGatedWaiter ends a gated helper when the proof asks for its exit.
+//
+// The proof is the reap of the init, so the child ends while the proof
+// waits: the first ask opens the gate, the read of the shell returns and
+// the reap that follows is what the proof sees. The gate is opened once,
+// and a later ask is answered by the kept result of the command's wait.
+type stageGatedWaiter struct {
+	gate    *os.File
+	opened  sync.Once
+	failure error
+	waiter  *commandWaiter
+}
+
+// newStageGatedWaiter takes the wait of a run over a gated helper.
+func newStageGatedWaiter(helper *stageGatedHelper) *stageGatedWaiter {
+	return &stageGatedWaiter{gate: helper.gate, waiter: newCommandWaiter(helper.command)}
+}
+
+// await opens the gate and waits for the command.
+func (w *stageGatedWaiter) await() (stageExit, error) {
+	w.opened.Do(func() {
+		_, writeErr := w.gate.Write([]byte("\n"))
+		closeErr := w.gate.Close()
+		if writeErr != nil {
+			w.failure = writeErr
+			return
+		}
+		w.failure = closeErr
+	})
+	if w.failure != nil {
+		return stageExit{}, fmt.Errorf("the gate of the child cannot be opened: %w", w.failure)
+	}
+	return w.waiter.await()
+}
+
+// stageRunOverGatedChild binds a run to a child that is alive at the
+// bind and ends only when the proof waits for it.
+//
+// The child is a gated helper, a shell that reads one line from a pipe
+// whose write end is held here. It cannot end before the bind and
+// nothing reaps it early, so the bind never races its exit. The waiter
+// of the run owns the wait, so the child is only killed here, and its
+// gate is closed through the same guard as the waiter so the cleanup
+// never races it.
+func stageRunOverGatedChild(t *testing.T, scope StageScope, launch string, cgroup CgroupIdentity) (*StageRun, InitIdentity) {
+	t.Helper()
+	child, err := startStageGatedHelper()
+	if err != nil {
+		t.Fatalf("the child cannot be started: %v", err)
+	}
+	waiter := newStageGatedWaiter(child)
+	t.Cleanup(func() {
+		child.kill()
+		waiter.opened.Do(func() { _ = waiter.gate.Close() })
+		_, _ = waiter.waiter.await()
+	})
+	init, err := readInitIdentity(child.pid())
+	if err != nil {
+		t.Fatalf("the identity of the child cannot be read: %v", err)
+	}
+	run, err := NewStageRun(scope, launch, "nonce-"+launch, init, cgroup, waiter)
+	if err != nil {
+		t.Fatalf("the run cannot be bound: %v", err)
+	}
+	return run, init
 }
 
 // stageArmRecord returns the arming of a run over a child.

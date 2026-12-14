@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -93,7 +92,11 @@ func TestCgroupEnrollmentAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the helper cannot be started: %v", err)
 		}
-		defer helper.kill()
+		defer func() {
+			helper.kill()
+			helper.wait()
+			_, _ = waitCgroupEmpty(child.Path, time.Now().Add(5*time.Second))
+		}()
 		if _, err := cgroupEnroll(child.Path, helper.pid()); err != nil {
 			t.Fatalf("the helper cannot be enrolled: %v", err)
 		}
@@ -151,7 +154,11 @@ func TestCgroupEnrollmentAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the helper cannot be started: %v", err)
 		}
-		defer helper.kill()
+		defer func() {
+			helper.kill()
+			helper.wait()
+			_, _ = waitCgroupEmpty(leaf.Path, time.Now().Add(5*time.Second))
+		}()
 		if _, err := cgroupEnroll(leaf.Path, helper.pid()); err != nil {
 			t.Fatalf("the helper cannot be enrolled: %v", err)
 		}
@@ -174,18 +181,7 @@ func TestCgroupEnrollmentAndFallback(t *testing.T) {
 			t.Fatal("the measurement of a refused delegation succeeded")
 		}
 		scope := stageStopScope(t)
-		child := exec.Command("/bin/true")
-		if err := child.Start(); err != nil {
-			t.Fatalf("the child cannot be started: %v", err)
-		}
-		init, err := readInitIdentity(child.Process.Pid)
-		if err != nil {
-			t.Fatalf("the identity of the child cannot be read: %v", err)
-		}
-		run, err := NewStageRun(scope, "launch-fallback", "nonce-fallback", init, CgroupIdentity{}, newCommandWaiter(child))
-		if err != nil {
-			t.Fatalf("the run cannot be bound: %v", err)
-		}
+		run, _ := stageRunOverGatedChild(t, scope, "launch-fallback", CgroupIdentity{})
 		seal, err := run.ProveStopped(context.Background())
 		if err != nil {
 			t.Fatalf("the proof failed without a cgroup: %v", err)

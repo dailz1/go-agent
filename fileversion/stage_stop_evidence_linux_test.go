@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -151,18 +150,7 @@ func TestStopEvidencesWithheldSeparately(t *testing.T) {
 	launch := "launch-evidence"
 
 	t.Run("the cgroup evidence is withheld", func(t *testing.T) {
-		child := exec.Command("/bin/true")
-		if err := child.Start(); err != nil {
-			t.Fatalf("the child cannot be started: %v", err)
-		}
-		init, err := readInitIdentity(child.Process.Pid)
-		if err != nil {
-			t.Fatalf("the identity of the child cannot be read: %v", err)
-		}
-		run, err := NewStageRun(scope, launch, "nonce-"+launch, init, CgroupIdentity{}, newCommandWaiter(child))
-		if err != nil {
-			t.Fatalf("the run cannot be bound: %v", err)
-		}
+		run, _ := stageRunOverGatedChild(t, scope, launch, CgroupIdentity{})
 		seal, err := run.ProveStopped(context.Background())
 		if err != nil {
 			t.Fatalf("the proof failed without the cgroup evidence: %v", err)
