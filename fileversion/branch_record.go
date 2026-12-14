@@ -44,11 +44,13 @@ func (idx *index) planDirIntent(r record, ask *DirIntentAsk, out *DirIntentOut) 
 	if ask.NewT.ThreadID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the intent names no thread")
 	}
+	// The thread key is the pair of the store namespace and the thread
+	// identifier: the same identifier in two namespaces is two keys.
 	refs := recordRefs{
 		Nodes: compactNodes(ask.P, ask.TargetV.NodeID),
 		Reservations: []reservationRef{
 			{Class: reservationTarget, ID: ask.Destination.CanonicalPath},
-			{Class: reservationThread, ID: ask.NewT.ThreadID},
+			{Class: reservationThread, ID: threadKey(ask.NewT)},
 			{Class: reservationSeat, ID: ask.NewCopyID},
 		},
 	}
@@ -200,6 +202,32 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 	if idx.lines[ask.NewLineID].ID == 0 {
 		return recordRefs{}, nil, fmt.Errorf("line %v does not exist", ask.NewLineID)
 	}
+	// The publication lands the reserved node as the head of its own
+	// line, binds the new copy at generation one on the registration of
+	// the destination, and installs the expectation of the new thread in
+	// this one frame: a reader sees the thread exactly when the copy is
+	// public, and a line that moved past the pinned node is refused.
+	if idx.lines[ask.NewLineID].Head != ask.PinnedNode {
+		return recordRefs{}, nil, fmt.Errorf("the head of the line %v is %v, not the pinned node %v",
+			ask.NewLineID, idx.lines[ask.NewLineID].Head, ask.PinnedNode)
+	}
+	named, err := directoryIntentOf(idx, intent)
+	if err != nil {
+		return recordRefs{}, nil, err
+	}
+	if ask.Bind.CopyID != named.NewCopyID || ask.NewT != named.NewT || ask.Bind.Thread != named.NewT {
+		return recordRefs{}, nil, fmt.Errorf("the binding names another copy or thread than the intent %q reserved", intent.Op)
+	}
+	if ask.Bind.NewGeneration != 1 || ask.Bind.NewR != ask.FinalR ||
+		ask.Bind.NewV != (VersionRef{LineID: ask.NewLineID, NodeID: ask.PinnedNode}) ||
+		ask.Bind.ExpectedAfter != (Expectation{
+			CopyID: ask.Bind.CopyID, ExpectedLine: ask.NewLineID, ExpectedGeneration: 1, AnchorNode: ask.PinnedNode,
+		}) || out.Line != ask.NewLineID {
+		return recordRefs{}, nil, fmt.Errorf("the binding does not land the line, the node, the generation and the expectation of the completion")
+	}
+	if err := idx.checkDirectoryDecision(ask, intent, named); err != nil {
+		return recordRefs{}, nil, err
+	}
 	copyState, ok := idx.ext.copies[ask.Bind.CopyID]
 	if !ok {
 		return recordRefs{}, nil, fmt.Errorf("copy %q is not registered", ask.Bind.CopyID)
@@ -209,14 +237,6 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 	}
 	var finished *decisionClosure
 	if ask.Bind.DecisionFinish != nil {
-		stored, ok := idx.receipts[receiptKey{intent.Op, intent.Step}]
-		if !ok {
-			return recordRefs{}, nil, fmt.Errorf("the intent %q is not in the log", intent.Op)
-		}
-		var named DirIntentAsk
-		if err := decodeCanonicalShape(stored.ask, &named); err != nil {
-			return recordRefs{}, nil, fmt.Errorf("the intent %q is not readable: %w", intent.Op, err)
-		}
 		if named.ConflictRef == nil || named.Obligation == nil {
 			return recordRefs{}, nil, fmt.Errorf("the intent %q answers no conflict decision", intent.Op)
 		}
@@ -232,11 +252,15 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 	refs := recordRefs{
 		Nodes: compactNodes(ask.PinnedNode, ask.Bind.NewV.NodeID),
 		Reservations: []reservationRef{
-			{Class: reservationThread, ID: ask.NewT.ThreadID},
+			{Class: reservationThread, ID: threadKey(ask.NewT)},
 			{Class: reservationSeat, ID: ask.Bind.CopyID},
 		},
 	}
 	return refs, func() {
+		idx.ext.threads[threadKey(ask.NewT)] = ask.Bind.ExpectedAfter
+		if state := idx.ext.dirs[intent.Op]; state != nil {
+			state.Stage = "complete"
+		}
 		copyState.Visibility = copyVisibilityOnline
 		copyState.Registration = ask.FinalR
 		copyState.Line = out.Line
@@ -255,4 +279,59 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 		}
 		idx.addHolder(r.Op, "dir_complete", r.Seq, refs, "the new copy holds its node")
 	}, nil
+}
+
+// directoryIntentOf reads the ask of the intent a completion finishes.
+func directoryIntentOf(idx *index, intent recordInfo) (DirIntentAsk, error) {
+	var named DirIntentAsk
+	stored, ok := idx.receipts[receiptKey{intent.Op, intent.Step}]
+	if !ok {
+		return named, fmt.Errorf("the intent %q is not in the log", intent.Op)
+	}
+	if err := decodeCanonicalShape(stored.ask, &named); err != nil {
+		return named, fmt.Errorf("the intent %q is not readable: %w", intent.Op, err)
+	}
+	return named, nil
+}
+
+// checkDirectoryDecision checks the conflict decision a completion
+// finishes against the intent it answers. An intent that answers a start
+// conflict finishes exactly the decision its consent approved, and that
+// decision is still the one the conflict holds; an intent without a
+// conflict finishes none.
+func (idx *index) checkDirectoryDecision(ask *DirCompleteAsk, intent recordInfo, named DirIntentAsk) error {
+	if named.ConflictRef == nil || named.Obligation == nil {
+		if ask.Bind.DecisionFinish != nil {
+			return fmt.Errorf("the intent %q answers no conflict and the completion finishes a decision", intent.Op)
+		}
+		return nil
+	}
+	finish := ask.Bind.DecisionFinish
+	if finish == nil {
+		return fmt.Errorf("the intent %q answers a conflict and the completion finishes no decision", intent.Op)
+	}
+	conflict, err := idx.resolveRef(*named.ConflictRef)
+	if err != nil {
+		return fmt.Errorf("the conflict of the intent %q does not resolve: %w", intent.Op, err)
+	}
+	if conflict.Kind != "head_conflict" {
+		return fmt.Errorf("the conflict reference of the intent %q is a %s record", intent.Op, conflict.Kind)
+	}
+	var recorded HeadConflictAsk
+	if err := idx.receiptInto(conflict.Op, conflict.Step, &recorded, nil); err != nil {
+		return err
+	}
+	state, ok := idx.ext.conflicts[recorded.ConflictID]
+	if !ok {
+		return fmt.Errorf("the conflict %q of the intent %q is not recorded", recorded.ConflictID, intent.Op)
+	}
+	if finish.Obligation != *named.Obligation || finish.ConflictID != recorded.ConflictID ||
+		state.Obligation != *named.Obligation {
+		return fmt.Errorf("the completion finishes another duty or conflict than the one the intent %q answers", intent.Op)
+	}
+	if state.Decision == "" || state.Decision != named.Consent.DecisionID || finish.DecisionID != state.Decision {
+		return fmt.Errorf("the conflict %q holds the decision %q, the consent of the intent %q approved %q and the completion finishes %q",
+			recorded.ConflictID, state.Decision, intent.Op, named.Consent.DecisionID, finish.DecisionID)
+	}
+	return nil
 }

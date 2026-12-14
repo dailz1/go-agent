@@ -110,7 +110,15 @@ func (f *conflictFixture) approveAs(decision string) func(BranchPlan) (Consent, 
 
 // handoff returns the request that carries a recorded decision into its
 // lane once the cancelled run and its writers exited.
-func (f *conflictFixture) handoff(op OperationID, decision, choice string) ConflictHandoff {
+func (f *conflictFixture) handoff(t *testing.T, op OperationID, decision, choice string) ConflictHandoff {
+	t.Helper()
+	// The cancelled session is confirmed by the settled redirect of the
+	// duty, never by the exit record alone. This lane plans under the
+	// thread of the duty after the cancellation, and the switch facts of
+	// row 40 close a frozen thread to every switch, so the redirect of
+	// the fixture is recorded unfrozen; whether a new-directory choice
+	// plans under a frozen thread is a question for rows 40, 44 and 47.
+	settled := f.settledRedirectFrozen(t, string(op), "S", &f.exit, nil, false)
 	return ConflictHandoff{
 		Operation: op, Seat: f.seat, Owner: f.owner, Obligation: f.obligation,
 		ConflictRef: f.conflict, DecisionID: decision,
@@ -119,7 +127,7 @@ func (f *conflictFixture) handoff(op OperationID, decision, choice string) Confl
 		Rules:     Scope{MaxFileBytes: 1 << 20, MaxFiles: 256, MaxDepth: 8, MaxTotalBytes: 1 << 24},
 		SaveOp:    "op:save",
 		Selection: f.selection(op, choice),
-		ExitRef:   &f.exit, SessionTerminalRef: &f.exit,
+		ExitRef:   &f.exit, SessionTerminalRef: &settled,
 		Approve: f.approveAs(decision),
 	}
 }
@@ -238,7 +246,7 @@ func TestOpeningConflictThreeDecisionsCancelledAndQueued(t *testing.T) {
 			f.requireConflict(t, false)
 			f.requireNoChild(t, "op:lane")
 
-			result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane", decision, choice))
+			result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane", decision, choice))
 			requireOK(t, err)
 			if result.Choice != choice || result.DecisionID != decision {
 				t.Fatalf("the handoff carried %q/%q", result.Choice, result.DecisionID)
@@ -285,7 +293,7 @@ func TestOpeningConflictThreeDecisionsCancelledAndQueued(t *testing.T) {
 
 	t.Run("nothingExecutesBeforeTheDecision", func(t *testing.T) {
 		f := newConflictFixture(t, true)
-		_, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane", "decision-none", "adoptObserved"))
+		_, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane", "decision-none", "adoptObserved"))
 		requireError(t, err, ErrPendingWork)
 		f.requireNoChild(t, "op:lane")
 	})
@@ -293,7 +301,7 @@ func TestOpeningConflictThreeDecisionsCancelledAndQueued(t *testing.T) {
 	t.Run("nothingExecutesBeforeTheExit", func(t *testing.T) {
 		f := newConflictFixture(t, false)
 		f.resolve(t, "op:decide", "op:lane", "decision-adopt", "adoptObserved", "", "")
-		_, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane", "decision-adopt", "adoptObserved"))
+		_, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane", "decision-adopt", "adoptObserved"))
 		requireError(t, err, ErrPendingWork)
 		f.requireNoChild(t, "op:lane")
 	})
@@ -305,13 +313,13 @@ func TestOpeningConflictThreeDecisionsCancelledAndQueued(t *testing.T) {
 		if second.Status != ConflictRecorded {
 			t.Fatalf("the superseding decision was recorded as %q", second.Status)
 		}
-		_, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane", "decision-first", "adoptObserved"))
+		_, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane", "decision-first", "adoptObserved"))
 		requireError(t, err, ErrApprovalStale)
 		f.requireNoChild(t, "op:lane")
 		if first := f.resolve(t, "op:decide", "op:lane", "decision-first", "adoptObserved", "", ""); first.Status != ConflictSuperseded {
 			t.Fatalf("the superseded decision reported %q", first.Status)
 		}
-		result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane", "decision-second", "returnOriginal"))
+		result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane", "decision-second", "returnOriginal"))
 		requireOK(t, err)
 		if result.Switch == nil || result.Switch.Selection.Route != switchRouteHistory {
 			t.Fatalf("the superseding decision handed over %+v", result)
@@ -321,7 +329,7 @@ func TestOpeningConflictThreeDecisionsCancelledAndQueued(t *testing.T) {
 	t.Run("cancelledFinalizationIsNotBypassed", func(t *testing.T) {
 		f := newConflictFixture(t, true)
 		f.resolve(t, "op:decide", "op:lane", "decision-dir", "newDirectory", "", "")
-		req := f.handoff("op:lane", "decision-dir", "newDirectory")
+		req := f.handoff(t, "op:lane", "decision-dir", "newDirectory")
 		req.SessionTerminalRef = nil
 		_, err := f.workspace.HandoffStartConflict(t.Context(), req)
 		requireError(t, err, ErrSavePending)
@@ -352,7 +360,7 @@ func TestQueuedPromptNotReroutedToNewDirectory(t *testing.T) {
 	f := newConflictFixture(t, true)
 	before := f.snapshot(t)
 	f.resolve(t, "op:decide", "op:lane", "decision-dir", "newDirectory", "", "")
-	result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane", "decision-dir", "newDirectory"))
+	result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane", "decision-dir", "newDirectory"))
 	requireOK(t, err)
 	if after := f.snapshot(t); after != before {
 		t.Fatalf("the handoff moved the source thread %v or the copy %v", after.thread, after)
@@ -402,7 +410,7 @@ func TestCancelledRunDirectoryChoiceHandoff(t *testing.T) {
 
 	// The record breaks the cycle; the physical handoff happens and the
 	// freeze stays. The handoff continues the lane the operation started.
-	result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane", "decision-dir", "newDirectory"))
+	result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane", "decision-dir", "newDirectory"))
 	requireOK(t, err)
 	if result.SourceFinished == nil || result.SourceFinished.Step != "source_finished_directory_pending" {
 		t.Fatalf("the handoff wrote no finished-source record: %+v", result.SourceFinished)
@@ -493,12 +501,12 @@ func TestStaleDecisionAuthorizesNothing(t *testing.T) {
 	f.requireNoRecord(t, "op:other", "conflict_decision")
 
 	// Once the lane finished the decision, the conflict only reports it.
-	result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane", "decision-first", "adoptObserved"))
+	result, err := f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane", "decision-first", "adoptObserved"))
 	requireOK(t, err)
 	// A second lane over the same conflict is refused while the first one
 	// is live: its filesystem work is reconciled before anything replaces
 	// it.
-	_, err = f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane-2", "decision-first", "adoptObserved"))
+	_, err = f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane-2", "decision-first", "adoptObserved"))
 	requireError(t, err, ErrPendingWork)
 	f.requireNoChild(t, "op:lane-2")
 	f.commitConflictSwitch(t, *result.Switch, "decision-first")
@@ -507,7 +515,7 @@ func TestStaleDecisionAuthorizesNothing(t *testing.T) {
 		t.Fatalf("the completed decision reported %q", done.Status)
 	}
 	// A stale handoff names a decision the closed conflict no longer holds.
-	_, err = f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:lane-2", "decision-first", "adoptObserved"))
+	_, err = f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:lane-2", "decision-first", "adoptObserved"))
 	requireError(t, err, ErrNotFound)
 	f.requireNoChild(t, "op:lane-2")
 }
@@ -575,7 +583,7 @@ func TestPlanBranchAnswersNewDirectoryDecision(t *testing.T) {
 	// A second new-directory lane under another operation names another
 	// destination, so it is another selection than the one the decision
 	// authorized: it starts nothing.
-	_, err = f.workspace.HandoffStartConflict(t.Context(), f.handoff("op:second", "decision-dir", "newDirectory"))
+	_, err = f.workspace.HandoffStartConflict(t.Context(), f.handoff(t, "op:second", "decision-dir", "newDirectory"))
 	requireError(t, err, ErrApprovalStale)
 	f.requireNoChild(t, "op:second")
 }
@@ -658,8 +666,25 @@ func TestBranchHandoffRefusesPendingWriter(t *testing.T) {
 		Project: operationProject, Obligation: f.obligation, Copy: f.state, Owner: f.owner,
 		SourceV: intent.Plan.SourceV, DecisionRef: holderRef(t, f.store, "op:decide", "conflict_decision"),
 	}, &SourceFinishedOut{AtUTCns: 82})
+	// The confirmed session is the settled redirect of the duty: a
+	// run_exit alone is no confirmation of the cancelled session.
 	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{
 		Intent: "op:lane", Owner: f.owner, SessionTerminalRef: &f.exit,
+	})
+	requireError(t, err, ErrInvalid)
+	appendRecord(t, f.store, "op:lane-freeze", &RedirectFreezeAsk{
+		Project: operationProject, RedirectID: "rd:op:lane", Obligation: f.obligation, HostRunNo: 1,
+		Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Owner: f.owner,
+		SourceC: f.state, SourceV: f.base, SaveOp: "op:save", Stage: "W", Frozen: true,
+	}, &RedirectFreezeOut{AtUTCns: 83})
+	appendRecord(t, f.store, "op:lane-settled", &RedirectConfirmedAsk{
+		Project: operationProject, RedirectID: "rd:op:lane", Obligation: f.obligation, HostRunNo: 1,
+		Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Owner: f.owner, LastC: f.state,
+		Origin: "settlement", TerminalRef: &f.exit, Stage: "S", Frozen: true,
+	}, &RedirectConfirmedOut{AtUTCns: 84})
+	settled := holderRef(t, f.store, "op:lane-settled", "redirect_confirmed")
+	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{
+		Intent: "op:lane", Owner: f.owner, SessionTerminalRef: &settled,
 	})
 	requireOK(t, err)
 	f.requireStage(t, "op:lane", "handoff")

@@ -65,6 +65,19 @@ func dirKindCases() []kindCase {
 			}, &DirIdentityOut{AtUTCns: 50})
 		}},
 		{kind: "dir_complete", op: "op:dir-complete", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			// The new copy of the intent is installed before the completion
+			// publishes it; the completion binds it at the head of the new
+			// line on the new thread of the intent.
+			// The catalog commits on the line after the intent; the
+			// completion pins the head the line has when it lands.
+			head := f.store.idx.lines[f.second.Line].Head
+			appendRecord(t, f.store, "op:dir-copy", &CopyRegisterAsk{
+				Project: operationProject, CopyID: "copy-2", Visibility: "unpublished", ScopeHash: "scope-1",
+				Registration:      &Registration{RegistrationID: "reg-2", CanonicalPath: "/tmp/other", FsID: "fs-1", HandleType: "dir"},
+				InitialV:          VersionRef{LineID: f.second.Line, NodeID: head},
+				BaselineImage:     NodeImage{Kind: "existing", NodeID: head, Tree: nodeTreeHash(t, f.store, head)},
+				DirectoryIntentID: "op:dir-intent",
+			}, &CopyRegisterOut{AtUTCns: 50, Generation: 1, CopyCode: 2, Node: head, Line: f.second.Line})
 			return wrap(&DirCompleteAsk{
 				Project:    operationProject,
 				IntentRef:  holderRef(t, f.store, "op:dir-intent", "dir_intent"),
@@ -76,16 +89,16 @@ func dirKindCases() []kindCase {
 					ObservationTree: f.treeSecond,
 					Window:          ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1},
 				},
-				PinnedNode: f.first.ID,
+				PinnedNode: head,
 				NewLineID:  f.second.Line,
 				NewT:       ThreadRef{StoreNamespace: "ns", ThreadID: "th-2"},
 				Bind: BindPlus{
-					Reason: "relocate", CopyID: f.copyID,
+					Reason: "relocate", CopyID: "copy-2",
 					NewR:          Registration{RegistrationID: "reg-2", CanonicalPath: "/tmp/other", FsID: "fs-1", HandleType: "dir"},
-					NewGeneration: 2,
-					NewV:          VersionRef{LineID: f.second.Line, NodeID: f.first.ID},
-					Thread:        f.thread(),
-					ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 2, AnchorNode: f.first.ID},
+					NewGeneration: 1,
+					NewV:          VersionRef{LineID: f.second.Line, NodeID: head},
+					Thread:        ThreadRef{StoreNamespace: "ns", ThreadID: "th-2"},
+					ExpectedAfter: Expectation{CopyID: "copy-2", ExpectedLine: f.second.Line, ExpectedGeneration: 1, AnchorNode: head},
 				},
 				ProgramState: "clean",
 			}, &DirCompleteOut{AtUTCns: 51, CopyCode: 2, Line: f.second.Line})

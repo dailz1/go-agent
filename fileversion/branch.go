@@ -31,6 +31,7 @@ package fileversion
 // ever deleted on the way.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -69,6 +70,36 @@ const branchProgramStateUnloaded = "unloaded"
 // branchesDirName is the default directory the new copies live in: a
 // sibling of the workspace.
 const branchesDirName = ".branches"
+
+// The stages at which the second phase can be cut. The tests stop the
+// phase at one of them and resume it the way a crash and a reopen would.
+const (
+	// branchCutBeforePrepare is right before the transaction that records
+	// the preparation, outside the project lock.
+	branchCutBeforePrepare = "beforePrepare"
+	// branchCutPlace is after every container is confirmed and the root
+	// registered, before any file.
+	branchCutPlace = "place"
+	// branchCutCopy is after the unpublished copy is installed.
+	branchCutCopy = "copy"
+	// branchCutWrites is after the rows are written and inventoried.
+	branchCutWrites = "writes"
+	// branchCutBeforeComplete is right before the completion record.
+	branchCutBeforeComplete = "beforeComplete"
+)
+
+// branchCut is the power-cut seam of the second phase: the tests stop
+// the phase at a named stage and resume it afterwards. It is nil outside
+// the tests.
+var branchCut func(stage string) error
+
+// cutBranch stops the phase at a stage when a cut is armed there.
+func cutBranch(stage string) error {
+	if branchCut == nil {
+		return nil
+	}
+	return branchCut(stage)
+}
 
 // BranchRequest is one request to plan a directory branch.
 //
@@ -698,9 +729,14 @@ func checkBranchApproval(plan BranchPlan, consent Consent) error {
 // the target place, and pins the saved source and the exact target. All
 // of that is private: nothing is registered physically, no directory is
 // created and the source generation does not move. The new copy
-// identifier and the thread key must be free, and the destination must
-// still be absent. A retry answers with the intent the operation
-// committed before any of that is looked at again.
+// identifier and the thread key, named by its namespace pair, must be
+// free, and the destination must still be absent.
+//
+// The intent of an operation is immutable. A retry is compared with the
+// record the operation committed, ask for ask: a retry that names
+// another destination, copy, thread, line, consent or seal is a
+// mismatch, and an identical retry answers with the receipt and the plan
+// that receipt names, never with the plan the caller rebuilt.
 func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, consent Consent) (BranchIntent, error) {
 	op := plan.Operation
 	if !op.Valid() {
@@ -709,9 +745,57 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 	if plan.Destination.CanonicalPath == "" || len(plan.Destination.MissingComponents) == 0 {
 		return BranchIntent{}, fmt.Errorf("fileversion: the branch names no destination: %w", ErrInvalid)
 	}
+	obligation := plan.Obligation
+	ask := &DirIntentAsk{
+		Project:      w.project,
+		SourceRef:    plan.RequestRef,
+		Registration: plan.Registration,
+		Copy:         plan.Copy,
+		P:            plan.Source,
+		TargetV:      plan.TargetV,
+		TargetScope:  plan.Scope.Rules,
+		Seal:         plan.Seal,
+		Consent:      consent,
+		Destination:  plan.Destination,
+		NewCopyID:    plan.NewCopyID,
+		NewT:         plan.NewT,
+		NewLineName:  plan.LineName,
+		Obligation:   &obligation,
+		ConflictRef:  plan.ConflictRef,
+	}
+	askBytes, err := encodeCanonical(ask)
+	if err != nil {
+		return BranchIntent{}, fmt.Errorf("fileversion: encode the intent of the branch: %w", err)
+	}
 	var intent BranchIntent
-	err := w.withProject(ctx, func(idx *index) error {
-		if _, done := idx.ext.records[recordKey(string(op), "dir_intent")]; done {
+	err = w.withProject(ctx, func(idx *index) error {
+		if stored, done := idx.receipts[receiptKey{string(op), "dir_intent"}]; done {
+			if !bytes.Equal(stored.ask, askBytes) {
+				return fmt.Errorf("fileversion: the branch %q was already registered for another directory ask: %w",
+					op, ErrOperationMismatch)
+			}
+			var out DirIntentOut
+			if err := decodeCanonicalShape(stored.out, &out); err != nil {
+				return err
+			}
+			var named DirIntentAsk
+			if err := decodeCanonicalShape(stored.ask, &named); err != nil {
+				return err
+			}
+			// The receipt is the answer: the plan it names is the plan
+			// of record, whatever the caller rebuilt.
+			plan.Destination = named.Destination
+			plan.NewCopyID = named.NewCopyID
+			plan.NewT = named.NewT
+			plan.LineName = named.NewLineName
+			plan.NewCopy = CopyState{CopyID: named.NewCopyID, Generation: 1}
+			intent = BranchIntent{
+				IntentID:  out.IntentID,
+				IntentRef: foldedRef(idx, string(op), "dir_intent"),
+				Status:    BranchRegistered,
+				Plan:      plan,
+				CopyCode:  out.CopyCode,
+			}
 			return nil
 		}
 		if _, exists := idx.ext.copies[plan.NewCopyID]; exists {
@@ -724,8 +808,9 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 			return fmt.Errorf("fileversion: the thread %q/%q is already bound: %w",
 				plan.NewT.StoreNamespace, plan.NewT.ThreadID, ErrLineNameTaken)
 		}
-		if _, reserved := idx.ext.resPins[reservationThread+"/"+plan.NewT.ThreadID]; reserved {
-			return fmt.Errorf("fileversion: the thread %q is reserved by another intent: %w", plan.NewT.ThreadID, ErrLineNameTaken)
+		if _, reserved := idx.ext.resPins[reservationThread+"/"+threadKey(plan.NewT)]; reserved {
+			return fmt.Errorf("fileversion: the thread %q/%q is reserved by another intent: %w",
+				plan.NewT.StoreNamespace, plan.NewT.ThreadID, ErrLineNameTaken)
 		}
 		if _, err := os.Lstat(plan.Destination.CanonicalPath); err == nil {
 			return fmt.Errorf("fileversion: the destination %s already exists: %w",
@@ -742,24 +827,6 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 		}
 		if _, err := w.appendSwitchRecord(switchPlanOp(op), partAsk, partOut, nil); err != nil {
 			return err
-		}
-		obligation := plan.Obligation
-		ask := &DirIntentAsk{
-			Project:      w.project,
-			SourceRef:    plan.RequestRef,
-			Registration: plan.Registration,
-			Copy:         plan.Copy,
-			P:            plan.Source,
-			TargetV:      plan.TargetV,
-			TargetScope:  plan.Scope.Rules,
-			Seal:         plan.Seal,
-			Consent:      consent,
-			Destination:  plan.Destination,
-			NewCopyID:    plan.NewCopyID,
-			NewT:         plan.NewT,
-			NewLineName:  plan.LineName,
-			Obligation:   &obligation,
-			ConflictRef:  plan.ConflictRef,
 		}
 		out := &DirIntentOut{
 			AtUTCns: timeNow().UnixNano(), NewCopyCodes: []uint64{code},
@@ -785,39 +852,7 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 	if err != nil {
 		return BranchIntent{}, err
 	}
-	if intent.IntentID == "" {
-		// The intent of a retry is already in the log.
-		return w.lookupBranchIntent(ctx, op, plan)
-	}
 	return intent, nil
-}
-
-// lookupBranchIntent returns the intent an operation already committed.
-func (w *Workspace) lookupBranchIntent(ctx context.Context, op OperationID, plan BranchPlan) (BranchIntent, error) {
-	var intent BranchIntent
-	err := w.store.withReadIndex(ctx, func(idx *index) error {
-		info, ok := idx.ext.records[recordKey(string(op), "dir_intent")]
-		if !ok {
-			return fmt.Errorf("fileversion: the branch %q has no intent: %w", op, ErrNotFound)
-		}
-		stored, ok := idx.receipts[receiptKey{string(op), "dir_intent"}]
-		if !ok {
-			return fmt.Errorf("fileversion: the intent of %q is not in the log: %w", op, ErrNotFound)
-		}
-		var out DirIntentOut
-		if err := decodeCanonicalShape(stored.out, &out); err != nil {
-			return err
-		}
-		intent = BranchIntent{
-			IntentID:  out.IntentID,
-			IntentRef: RecordRef{Seq: info.Seq, Op: string(op), Step: "dir_intent"},
-			Status:    BranchRegistered,
-			Plan:      plan,
-			CopyCode:  out.CopyCode,
-		}
-		return nil
-	})
-	return intent, err
 }
 
 // BranchHandoff is the request to hand a registered branch over to the
@@ -946,15 +981,18 @@ func (w *Workspace) HandoffBranch(ctx context.Context, req BranchHandoff) (Recor
 // checkBranchSourceFinished checks that the source of a branch has no
 // work left.
 //
-// A duty that never established a run has nothing to wait for. A duty
-// that established one must have exited it and must hold no credential a
-// writer of its copy still pending. An ordinary branch then needs the
-// end save of the duty: the savepoint that finished it, named by the
+// The writers come first and know nothing of the run: a program of the
+// copy that still holds a redeemed credential may change the tree,
+// whether or not a run of the duty was ever established. A duty that
+// never established a run then has nothing else to wait for. A duty
+// that established one must have exited it. An ordinary branch needs
+// the end save of the duty: the savepoint that finished it, named by the
 // handoff. A branch that answers a start conflict needs the record that
 // says the files of the source are finished while the directory decision
-// waits, and the confirmation of the cancelled session; the logical
-// freeze of the duty stays until the directory completes or the decision
-// is revoked.
+// waits, and the confirmation that the cancelled session settled: the
+// redirect of the duty in its settled stage with a terminal proof. The
+// logical freeze of the duty stays until the directory completes or the
+// decision is revoked.
 func checkBranchSourceFinished(idx *index, ask *DirIntentAsk, req BranchHandoff) error {
 	for name, ref := range map[string]*RecordRef{
 		"exit": req.ExitRef, "stop": req.StopRef, "opening": req.OpeningRef, "end save": req.EndSaveRef,
@@ -972,9 +1010,13 @@ func checkBranchSourceFinished(idx *index, ask *DirIntentAsk, req BranchHandoff)
 				name, info.Kind, want, ErrInvalid)
 		}
 	}
-	if req.SessionTerminalRef != nil {
-		if _, err := idx.resolveRef(*req.SessionTerminalRef); err != nil {
-			return fmt.Errorf("fileversion: the session confirmation of the handoff does not resolve: %w", err)
+	for _, program := range idx.ext.programs {
+		if program.Copy.CopyID != ask.Copy.CopyID {
+			continue
+		}
+		if credential, pending := idx.pendingProgramWriter(program.InstanceID); pending {
+			return fmt.Errorf("fileversion: the program %q still holds the credential %q: %w",
+				program.InstanceID, credential, ErrStopPending)
 		}
 	}
 	if ask.Obligation == nil {
@@ -991,30 +1033,54 @@ func checkBranchSourceFinished(idx *index, ask *DirIntentAsk, req BranchHandoff)
 	if !duty.Exited {
 		return fmt.Errorf("fileversion: the run of the duty %q has not exited: %w", *ask.Obligation, ErrPendingWork)
 	}
-	for _, program := range idx.ext.programs {
-		if program.Copy.CopyID != duty.Copy.CopyID {
-			continue
-		}
-		if credential, pending := idx.pendingProgramWriter(program.InstanceID); pending {
-			return fmt.Errorf("fileversion: the program %q still holds the credential %q: %w",
-				program.InstanceID, credential, ErrStopPending)
-		}
-	}
 	if ask.ConflictRef != nil {
 		if !duty.SourceDone && !duty.Finished {
 			return fmt.Errorf("fileversion: the source of the duty %q is not finished: %w", *ask.Obligation, ErrSavePending)
 		}
-		if req.SessionTerminalRef == nil {
-			return fmt.Errorf("fileversion: the cancelled run of the duty %q has no session confirmation: %w",
-				*ask.Obligation, ErrSavePending)
-		}
-		return nil
+		return checkBranchSessionConfirmation(idx, ask, req)
 	}
 	if !duty.Finished {
 		return fmt.Errorf("fileversion: the end save of the duty %q is not complete: %w", *ask.Obligation, ErrSavePending)
 	}
 	if req.EndSaveRef == nil {
 		return fmt.Errorf("fileversion: the handoff names no end save of the duty %q: %w", *ask.Obligation, ErrInvalid)
+	}
+	return nil
+}
+
+// checkBranchSessionConfirmation checks that the cancelled session of the
+// duty settled: the confirmation is the redirect_confirmed record of the
+// duty's redirect in a settled stage, and it carries a terminal proof of
+// the session or a proof that no run started. Any other record named in
+// its place proves nothing.
+func checkBranchSessionConfirmation(idx *index, ask *DirIntentAsk, req BranchHandoff) error {
+	if req.SessionTerminalRef == nil {
+		return fmt.Errorf("fileversion: the cancelled run of the duty %q has no session confirmation: %w",
+			*ask.Obligation, ErrSavePending)
+	}
+	info, err := idx.resolveRef(*req.SessionTerminalRef)
+	if err != nil {
+		return fmt.Errorf("fileversion: the session confirmation of the handoff does not resolve: %w", err)
+	}
+	if info.Kind != "redirect_confirmed" {
+		return fmt.Errorf("fileversion: the session confirmation of the handoff is a %s record, not a redirect_confirmed: %w",
+			info.Kind, ErrInvalid)
+	}
+	var confirmed RedirectConfirmedAsk
+	if err := idx.receiptInto(info.Op, info.Step, &confirmed, nil); err != nil {
+		return err
+	}
+	if confirmed.Obligation != *ask.Obligation {
+		return fmt.Errorf("fileversion: the session confirmation belongs to the duty %q, not %q: %w",
+			confirmed.Obligation, *ask.Obligation, ErrInvalid)
+	}
+	if confirmed.Stage != "S" && confirmed.Stage != "D" {
+		return fmt.Errorf("fileversion: the redirect of the duty %q is in the stage %q, not settled: %w",
+			*ask.Obligation, confirmed.Stage, ErrSavePending)
+	}
+	if confirmed.TerminalRef == nil && confirmed.NoStartProof == nil {
+		return fmt.Errorf("fileversion: the redirect of the duty %q confirms no terminal state: %w",
+			*ask.Obligation, ErrSavePending)
 	}
 	return nil
 }
@@ -1101,6 +1167,11 @@ func (w *Workspace) MaterializeBranch(ctx context.Context, req BranchMaterialize
 	if req.Capacity == nil {
 		return BranchOutcome{}, fmt.Errorf("fileversion: the branch reserves no capacity: %w", ErrReserveUnavailable)
 	}
+	// The phase starts with no lock: a handle that holds a copy lock or
+	// the project lock is refused the registry lock instead of waiting.
+	if w.holdsInnerLock() {
+		return BranchOutcome{}, lockOrderError("the root registry lock")
+	}
 	hint, err := w.branchHint(ctx, req.Intent)
 	if err != nil {
 		return BranchOutcome{}, err
@@ -1142,7 +1213,13 @@ func (w *Workspace) MaterializeBranch(ctx context.Context, req BranchMaterialize
 		return BranchOutcome{}, err
 	}
 	defer func() { _ = place.root.Close() }()
+	if err := cutBranch(branchCutPlace); err != nil {
+		return BranchOutcome{}, err
+	}
 	if err := w.registerBranchCopy(ctx, prepared, place); err != nil {
+		return BranchOutcome{}, err
+	}
+	if err := cutBranch(branchCutCopy); err != nil {
 		return BranchOutcome{}, err
 	}
 	writes, err := w.materializeBranch(ctx, prepared, place, req.Limits)
@@ -1152,7 +1229,23 @@ func (w *Workspace) MaterializeBranch(ctx context.Context, req BranchMaterialize
 	if err := inventoryBranch(prepared, place, writes); err != nil {
 		return BranchOutcome{}, err
 	}
+	if err := cutBranch(branchCutWrites); err != nil {
+		return BranchOutcome{}, err
+	}
+	if err := cutBranch(branchCutBeforeComplete); err != nil {
+		return BranchOutcome{}, err
+	}
 	return w.completeBranch(ctx, prepared, place, writes)
+}
+
+// holdsInnerLock reports whether the handle holds a lock the registry
+// lock is outer to. The hint below reads the ledger under the project
+// lock, so a handle that already holds one must be refused before that
+// read instead of waiting for its own lock.
+func (w *Workspace) holdsInnerLock() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.held.registry || len(w.held.copies) > 0 || w.held.project
 }
 
 // branchHint reads the two copies of an intent before any lock is taken.
@@ -1174,6 +1267,10 @@ func (w *Workspace) branchHint(ctx context.Context, intent OperationID) (branchH
 }
 
 // branchCompletion returns the completion an operation already committed.
+//
+// The receipt is the whole answer: the writes the materialization
+// verified and the components it confirmed are read back from the log,
+// so a retry reports the original publication and not an empty one.
 func (w *Workspace) branchCompletion(ctx context.Context, intent OperationID) (BranchOutcome, bool, error) {
 	var outcome BranchOutcome
 	done := false
@@ -1208,6 +1305,24 @@ func (w *Workspace) branchCompletion(ctx context.Context, intent OperationID) (B
 			Thread:       ask.NewT,
 			Registration: ask.FinalR,
 			Destination:  ask.FinalR.CanonicalPath,
+		}
+		identityOp := OperationID(string(intent) + ":identity")
+		for ordinal := uint64(1); ; ordinal++ {
+			receipt, ok := receiptOf(idx, identityOp, ordinal)
+			if !ok {
+				break
+			}
+			outcome.Writes = append(outcome.Writes, receiptFromAsk(receipt))
+		}
+		for position := uint64(0); ; position++ {
+			component := string(ChildOperationID(intent, "component", position))
+			if _, ok := idx.ext.records[recordKey(component, "dir_identity")]; !ok {
+				break
+			}
+			outcome.Components++
+		}
+		if _, ok := idx.ext.records[recordKey(string(identityOp), "dir_identity")]; ok {
+			outcome.Components++
 		}
 		done = true
 		return nil
@@ -1297,19 +1412,17 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 		for _, held := range []string{
 			reservationSeat + "/" + ask.NewCopyID,
 			reservationTarget + "/" + ask.Destination.CanonicalPath,
-			reservationThread + "/" + ask.NewT.ThreadID,
+			reservationThread + "/" + threadKey(ask.NewT),
 		} {
 			if !idx.ext.resPins[held][string(op)] {
 				return fmt.Errorf("fileversion: the intent %q no longer holds its reservation %s: %w", op, held, ErrInvalid)
 			}
 		}
-		// The thread key is fresh, or the binding of an interrupted
-		// attempt of this very operation installed it.
+		// The thread key is fresh: nothing before the completion binds
+		// it, so a bound key belongs to somebody else.
 		if _, bound := idx.ext.threads[threadKey(ask.NewT)]; bound {
-			if _, ours := idx.ext.records[recordKey(string(op)+":bind", "bind")]; !ours {
-				return fmt.Errorf("fileversion: the thread %q/%q is already bound: %w",
-					ask.NewT.StoreNamespace, ask.NewT.ThreadID, ErrLineNameTaken)
-			}
+			return fmt.Errorf("fileversion: the thread %q/%q is already bound: %w",
+				ask.NewT.StoreNamespace, ask.NewT.ThreadID, ErrLineNameTaken)
 		}
 		if _, exists := idx.ext.copies[ask.NewCopyID]; exists {
 			if _, ours := idx.ext.records[recordKey(string(op)+":copy", "copy_register")]; !ours {
@@ -1336,6 +1449,12 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 		if prepared.node == 0 {
 			return fmt.Errorf("fileversion: the line %v of the intent %q holds no node at the target %v: %w",
 				out.Line, op, ask.TargetV.NodeID, ErrNotFound)
+		}
+		// The new line is the copy's own and nobody writes on it before
+		// the publication: its head is still the node the intent pinned.
+		if lineInfo.Head != prepared.node {
+			return fmt.Errorf("fileversion: the head of the line %v moved to %v, the intent pinned %v: %w",
+				out.Line, lineInfo.Head, prepared.node, ErrLineAdvanced)
 		}
 		prepared.line = out.Line
 		prepared.code = out.CopyCode
@@ -1378,9 +1497,19 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 	if err := w.checkBranchPlace(ctx, op, prepared.intent.Destination); err != nil {
 		return branchPreparation{}, err
 	}
+	if err := cutBranch(branchCutBeforePrepare); err != nil {
+		return branchPreparation{}, err
+	}
 	prepareOp := OperationID(string(op) + ":prepare")
 	var prepare RecordRef
 	err = w.withProject(ctx, func(idx *index) error {
+		// The cancellation races this record in the ledger: both append
+		// under the project lock, so whichever lands first decides. A
+		// cancellation already in the log stops the preparation here, in
+		// the transaction that would record it, and never after it.
+		if _, cancelled := idx.ext.records[recordKey(string(op)+":cancel", "operation_cancel")]; cancelled {
+			return fmt.Errorf("fileversion: the branch %q was cancelled: %w", op, ErrBranchCancelled)
+		}
 		ask := &DirPrepareAsk{
 			Project:        w.project,
 			IntentRef:      prepared.intentRef,
@@ -1629,11 +1758,27 @@ func (w *Workspace) checkBranchPlace(ctx context.Context, op OperationID, dest D
 	if err != nil {
 		return err
 	}
+	// A registration this very operation confirmed is the destination
+	// itself resumed, not an obstacle; every other registration has to
+	// be clear of the destination by path and by physical ancestry: a
+	// registered root that was renamed away from its recorded path still
+	// holds its directories, and a destination under one of them overlaps
+	// it whatever the paths say.
+	own, err := w.confirmedRootHandle(ctx, op, dest)
+	if err != nil {
+		return err
+	}
 	for _, root := range file.Roots {
+		if own != "" && root.Registration.PersistentRootHandle == own {
+			continue
+		}
 		if overlapsPath(dest.CanonicalPath, root.Registration.CanonicalPath) {
 			return fmt.Errorf("fileversion: the destination %s overlaps the registered root %s: %w",
 				dest.CanonicalPath, root.Registration.CanonicalPath, ErrRootOverlap)
 		}
+	}
+	if err := physicalAncestryOverlap(dest, file.Roots, own); err != nil {
+		return err
 	}
 	for i := range dest.MissingComponents {
 		component := filepath.Join(dest.ExistingAncestorPath, filepath.Join(dest.MissingComponents[:i+1]...))
@@ -1658,6 +1803,63 @@ func (w *Workspace) checkBranchPlace(ctx context.Context, op OperationID, dest D
 		}
 	}
 	return nil
+}
+
+// confirmedRootHandle returns the physical identity of the destination
+// root that an earlier attempt of the operation confirmed, or nothing.
+func (w *Workspace) confirmedRootHandle(ctx context.Context, op OperationID, dest Destination) (string, error) {
+	var handle string
+	err := w.store.withReadIndex(ctx, func(idx *index) error {
+		stored, ok := idx.receipts[receiptKey{string(op) + ":identity", "dir_identity"}]
+		if !ok {
+			return nil
+		}
+		var ask DirIdentityAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			return err
+		}
+		if ask.CanonicalPath == dest.CanonicalPath {
+			handle = ask.PersistentHandle
+		}
+		return nil
+	})
+	return handle, err
+}
+
+// physicalAncestryOverlap refuses a destination whose existing ancestor
+// is, or lies under, a registered root. Every directory from the
+// ancestor up to the filesystem root is compared by its device and
+// inode numbers with the handle of every registration; the recorded
+// path of a registration is not consulted, so a root renamed after its
+// registration is caught by what it is and not by where the registry
+// says it is.
+func physicalAncestryOverlap(dest Destination, roots []RegisteredRoot, own string) error {
+	registered := map[string]string{}
+	for _, root := range roots {
+		if own != "" && root.Registration.PersistentRootHandle == own {
+			continue
+		}
+		registered[root.Registration.PersistentRootHandle] = root.Registration.CanonicalPath
+	}
+	if len(registered) == 0 {
+		return nil
+	}
+	current := dest.ExistingAncestorPath
+	for {
+		_, identity, _, err := resolveRootPath(current)
+		if err != nil {
+			return fmt.Errorf("fileversion: resolve the ancestor %s of the destination: %w", current, err)
+		}
+		if path, hit := registered[identity.handle()]; hit {
+			return fmt.Errorf("fileversion: the ancestor %s of the destination is the registered root %s: %w",
+				current, path, ErrRootOverlap)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return nil
+		}
+		current = parent
+	}
 }
 
 // componentConfirmed reports whether an earlier attempt of the operation
@@ -2006,9 +2208,37 @@ func (w *Workspace) materializeBranch(ctx context.Context, prepared branchPrepar
 		PlanOrScopeDigest: prepared.intent.Seal.Digest,
 	}
 	identityOp := OperationID(string(op) + ":identity")
+	// An interrupted attempt of this operation may have installed some
+	// of its rows: a verified receipt answers for its row again, an
+	// intent without a receipt is an unproved write that parks the
+	// branch, and nothing is adopted by the bytes that happen to be
+	// there.
+	done := map[uint64]WriteReceipt{}
+	err := w.withProject(ctx, func(idx *index) error {
+		for i := range prepared.rows {
+			ordinal := uint64(i + 1)
+			receipt, verified := receiptOf(idx, identityOp, ordinal)
+			if !verified {
+				if _, started := intentAsk(idx, identityOp, ordinal); started {
+					return fmt.Errorf("fileversion: the write %d of the branch %q started and has no receipt: %w",
+						ordinal, op, ErrRecoveryRequired)
+				}
+				continue
+			}
+			done[ordinal] = receiptFromAsk(receipt)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 	var receipts []WriteReceipt
 	for i, row := range prepared.rows {
 		ordinal := uint64(i + 1)
+		if receipt, verified := done[ordinal]; verified {
+			receipts = append(receipts, receipt)
+			continue
+		}
 		read, err := dest.ReadForUpdate(ctx, seat, UpdateRequest{Path: row.path, Copy: grant.SourceC})
 		if err != nil {
 			return receipts, err
@@ -2046,14 +2276,18 @@ func (w *Workspace) materializeBranch(ctx context.Context, prepared branchPrepar
 }
 
 // inventoryBranch walks every entry of the destination, hidden names
-// included, and allows only what the branch itself put there.
+// included, and allows only what the branch itself put there, and
+// requires everything the branch owed.
 //
-// The control entry is the marker of the root. An approved directory is
-// a parent row. A proven plan entry is a file row whose verified receipt
+// The one control entry is the marker of the root, and it has to carry
+// the identity the registration minted: a regular file of that name
+// with other bytes is somebody else's entry. An approved directory is a
+// parent row. A proven plan entry is a file row whose verified receipt
 // names the inode that is there now and whose bytes hash to the object
 // the row wanted: the same bytes under another inode say nothing about
-// who created them. Any other entry parks the whole branch, and nothing
-// is cleaned on the way out.
+// who created them. Every planned file and every approved directory has
+// to be there. Any other entry, a missing one or a foreign marker parks
+// the whole branch, and nothing is cleaned on the way out.
 func inventoryBranch(prepared branchPreparation, place branchPlace, writes []WriteReceipt) error {
 	parents := map[string]bool{}
 	files := map[string]*PlanRow{}
@@ -2071,6 +2305,8 @@ func inventoryBranch(prepared branchPreparation, place branchPlace, writes []Wri
 			byPath[receipt.Path] = receipt
 		}
 	}
+	seenFiles := map[string]bool{}
+	seenDirs := map[string]bool{}
 	pathOf := func(rel string) string { return filepath.Join(place.registration.CanonicalPath, rel) }
 	err := filepath.WalkDir(place.registration.CanonicalPath, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -2080,13 +2316,24 @@ func inventoryBranch(prepared branchPreparation, place branchPlace, writes []Wri
 		if err != nil || rel == "." {
 			return err
 		}
-		if rel == rootMarkerName && entry.Type().IsRegular() {
+		if rel == rootMarkerName {
+			if !entry.Type().IsRegular() {
+				return fmt.Errorf("fileversion: the marker of the destination is not a regular file: %w", ErrWriteConflict)
+			}
+			data, err := os.ReadFile(name)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(string(data)) != place.registration.MarkerID {
+				return fmt.Errorf("fileversion: the marker of the destination is not the one the registration minted: %w", ErrWriteConflict)
+			}
 			return nil
 		}
 		if entry.IsDir() {
 			if !parents[rel] {
 				return fmt.Errorf("fileversion: the destination holds the unknown directory %q: %w", rel, ErrWriteConflict)
 			}
+			seenDirs[rel] = true
 			return nil
 		}
 		row, ok := files[rel]
@@ -2112,44 +2359,42 @@ func inventoryBranch(prepared branchPreparation, place branchPlace, writes []Wri
 		if contentIDOf(data) != *row.DesiredF.Blob {
 			return fmt.Errorf("fileversion: the file %q of the destination holds other bytes than the plan: %w", rel, ErrWriteConflict)
 		}
+		seenFiles[rel] = true
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	for name := range files {
+		if !seenFiles[name] {
+			return fmt.Errorf("fileversion: the planned file %q is missing from the destination: %w", name, ErrRecoveryRequired)
+		}
+	}
+	for name := range parents {
+		if !seenDirs[name] {
+			return fmt.Errorf("fileversion: the approved directory %q is missing from the destination: %w", name, ErrRecoveryRequired)
+		}
+	}
+	return nil
 }
 
-// completeBranch installs the thread binding and publishes the new copy.
+// completeBranch publishes the new copy, its line and its thread in one
+// completion record.
 //
-// The binding record gives the new copy its registration, its line and
-// its node at generation one, and installs the expectation of the new
-// thread. The completion record then makes the line point at the pinned
-// node, turns the copy public, ends the intent and releases the pins it
-// held. Both records are keyed by their operations, so a retry of a
-// publication that crashed between them answers with the same records
-// and installs nothing twice. The source copy and its session are not
-// touched.
+// The record gives the new copy its registration, its line and the
+// pinned node at generation one, installs the expectation of the new
+// thread, turns the copy public, ends the intent and releases the pins
+// it held, all in one frame: a reader of the ledger sees the new thread
+// exactly when it sees the public copy, never before. The record is
+// keyed by its operation, so a retry of a publication that crashed
+// before it answers with the same record and installs nothing twice.
+// The source copy and its session are not touched.
 func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparation, place branchPlace,
 	writes []WriteReceipt) (BranchOutcome, error) {
 	op := OperationID(prepared.intentRef.Op)
 	copyState := CopyState{CopyID: prepared.newCopy.CopyID, RegistrationID: place.registration.RegistrationID, Generation: 1}
 	version := VersionRef{LineID: prepared.line, NodeID: prepared.node}
 	expected := Expectation{CopyID: copyState.CopyID, ExpectedLine: prepared.line, ExpectedGeneration: 1, AnchorNode: prepared.node}
-	bindOp := OperationID(string(op) + ":bind")
-	err := w.withProject(ctx, func(idx *index) error {
-		ask := &BindAsk{
-			Project: w.project,
-			Effect: BindEffect{
-				Reason: "branch", CopyID: copyState.CopyID, NewR: place.registration, NewGeneration: 1,
-				NewV: version, Thread: prepared.intent.NewT, ExpectedAfter: expected,
-				DirectoryIntentID: string(op),
-			},
-		}
-		out := &BindOut{AtUTCns: timeNow().UnixNano(), Generation: 1}
-		_, err := w.appendSwitchRecord(bindOp, ask, out, nil)
-		return err
-	})
-	if err != nil {
-		return BranchOutcome{}, err
-	}
 	control := make([]string, 0, len(place.components))
 	for _, component := range place.components {
 		control = append(control, fmt.Sprintf("%d %s %s", component.index, component.path, component.handle))
@@ -2166,6 +2411,8 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 		ResidentAfter: branchProgramStateUnloaded,
 	}
 	if prepared.intent.ConflictRef != nil && prepared.intent.Obligation != nil {
+		// The transaction that records the completion names the decision
+		// the intent answers.
 		bind.DecisionFinish = &DecisionFinish{Obligation: *prepared.intent.Obligation}
 	}
 	completeOp := OperationID(string(op) + ":complete")
@@ -2182,7 +2429,7 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 		Components:   len(place.components),
 		Writes:       writes,
 	}
-	err = w.withProject(ctx, func(idx *index) error {
+	err := w.withProject(ctx, func(idx *index) error {
 		if bind.DecisionFinish != nil {
 			// The directory decision completes with the directory: the
 			// conflict and the decision the intent answered are named.
@@ -2353,13 +2600,22 @@ func (w *Workspace) seatLive(seat *Seat) bool {
 	if !live {
 		return false
 	}
-	_, active := activeSeats.Load(seatKey{repo: w.store.info.id, copyID: seat.copyID})
-	return active
+	// The acquisition is the authority: the token of this seat has to be
+	// the token the process holds for its copy. A release retired it, and
+	// a reader that seated the same copy afterwards holds another token,
+	// whatever the copy lock says.
+	key := seatKey{repo: w.store.info.id, copyID: seat.copyID}
+	current, ok := activeSeats.Load(key)
+	held, same := current.(*seatToken)
+	return ok && same && seat.token != nil && held.serial == seat.token.serial
 }
 
 // cancelBranchSuccessor cancels a branch under every lock of the second
 // phase after proving that no component was created.
 func (w *Workspace) cancelBranchSuccessor(ctx context.Context, req BranchCancel) (RecordRef, error) {
+	if w.holdsInnerLock() {
+		return RecordRef{}, lockOrderError("the root registry lock")
+	}
 	hint, err := w.branchHint(ctx, req.Intent)
 	if err != nil {
 		return RecordRef{}, err

@@ -11,12 +11,15 @@ package fileversion
 // second publication of one operation.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // branchFixture is a switch fixture seen as the source of a branch.
@@ -132,6 +135,99 @@ func (f *branchFixture) recordPreparation(t *testing.T, op string) {
 	}, &DirPrepareOut{AtUTCns: 80})
 }
 
+// settledRedirect appends the freeze of a redirect of the fixture's duty
+// and its confirmation in the given stage, with the terminal proof or the
+// no-start proof the caller names. A frozen freeze keeps the thread of the
+// duty closed to switches (switch.go); a lane that plans under the same
+// thread after the cancellation records the redirect unfrozen.
+func (f *branchFixture) settledRedirect(t *testing.T, op, stage string, terminal, noStart *RecordRef) RecordRef {
+	t.Helper()
+	return f.settledRedirectFrozen(t, op, stage, terminal, noStart, true)
+}
+
+// settledRedirectFrozen is settledRedirect with the freeze flag of the
+// redirect given by the caller.
+func (f *branchFixture) settledRedirectFrozen(t *testing.T, op, stage string, terminal, noStart *RecordRef, frozen bool) RecordRef {
+	t.Helper()
+	// One redirect per operation answers every handoff of that operation.
+	if settled, ok := f.workspace.recordRef(t.Context(), op+":confirmed", "redirect_confirmed"); ok {
+		return settled
+	}
+	appendRecord(t, f.store, op+":freeze", &RedirectFreezeAsk{
+		Project: operationProject, RedirectID: "rd:" + op, Obligation: f.obligation, HostRunNo: 1,
+		Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Owner: f.owner,
+		SourceC: f.state, SourceV: f.base, SaveOp: "op:save", Stage: "W", Frozen: frozen,
+	}, &RedirectFreezeOut{AtUTCns: 70})
+	appendRecord(t, f.store, op+":confirmed", &RedirectConfirmedAsk{
+		Project: operationProject, RedirectID: "rd:" + op, Obligation: f.obligation, HostRunNo: 1,
+		Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Owner: f.owner, LastC: f.state,
+		Origin: "settlement", TerminalRef: terminal, NoStartProof: noStart, Stage: stage, Frozen: frozen,
+	}, &RedirectConfirmedOut{AtUTCns: 71})
+	return holderRef(t, f.store, op+":confirmed", "redirect_confirmed")
+}
+
+// pendingWriter attaches a program of the source copy whose save
+// attempt redeemed its credential and neither retired nor verified it.
+// The stage reservation of the attempt is owned by the operation named.
+func (f *branchFixture) pendingWriter(t *testing.T, owner OperationID) {
+	t.Helper()
+	program := Program{InstanceID: "prog-writer", EngineeringProjectID: "eng-writer"}
+	appendRecord(t, f.store, "op:writer-duty", &BoundaryOpenAsk{
+		Project: operationProject, Obligation: "ob-writer", Purpose: "manualSave",
+		Copy: f.state, Version: f.base, Owner: f.owner, SaveOp: "op:writer-attempt", LoadOp: "op:writer-load",
+	}, &BoundaryOpenOut{AtUTCns: 60, NewRunNos: []uint64{2}, HostRunNo: 2})
+	appendRecord(t, f.store, "op:writer-attach", &ProgramAttachAsk{
+		Project: operationProject, Obligation: "ob-writer", Copy: f.state, Program: program,
+		State: programStateUnpaired,
+	}, &ProgramAttachOut{AtUTCns: 61})
+	appendRecord(t, f.store, "op:writer-reserve", &ReserveAsk{
+		Project: operationProject, OwnerOp: owner, Copy: f.state,
+		Allocations: []Allocation{{ReservationID: "stage-writer", FsID: "fs-writer", Class: "stage",
+			ArenaID: "arena-writer", AllocatedBytes: 1 << 20, AllocatedInodes: 4}},
+	}, &ReserveOut{AtUTCns: 62, ReservationIDs: []string{"stage-writer"}})
+	appendRecord(t, f.store, "op:writer-attempt", &SaveIntentAsk{
+		Project: operationProject, Obligation: "ob-writer", SaveOp: "op:writer-save", AttemptOp: "op:writer-attempt",
+		Owner: f.owner, Copy: f.state, SourceV: f.base, Program: program, SavedThrough: 0, High: 1,
+		Credential: ProgramCredential{
+			CredentialID: "cred-writer", Project: operationProject, Copy: f.state, HostRunNo: 2,
+			OperationID: "op:writer-attempt", Program: program, DirtyVersion: 1, ExportDirID: "export-writer",
+		},
+		Mode: "export",
+		Stage: ProgramStage{StageID: "export-writer", ParentRegistration: f.state.RegistrationID, RelativeEntry: "export",
+			FsID: "fs-writer", HandleType: "dir", ReservationID: "stage-writer"},
+	}, &SaveIntentOut{AtUTCns: 63})
+	appendRecord(t, f.store, "op:writer-start", &ProgramStartAsk{
+		Project: operationProject, Obligation: "ob-writer", AttemptOp: "op:writer-attempt",
+		CredentialID: "cred-writer", IssuedOwner: f.owner, Copy: f.state, Action: "export", ArmID: "arm-writer",
+	}, &ProgramStartOut{AtUTCns: 64})
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		if _, pending := idx.pendingProgramWriter(program.InstanceID); !pending {
+			return errors.New("the writer fixture holds no pending credential")
+		}
+		return nil
+	}))
+}
+
+// armCut stops the second phase at a stage; the hook runs first and its
+// error, if any, is the error of the phase.
+func armCut(t *testing.T, stage string, hook func(), stop bool) {
+	t.Helper()
+	prior := branchCut
+	branchCut = func(at string) error {
+		if at != stage {
+			return nil
+		}
+		if hook != nil {
+			hook()
+		}
+		if !stop {
+			return nil
+		}
+		return fmt.Errorf("cut at %s: %w", stage, ErrRecoveryRequired)
+	}
+	t.Cleanup(func() { branchCut = prior })
+}
+
 // requireStage fails the test when the stage of a branch is another one.
 func (f *branchFixture) requireStage(t *testing.T, op OperationID, stage string) {
 	t.Helper()
@@ -219,7 +315,7 @@ func TestBranchPlanRegistersTheIntentAndCreatesNothing(t *testing.T) {
 		for _, held := range []string{
 			reservationSeat + "/" + intent.Plan.NewCopyID,
 			reservationTarget + "/" + dest.CanonicalPath,
-			reservationThread + "/" + f.newThread.ThreadID,
+			reservationThread + "/" + threadKey(f.newThread),
 		} {
 			if !idx.ext.resPins[held]["op:branch"] {
 				return errors.New("the intent does not hold its reservation " + held)
@@ -425,8 +521,8 @@ func TestBranchHandoffAcceptsTheFinishedSourceOfACancelledRun(t *testing.T) {
 		Destination: destination, NewCopyID: "copy-r16", NewT: ThreadRef{StoreNamespace: "ns", ThreadID: "th-r16"},
 		NewLineName: "r16-line", Obligation: &obligation, ConflictRef: &conflict,
 	}, &DirIntentOut{AtUTCns: 51, NewCopyCodes: []uint64{2}, IntentID: "op:r16", CopyCode: 2, Line: f.line})
-	confirmed := holderRef(t, f.store, "op:switch-exit", "run_exit")
 	// Without the record the files of the source are not finished.
+	confirmed := f.settledRedirect(t, "op:r16", "S", refPtr(holderRef(t, f.store, "op:switch-exit", "run_exit")), nil)
 	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{
 		Intent: "op:r16", Owner: f.owner, SessionTerminalRef: &confirmed,
 	})
@@ -437,6 +533,25 @@ func TestBranchHandoffAcceptsTheFinishedSourceOfACancelledRun(t *testing.T) {
 	}, &SourceFinishedOut{AtUTCns: 60})
 	// Without the confirmation of the cancelled session the handoff waits.
 	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: "op:r16", Owner: f.owner})
+	requireError(t, err, ErrSavePending)
+	f.requireStage(t, "op:r16", "intent")
+	// A record that is not a session confirmation proves nothing.
+	fake := holderRef(t, f.store, "op:r16", "dir_intent")
+	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{
+		Intent: "op:r16", Owner: f.owner, SessionTerminalRef: &fake,
+	})
+	requireError(t, err, ErrInvalid)
+	// A redirect that did not settle and one without a terminal proof
+	// are no confirmation either.
+	waiting := f.settledRedirect(t, "op:r16-wait", "W", refPtr(holderRef(t, f.store, "op:switch-exit", "run_exit")), nil)
+	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{
+		Intent: "op:r16", Owner: f.owner, SessionTerminalRef: &waiting,
+	})
+	requireError(t, err, ErrSavePending)
+	unproved := f.settledRedirect(t, "op:r16-unproved", "S", nil, nil)
+	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{
+		Intent: "op:r16", Owner: f.owner, SessionTerminalRef: &unproved,
+	})
 	requireError(t, err, ErrSavePending)
 	f.requireStage(t, "op:r16", "intent")
 	ref, err := f.workspace.HandoffBranch(t.Context(), BranchHandoff{
@@ -804,11 +919,13 @@ func TestBranchCancelOfAConflictChoiceLeavesTheConflictPending(t *testing.T) {
 	}))
 }
 
-// TestBranchMaterializeNeverAdoptsAnUnconfirmedDirectory covers the
+// TestDirectoryRecoveryNeverAdoptsOrCleansForeignTree covers the
 // adoption rule: a destination that exists without an identity record of
 // this intent stops the materialization before the preparation, and the
-// directory is left as it is, even when it is empty.
-func TestBranchMaterializeNeverAdoptsAnUnconfirmedDirectory(t *testing.T) {
+// directory is left as it is, even when it is empty. The same bytes
+// under another inode and an unexpected entry are refused by the
+// inventory and stay where they are (TestBranchInventoryParksOnAnUnknownEntry).
+func TestDirectoryRecoveryNeverAdoptsOrCleansForeignTree(t *testing.T) {
 	f := newBranchFixture(t)
 	intent := f.plan(t, "op:adopt")
 	f.handoff(t, intent)
@@ -842,8 +959,9 @@ func TestBranchInventoryParksOnAnUnknownEntry(t *testing.T) {
 		{path: "src", action: writeActionEnsureParent, row: PlanRow{Path: "src", AllowedActions: []string{writeActionEnsureParent}}},
 		{path: "a.txt", action: writeActionCreate, row: row},
 	}}
-	place := branchPlace{registration: Registration{RegistrationID: "reg-1", CanonicalPath: dir}}
-	requireOK(t, os.WriteFile(filepath.Join(dir, rootMarkerName), []byte("marker"), 0o600))
+	place := branchPlace{registration: Registration{RegistrationID: "reg-1", CanonicalPath: dir, MarkerID: "0123456789abcdef0123456789abcdef"}}
+	requireOK(t, os.WriteFile(filepath.Join(dir, rootMarkerName), []byte(place.registration.MarkerID), 0o600))
+	requireOK(t, os.Mkdir(filepath.Join(dir, "src"), 0o755))
 	requireOK(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("one"), 0o644))
 	info, err := os.Stat(filepath.Join(dir, "a.txt"))
 	requireOK(t, err)
@@ -856,10 +974,6 @@ func TestBranchInventoryParksOnAnUnknownEntry(t *testing.T) {
 	if err := inventoryBranch(prepared, place, writes); err != nil {
 		t.Fatalf("the inventory refused a proven destination: %v", err)
 	}
-	requireOK(t, os.Mkdir(filepath.Join(dir, "src"), 0o755))
-	if err := inventoryBranch(prepared, place, writes); err != nil {
-		t.Fatalf("the inventory refused an approved directory: %v", err)
-	}
 	// An unknown hidden entry parks the branch.
 	requireOK(t, os.WriteFile(filepath.Join(dir, ".stray"), []byte("x"), 0o644))
 	err = inventoryBranch(prepared, place, writes)
@@ -868,6 +982,20 @@ func TestBranchInventoryParksOnAnUnknownEntry(t *testing.T) {
 	// The same bytes under another inode are not the file the write installed.
 	requireOK(t, os.Remove(filepath.Join(dir, "a.txt")))
 	requireOK(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("one"), 0o644))
+	err = inventoryBranch(prepared, place, writes)
+	requireError(t, err, ErrWriteConflict)
+	// A missing planned file parks the branch and is never invented.
+	requireOK(t, os.Remove(filepath.Join(dir, "a.txt")))
+	err = inventoryBranch(prepared, place, writes)
+	requireError(t, err, ErrRecoveryRequired)
+	requireOK(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("one"), 0o644))
+	info, err = os.Stat(filepath.Join(dir, "a.txt"))
+	requireOK(t, err)
+	identity, _ = identityOf(info)
+	writes = []WriteReceipt{{Path: "a.txt", Status: writeStatusVerified, InstalledIdentity: identity}}
+	// A regular file of the marker's name with other bytes is a foreign
+	// control entry.
+	requireOK(t, os.WriteFile(filepath.Join(dir, rootMarkerName), []byte("foreign"), 0o600))
 	err = inventoryBranch(prepared, place, writes)
 	requireError(t, err, ErrWriteConflict)
 	// An unapproved directory parks the branch as well.
@@ -913,5 +1041,527 @@ func TestProgramAttachUnloadedReportsResidentNotLoaded(t *testing.T) {
 		if program.ResidentLoaded != attached.loaded {
 			t.Fatalf("the %s program reports ResidentLoaded=%v, want %v", attached.state, program.ResidentLoaded, attached.loaded)
 		}
+	}
+}
+
+// requireBound reports whether the ledger holds an expectation for a
+// thread.
+func (f *branchFixture) requireBound(t *testing.T, thread ThreadRef) bool {
+	t.Helper()
+	bound := false
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		_, bound = idx.ext.threads[threadKey(thread)]
+		return nil
+	}))
+	return bound
+}
+
+// TestDirectoryPhaseOneTakesNoRegistryLock covers the asymmetry of the
+// first phase: while another process holds the root registry lock, the
+// plan registers its intent without waiting for it, creates nothing at
+// the destination and leaves the source generation where it was.
+func TestDirectoryPhaseOneTakesNoRegistryLock(t *testing.T) {
+	f := newBranchFixture(t)
+	release, err := f.registry.lock(t.Context())
+	requireOK(t, err)
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := f.request("op:nolock")
+	req.Approve = f.approve
+	intent, err := f.seat.PlanBranch(ctx, req)
+	requireOK(t, err)
+	if intent.Status != BranchRegistered {
+		t.Fatalf("the plan reported %q", intent.Status)
+	}
+	if _, err := os.Lstat(filepath.Dir(intent.Plan.Destination.CanonicalPath)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the first phase created the .branches/ directory")
+	}
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		if idx.ext.copies["copy-1"].Generation != 1 {
+			return errors.New("the registration changed the source generation")
+		}
+		return nil
+	}))
+}
+
+// TestBranchLockOrderSameProcess covers the lock order of the second
+// phase in one process: a handle that holds a copy lock or the project
+// lock is refused the registry lock instead of waiting for it, and a
+// handle that holds the higher copy lock is refused the lower one.
+func TestBranchLockOrderSameProcess(t *testing.T) {
+	f := newBranchFixture(t)
+	intent := f.plan(t, "op:order")
+	f.handoff(t, intent)
+	// The project lock held by the handle: the registry lock would wait
+	// for an outer lock.
+	releaseProject, err := f.workspace.acquireProject(t.Context())
+	requireOK(t, err)
+	_, err = f.materialize(t, intent)
+	requireError(t, err, ErrLockOrder)
+	releaseProject()
+	// The higher copy lock held by the handle: the lower one would wait.
+	releaseCopy, err := f.workspace.acquireCopy(t.Context(), "copy-1")
+	requireOK(t, err)
+	_, err = f.materialize(t, intent)
+	requireError(t, err, ErrLockOrder)
+	releaseCopy()
+	f.requireNoRecord(t, "op:order:prepare", "dir_prepare")
+}
+
+// TestDirectoryHandoffGenerationAndPinnedHead covers the fences of the
+// handoff and the second phase: a run still in flight hands nothing
+// over, a materialization before the handoff waits, a source copy that
+// changed its generation is refused, a new line that advanced past the
+// pinned node is refused, and a destination that exists before the
+// durable reservation creates nothing.
+func TestDirectoryHandoffGenerationAndPinnedHead(t *testing.T) {
+	f := newBranchFixture(t)
+	_ = f.plan(t, "op:flight")
+	appendRecord(t, f.store, "op:flight-run", &RunEstablishedAsk{
+		Project: operationProject, Obligation: f.obligation,
+		StartRef: holderRef(t, f.store, "op:switch-duty", "boundary_open"),
+		Witness:  "directRequest", KernelRunID: "run-1",
+	}, &RunEstablishedOut{AtUTCns: 40})
+	_, err := f.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: "op:flight", Seat: f.seat, Owner: f.owner})
+	requireError(t, err, ErrPendingWork)
+	f.requireStage(t, "op:flight", "intent")
+	// The generation of the source moved: the intent named another one.
+	moved := newBranchFixture(t)
+	movedIntent := moved.plan(t, "op:generation")
+	moved.handoff(t, movedIntent)
+	other := commitNode(t, moved.store, "op:generation-other", NodeRequest{NewLine: "other-line", Parent: moved.node})
+	movedRegistration := moved.workspace.Registration()
+	appendRecord(t, moved.store, "op:generation-bind", &BindAsk{
+		Project: operationProject,
+		Effect: BindEffect{Reason: "switch", CopyID: "copy-1", OldR: &movedRegistration,
+			NewR: moved.workspace.Registration(), NewGeneration: 2, OldV: &moved.base,
+			NewV:          VersionRef{LineID: other.Line, NodeID: other.ID},
+			Thread:        ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"},
+			ExpectedAfter: Expectation{CopyID: "copy-1", ExpectedLine: other.Line, ExpectedGeneration: 2, AnchorNode: other.ID}},
+	}, &BindOut{AtUTCns: 80, Generation: 2})
+	_, err = moved.materialize(t, movedIntent)
+	requireError(t, err, ErrGenerationChanged)
+	moved.requireNoRecord(t, "op:generation:prepare", "dir_prepare")
+	// The new line advanced past the pinned node.
+	advanced := newBranchFixture(t)
+	advancedIntent := advanced.plan(t, "op:advanced")
+	advanced.handoff(t, advancedIntent)
+	commitNode(t, advanced.store, "op:advanced-line", NodeRequest{
+		Line: advancedIntent.Plan.Line, Parent: advancedIntent.Plan.Node,
+		Changes: []Change{blobChange("b.txt", "later", 0o644)},
+	})
+	_, err = advanced.materialize(t, advancedIntent)
+	requireError(t, err, ErrLineAdvanced)
+	advanced.requireNoRecord(t, "op:advanced:prepare", "dir_prepare")
+	// A line that moves between the preparation and the completion is
+	// refused by the completion record itself.
+	late := newBranchFixture(t)
+	lateIntent := late.plan(t, "op:late-head")
+	late.handoff(t, lateIntent)
+	armCut(t, branchCutWrites, func() {
+		commitNode(t, late.store, "op:late-head-line", NodeRequest{
+			Line: lateIntent.Plan.Line, Parent: lateIntent.Plan.Node,
+			Changes: []Change{blobChange("b.txt", "later", 0o644)},
+		})
+	}, false)
+	// The completion record refuses the moved head as a record that does
+	// not hold, so the append reports it as corrupt.
+	_, err = late.materialize(t, lateIntent)
+	requireError(t, err, ErrCorruptLog)
+	late.requireNoRecord(t, "op:late-head:complete", "dir_complete")
+	if late.requireBound(t, late.newThread) {
+		t.Fatal("the refused completion bound the thread")
+	}
+	// A destination that exists before the reservation records nothing.
+	early := newBranchFixture(t)
+	earlyIntent := early.plan(t, "op:early-dir")
+	early.handoff(t, earlyIntent)
+	requireOK(t, os.MkdirAll(earlyIntent.Plan.Destination.CanonicalPath, 0o755))
+	_, err = early.materialize(t, earlyIntent)
+	requireError(t, err, ErrRootChanged)
+	early.requireNoRecord(t, "op:early-dir:prepare", "dir_prepare")
+}
+
+// TestDirectoryPowerCutsIdentityThroughPublication covers the cuts of
+// the second phase: after the place the root carries its marker only
+// once every component is confirmed and no file is there yet; after the
+// copy the destination is registered and unpublished; before the
+// completion the thread is not bound and the copy is not public; and
+// the retry of each cut finishes the publication exactly once.
+func TestDirectoryPowerCutsIdentityThroughPublication(t *testing.T) {
+	for _, stage := range []string{branchCutPlace, branchCutCopy, branchCutWrites, branchCutBeforeComplete} {
+		t.Run(stage, func(t *testing.T) {
+			f := newBranchFixture(t)
+			intent := f.plan(t, "op:cut")
+			f.handoff(t, intent)
+			dest := intent.Plan.Destination.CanonicalPath
+			armCut(t, stage, nil, true)
+			_, err := f.materialize(t, intent)
+			requireError(t, err, ErrRecoveryRequired)
+			if stage != branchCutPlace {
+				// The thread is published with the completion and never
+				// before it.
+				if f.requireBound(t, f.newThread) {
+					t.Fatal("the thread is bound before the completion")
+				}
+				requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+					if copy := idx.ext.copies[intent.Plan.NewCopyID]; copy == nil || copy.Visibility != copyVisibilityUnpublished {
+						return errors.New("the copy is public before the completion")
+					}
+					return nil
+				}))
+			}
+			if stage == branchCutPlace {
+				// Every component is confirmed by its own record, the
+				// marker is in the root, and no file is.
+				entries, err := os.ReadDir(dest)
+				requireOK(t, err)
+				if len(entries) != 1 || entries[0].Name() != rootMarkerName {
+					t.Fatalf("the root holds %v before the copy, the marker alone expected", entries)
+				}
+				for _, component := range []string{string(ChildOperationID("op:cut", "component", 0)), "op:cut:identity"} {
+					if _, ok := f.workspace.recordRef(t.Context(), component, "dir_identity"); !ok {
+						t.Fatalf("the component %s has no identity record at the cut", component)
+					}
+				}
+			}
+			if stage == branchCutWrites {
+				if data, err := os.ReadFile(filepath.Join(dest, "a.txt")); err != nil || string(data) != "one" {
+					t.Fatalf("the destination holds %q, %v at the cut after the writes", data, err)
+				}
+			}
+			// The retry finishes the publication once.
+			branchCut = nil
+			outcome, err := f.materialize(t, intent)
+			requireOK(t, err)
+			if !outcome.Completed || outcome.Components != 2 || len(outcome.Writes) != len(intent.Plan.Rows) {
+				t.Fatalf("the retry reported %+v", outcome)
+			}
+			if countRecords(t, f.store, "copy_register") != 2 || countRecords(t, f.store, "dir_complete") != 1 {
+				t.Fatal("the retry registered the copy or completed the branch twice")
+			}
+			if !f.requireBound(t, f.newThread) {
+				t.Fatal("the completion bound no thread")
+			}
+		})
+	}
+}
+
+// TestDirectoryCancelCompletionAndIdempotencyRace covers the race of the
+// cancellation with the preparation and the retries around it: a
+// cancellation that lands after the checks and before the preparation
+// wins and the preparation records nothing; a preparation that landed
+// first makes an ordinary cancellation report the start; a completed
+// branch is never cancelled; and a retry allocates no second number or
+// thread.
+func TestDirectoryCancelCompletionAndIdempotencyRace(t *testing.T) {
+	f := newBranchFixture(t)
+	intent := f.plan(t, "op:race-cut")
+	f.handoff(t, intent)
+	var cancelled RecordRef
+	// The cancellation lands after the checks of the phase and before
+	// its preparation transaction; the phase runs on into that
+	// transaction, which has to see the cancellation.
+	armCut(t, branchCutBeforePrepare, func() {
+		ref, err := f.workspace.CancelBranch(t.Context(), BranchCancel{
+			Intent: "op:race-cut", DecisionID: "cancel-cut", Owner: f.owner, Reason: "user",
+		})
+		requireOK(t, err)
+		cancelled = ref
+	}, false)
+	_, err := f.materialize(t, intent)
+	requireError(t, err, ErrBranchCancelled)
+	branchCut = nil
+	f.requireNoRecord(t, "op:race-cut:prepare", "dir_prepare")
+	if _, err := os.Lstat(intent.Plan.Destination.CanonicalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the cancelled branch created its destination")
+	}
+	if again, err := f.workspace.CancelBranch(t.Context(), BranchCancel{
+		Intent: "op:race-cut", DecisionID: "cancel-cut", Owner: f.owner,
+	}); err != nil || again != cancelled {
+		t.Fatalf("the retry of the cancellation answered %v, %v", again, err)
+	}
+	// The reverse order: the preparation landed first.
+	other := newBranchFixture(t)
+	otherIntent := other.plan(t, "op:race-won")
+	other.handoff(t, otherIntent)
+	outcome, err := other.materialize(t, otherIntent)
+	requireOK(t, err)
+	_, err = other.workspace.CancelBranch(t.Context(), BranchCancel{
+		Intent: "op:race-won", DecisionID: "cancel-late", Owner: other.owner, Reason: "user", Successor: true,
+	})
+	requireError(t, err, ErrInvalid)
+	other.requireNoRecord(t, "op:race-won:cancel", "operation_cancel")
+	again, err := other.materialize(t, otherIntent)
+	requireOK(t, err)
+	if again.Copy != outcome.Copy || again.CompleteRef != outcome.CompleteRef || again.Code != outcome.Code ||
+		countRecords(t, other.store, "copy_register") != 2 {
+		t.Fatalf("the retry allocated or answered something else: %+v", again)
+	}
+}
+
+// TestBranchRetriesReturnOriginalReceipt covers the identity of a
+// retry: the intent of an operation is compared ask for ask, so a retry
+// with another directory, copy or consent is a mismatch and an identical
+// retry answers with the receipt and the plan of record; the thread key
+// is the namespace pair, so the same identifier in another namespace is
+// another key; and the completion of a retry reports the receipts of
+// the original publication.
+func TestBranchRetriesReturnOriginalReceipt(t *testing.T) {
+	f := newBranchFixture(t)
+	first := f.plan(t, "op:identity")
+	for name, change := range map[string]func(*BranchRequest){
+		"branches directory": func(r *BranchRequest) { r.BranchesDir = filepath.Join(f.root, "..", "elsewhere") },
+		"copy":               func(r *BranchRequest) { r.NewCopyID = "another-copy" },
+		"thread":             func(r *BranchRequest) { r.NewThread = ThreadRef{StoreNamespace: "ns", ThreadID: "th-other"} },
+	} {
+		req := f.request("op:identity")
+		change(&req)
+		req.Approve = f.approve
+		_, err := f.seat.PlanBranch(t.Context(), req)
+		requireError(t, err, ErrOperationMismatch)
+		t.Logf("a retry with another %s is a mismatch", name)
+	}
+	same := f.plan(t, "op:identity")
+	if same.IntentRef != first.IntentRef || same.Plan.Destination.CanonicalPath != first.Plan.Destination.CanonicalPath ||
+		same.Plan.NewCopyID != first.Plan.NewCopyID || same.Plan.NewT != first.Plan.NewT || same.CopyCode != first.CopyCode {
+		t.Fatal("the identical retry did not answer with the receipt of record")
+	}
+	if countRecords(t, f.store, "dir_intent") != 1 {
+		t.Fatal("a retry registered a second intent")
+	}
+	// The same identifier in another namespace is another key.
+	other := f.request("op:namespace")
+	other.Leaf = "ns-two"
+	other.NewLineName = "ns-two-line"
+	other.NewCopyID = "copy-ns-two"
+	other.NewThread = ThreadRef{StoreNamespace: "ns-two", ThreadID: f.newThread.ThreadID}
+	other.Approve = f.approve
+	second, err := f.seat.PlanBranch(t.Context(), other)
+	requireOK(t, err)
+	if second.Plan.NewT.ThreadID != f.newThread.ThreadID || second.Plan.NewT.StoreNamespace != "ns-two" {
+		t.Fatal("the second intent did not reserve the thread of its own namespace")
+	}
+	// The completion of a retry reports the receipts of the original.
+	f.handoff(t, first)
+	outcome, err := f.materialize(t, first)
+	requireOK(t, err)
+	again, err := f.materialize(t, first)
+	requireOK(t, err)
+	if len(again.Writes) != len(outcome.Writes) || again.Writes[0].Path != outcome.Writes[0].Path ||
+		again.Writes[0].Ordinal != outcome.Writes[0].Ordinal || again.Writes[0].InstalledIdentity != outcome.Writes[0].InstalledIdentity ||
+		again.Components != outcome.Components {
+		t.Fatalf("the retry reported %d writes and %d components, the original %d and %d",
+			len(again.Writes), again.Components, len(outcome.Writes), outcome.Components)
+	}
+}
+
+// TestBranchHandoffRefusesAFakeSessionConfirmationAndAnIdleWriter covers
+// the two barriers of the handoff: a cancelled run hands over only with
+// the settled confirmation of its own duty, and a program of the copy
+// that still holds a redeemed credential stops the handoff whether or
+// not a run of the duty was ever established.
+func TestBranchHandoffRefusesAFakeSessionConfirmationAndAnIdleWriter(t *testing.T) {
+	f := newBranchFixture(t)
+	_ = f.plan(t, "op:idle-writer")
+	// An idle duty with a pending writer: the writer stops the handoff.
+	f.pendingWriter(t, "op:idle-writer")
+	_, err := f.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: "op:idle-writer", Seat: f.seat, Owner: f.owner})
+	requireError(t, err, ErrStopPending)
+	f.requireStage(t, "op:idle-writer", "intent")
+	if _, err := f.workspace.Acquire(t.Context(), AdmissionRequest{CopyID: "copy-1", Mode: "write"}); !errors.Is(err, ErrBusy) {
+		t.Fatal("the refused handoff released the source seat")
+	}
+}
+
+// TestBranchMaterializeRefusesAPhysicalOverlap covers the physical
+// exclusion: a registered root that was renamed away from its recorded
+// path still holds its directories, and a destination under the renamed
+// path is refused before anything is created, whatever the registry says
+// about paths.
+func TestBranchMaterializeRefusesAPhysicalOverlap(t *testing.T) {
+	f := newBranchFixture(t)
+	moved := filepath.Join(f.root, "..", "moved-root")
+	requireOK(t, os.Mkdir(moved, 0o755))
+	_, err := f.registry.RegisterRoot(t.Context(), moved)
+	requireOK(t, err)
+	renamed := filepath.Join(f.root, "..", "renamed-root")
+	requireOK(t, os.Rename(moved, renamed))
+	req := f.request("op:physical")
+	req.BranchesDir = renamed
+	req.Approve = f.approve
+	intent, err := f.seat.PlanBranch(t.Context(), req)
+	requireOK(t, err)
+	f.handoff(t, intent)
+	_, err = f.materialize(t, intent)
+	requireError(t, err, ErrRootOverlap)
+	f.requireNoRecord(t, "op:physical:prepare", "dir_prepare")
+	entries, err := os.ReadDir(renamed)
+	requireOK(t, err)
+	if len(entries) != 1 {
+		t.Fatalf("the refused materialization left %v under the renamed root", entries)
+	}
+}
+
+// TestBranchCancelRefusesAStaleSeat covers the acquisition fence of the
+// cancellation: a seat that was released and superseded by a newer
+// acquisition of the same copy is no authority, while the current seat
+// cancels.
+func TestBranchCancelRefusesAStaleSeat(t *testing.T) {
+	f := newBranchFixture(t)
+	_ = f.plan(t, "op:stale")
+	stale := f.seat
+	requireOK(t, stale.Release(t.Context()))
+	current, err := f.workspace.Acquire(t.Context(), AdmissionRequest{CopyID: "copy-1", Mode: "write"})
+	requireOK(t, err)
+	t.Cleanup(func() { _ = current.Release(t.Context()) })
+	_, err = f.workspace.CancelBranch(t.Context(), BranchCancel{
+		Intent: "op:stale", Seat: stale, DecisionID: "cancel-stale", Owner: f.owner, Reason: "user",
+	})
+	requireError(t, err, ErrInvalid)
+	f.requireNoRecord(t, "op:stale:cancel", "operation_cancel")
+	_, err = f.workspace.CancelBranch(t.Context(), BranchCancel{
+		Intent: "op:stale", Seat: current, DecisionID: "cancel-stale", Owner: f.owner, Reason: "user",
+	})
+	requireOK(t, err)
+	_ = f.refOf(t, "op:stale:cancel", "operation_cancel")
+}
+
+// conflictIntent registers by hand the intent of a branch that answers a
+// start conflict whose decision chose a new directory: the conflict, the
+// decision, the finished source, the new line, the sealed plan and the
+// intent. The consent names the decision the caller gives.
+func (f *branchFixture) conflictIntent(t *testing.T, op, leaf, decision string) BranchIntent {
+	t.Helper()
+	conflict, observed := f.openHeadConflict(t)
+	f.recordConflictDecision(t, "newDirectory", f.base, observed.ID, f.owner, "digest")
+	appendRecord(t, f.store, op+":finished", &SourceFinishedAsk{
+		Project: operationProject, Obligation: f.obligation, Copy: f.state, Owner: f.owner,
+		SourceV: f.base, DecisionRef: holderRef(t, f.store, "op:switch-decision", "conflict_decision"),
+	}, &SourceFinishedOut{AtUTCns: 65})
+	line := commitNode(t, f.store, op+":line", NodeRequest{NewLine: op + "-line", Parent: f.target.NodeID})
+	copyState := CopyState{CopyID: "copy-" + leaf, Generation: 1}
+	rows, err := f.workspace.branchRows(t.Context(), line.ID, copyState)
+	requireOK(t, err)
+	seal, err := SealPlanRows(op+":plan", rows)
+	requireOK(t, err)
+	destination, err := branchDestination(filepath.Join(f.root, "..", branchesDirName), leaf)
+	requireOK(t, err)
+	thread := ThreadRef{StoreNamespace: "ns", ThreadID: "th-" + leaf}
+	obligation := f.obligation
+	appendRecord(t, f.store, op, &SwitchRequestAsk{
+		Project: operationProject,
+		Base: SwitchBase{
+			Registration: f.workspace.Registration(), Copy: f.state, Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"},
+			Version: f.base, Attachment: switchRouteHistory, Owner: f.owner, ScopeHash: "scope-" + leaf,
+		},
+		Selection:   Selection{Action: switchActionWhole, Route: switchRouteNewLine, TargetV: f.target, NewLineName: op + "-line"},
+		ConflictRef: &conflict,
+	}, &SwitchRequestOut{AtUTCns: 66, RequestID: op})
+	appendRecord(t, f.store, op+":plan", &PlanPartAsk{
+		Project: operationProject, OwnerOp: OperationID(op), PlanID: op + ":plan", Index: 0, Rows: rows,
+	}, &PlanPartOut{AtUTCns: 67, Digest: planPartDigest(rows), RowCount: uint64(len(rows))})
+	appendRecord(t, f.store, op, &DirIntentAsk{
+		Project: operationProject, SourceRef: holderRef(t, f.store, op, "switch_request"),
+		Registration: f.workspace.Registration(), Copy: f.state, P: f.base.NodeID, TargetV: f.target,
+		TargetScope: Scope{MaxFileBytes: 1 << 20}, Seal: seal,
+		Consent:     Consent{Principal: "ui", DecisionID: decision, ScopeHash: "scope-" + leaf, SealDigest: seal.Digest},
+		Destination: destination, NewCopyID: copyState.CopyID, NewT: thread, NewLineName: op + "-line",
+		Obligation: &obligation, ConflictRef: &conflict,
+	}, &DirIntentOut{AtUTCns: 68, NewCopyCodes: []uint64{2}, IntentID: op, CopyCode: 2, Line: line.Line})
+	confirmed := f.settledRedirect(t, op+":redirect", "S", refPtr(holderRef(t, f.store, "op:switch-exit", "run_exit")), nil)
+	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: OperationID(op), Seat: f.seat, Owner: f.owner, SessionTerminalRef: &confirmed})
+	requireOK(t, err)
+	return BranchIntent{IntentID: op, Status: BranchRegistered, CopyCode: 2,
+		Plan: BranchPlan{Operation: OperationID(op), Line: line.Line, Node: line.ID, NewCopyID: copyState.CopyID, NewT: thread, Destination: destination}}
+}
+
+// TestDirectoryCompletionFinishesTheDecidedConflict covers the decision
+// a completion finishes: a branch that answers a start conflict
+// completes only when the conflict still holds the decision its consent
+// approved, and the completion names exactly that duty, conflict and
+// decision; a consent that names a decision the conflict does not hold
+// completes nothing.
+func TestDirectoryCompletionFinishesTheDecidedConflict(t *testing.T) {
+	f := newBranchFixture(t)
+	intent := f.conflictIntent(t, "op:decided", "decided", "decision-1")
+	_, err := f.materialize(t, intent)
+	requireOK(t, err)
+	var ask DirCompleteAsk
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		return decodeCanonicalShape(idx.receipts[receiptKey{"op:decided:complete", "dir_complete"}].ask, &ask)
+	}))
+	if finish := ask.Bind.DecisionFinish; finish == nil || finish.Obligation != f.obligation ||
+		finish.ConflictID != "conflict-1" || finish.DecisionID != "decision-1" {
+		t.Fatalf("the completion finishes %+v", finish)
+	}
+	// The completion record itself refuses a decision the intent did not
+	// answer, whatever the caller writes into it.
+	tampered := ask
+	tampered.Bind.DecisionFinish = &DecisionFinish{Obligation: f.obligation, ConflictID: "conflict-1", DecisionID: "decision-other"}
+	_, _, err = f.store.AppendOperation(t.Context(), "op:decided:other", &tampered, &DirCompleteOut{AtUTCns: 90, CopyCode: 2, Line: ask.NewLineID})
+	requireError(t, err, ErrCorruptLog)
+	tampered = ask
+	tampered.Bind.DecisionFinish = nil
+	_, _, err = f.store.AppendOperation(t.Context(), "op:decided:none", &tampered, &DirCompleteOut{AtUTCns: 91, CopyCode: 2, Line: ask.NewLineID})
+	requireError(t, err, ErrCorruptLog)
+	// A consent for a decision the conflict does not hold completes
+	// nothing: the copy stays unpublished and no thread is bound.
+	other := newBranchFixture(t)
+	undecided := other.conflictIntent(t, "op:undecided", "undecided", "decision-other")
+	_, err = other.materialize(t, undecided)
+	requireError(t, err, ErrApprovalStale)
+	other.requireNoRecord(t, "op:undecided:complete", "dir_complete")
+	if other.requireBound(t, undecided.Plan.NewT) {
+		t.Fatal("the refused completion bound the thread")
+	}
+	requireOK(t, other.store.withReadIndex(t.Context(), func(idx *index) error {
+		if copy := idx.ext.copies[undecided.Plan.NewCopyID]; copy == nil || copy.Visibility != copyVisibilityUnpublished {
+			return errors.New("the refused completion published the copy")
+		}
+		return nil
+	}))
+}
+
+// TestBranchCancelKeepsTheSiblingIntentWhole covers the scope of a
+// cancellation: cancelling one branch withdraws its own authority alone;
+// a sibling intent keeps its seat, target and thread reservations and
+// materializes afterwards.
+func TestBranchCancelKeepsTheSiblingIntentWhole(t *testing.T) {
+	f := newBranchFixture(t)
+	_ = f.plan(t, "op:sibling-a")
+	second := f.request("op:sibling-b")
+	second.Leaf = "sibling-b"
+	second.NewLineName = "sibling-b-line"
+	second.NewCopyID = "copy-sibling-b"
+	second.NewThread = ThreadRef{StoreNamespace: "ns", ThreadID: "th-sibling-b"}
+	second.Approve = f.approve
+	sibling, err := f.seat.PlanBranch(t.Context(), second)
+	requireOK(t, err)
+	_, err = f.workspace.CancelBranch(t.Context(), BranchCancel{
+		Intent: "op:sibling-a", Seat: f.seat, DecisionID: "cancel-a", Owner: f.owner, Reason: "user",
+	})
+	requireOK(t, err)
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		for _, held := range []string{
+			reservationSeat + "/copy-sibling-b",
+			reservationTarget + "/" + sibling.Plan.Destination.CanonicalPath,
+			reservationThread + "/" + threadKey(second.NewThread),
+		} {
+			if !idx.ext.resPins[held]["op:sibling-b"] {
+				return errors.New("the sibling intent lost its reservation " + held)
+			}
+		}
+		if !idx.ext.pins[sibling.Plan.Source]["op:sibling-b"] {
+			return errors.New("the sibling intent lost its pin on the source")
+		}
+		return nil
+	}))
+	f.handoff(t, sibling)
+	outcome, err := f.materialize(t, sibling)
+	requireOK(t, err)
+	if !outcome.Completed || outcome.Copy.CopyID != "copy-sibling-b" {
+		t.Fatalf("the sibling branch did not materialize: %+v", outcome)
 	}
 }
