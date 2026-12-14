@@ -21,7 +21,7 @@ var captureWriteRecordPlanners = map[string]operationPlanner{
 // mutation. The intent itself claims no installation.
 func (idx *index) planWriteIntent(r record, ask *WriteIntentAsk, _ *WriteIntentOut) (recordRefs, func(), error) {
 	if err := idx.requireOwnerKind(string(ask.OwnerOp),
-		"prepared", "write_plan", "restore_prepared", "dir_identity", "save_intent"); err != nil {
+		"prepared", "write_plan", "restore_prepared", "dir_identity", "save_intent", "rehome_prepared"); err != nil {
 		return recordRefs{}, nil, err
 	}
 	if ask.Ordinal == 0 {

@@ -100,30 +100,42 @@ func dirKindCases() []kindCase {
 			}, &OperationCancelOut{AtUTCns: 52})
 		}},
 		{kind: "rehome_prepared", op: "op:rehome", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			// A move of the copy the ledger holds right now: the same copy at
+			// the next generation under a fresh registration, the marker kept.
+			old := f.currentCopy(t)
+			var oldR Registration
+			requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+				oldR = idx.ext.copies[f.copyID].Registration
+				return nil
+			}))
+			marker := FileState{Type: "regular", Blob: blobPtr(contentHash([]byte("one")).String()), Size: 3, Mode: 0o644}
 			return wrap(&RehomePreparedAsk{
-				Project: operationProject, Kind: "copy",
-				OldR: Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
-				OldC: f.copyState(), OldV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
-				ActorT:     f.thread(),
-				OldE:       Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 2, AnchorNode: f.first.ID},
-				CandidateR: Registration{RegistrationID: "reg-3", CanonicalPath: "/tmp/moved", FsID: "fs-1", HandleType: "dir"},
-				DestCopyID: "copy-3", ScopeHash: "scope-1",
-				BaselineI: NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst},
+				Project: operationProject, Kind: "move",
+				OldR: oldR,
+				OldC: old, OldV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+				ActorT: f.thread(),
+				OldE:   Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: old.Generation, AnchorNode: f.second.ID},
+				CandidateR: Registration{RegistrationID: "reg-3", CanonicalPath: "/tmp/moved", FsID: "fs-1", HandleType: "dir",
+					PersistentRootHandle: "1:2", MarkerID: "0123456789abcdef0123456789abcdef"},
+				DestCopyID: f.copyID, ScopeHash: "scope-1",
+				BaselineI: NodeImage{Kind: "existing", NodeID: f.second.ID, Tree: f.treeSecond},
 				Observation: Observation{
 					BaseTree: f.treeFirst, ResultTree: f.treeSecond, ClassificationTree: f.treeFirst,
 					Window: ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1},
 				},
 				StopRef:        holderRef(t, f.store, "op:stopped", "stopped"),
-				ConfirmationID: "confirm-1", SoleSource: true,
-				OldMarkerF: FileState{Type: "regular", Blob: blobPtr(contentHash([]byte("one")).String()), Size: 3, Mode: 0o644},
-				NewMarkerF: FileState{Type: "regular", Blob: blobPtr(contentHash([]byte("two")).String()), Size: 3, Mode: 0o644},
+				ConfirmationID: "confirm-1",
+				OldMarkerF:     marker,
+				NewMarkerF:     marker,
 			}, &RehomePreparedOut{AtUTCns: 53})
 		}},
 		{kind: "rehome_commit", op: "op:rehome-commit", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			old := f.currentCopy(t)
 			return wrap(&RehomeCommitAsk{
 				Project:    operationProject,
 				PrepareRef: holderRef(t, f.store, "op:rehome", "rehome_prepared"),
-				CandidateR: Registration{RegistrationID: "reg-3", CanonicalPath: "/tmp/moved", FsID: "fs-1", HandleType: "dir"},
+				CandidateR: Registration{RegistrationID: "reg-3", CanonicalPath: "/tmp/moved", FsID: "fs-1", HandleType: "dir",
+					PersistentRootHandle: "1:2", MarkerID: "0123456789abcdef0123456789abcdef"},
 				MarkerCheck: EndCheck{
 					Direction: "forward", ScopeHash: "scope-1",
 					ObservationTree: f.treeSecond,
@@ -133,12 +145,12 @@ func dirKindCases() []kindCase {
 				Bind: BindPlus{
 					Reason: "relocate", CopyID: f.copyID,
 					NewR:          Registration{RegistrationID: "reg-3", CanonicalPath: "/tmp/moved", FsID: "fs-1", HandleType: "dir"},
-					NewGeneration: 3,
+					NewGeneration: old.Generation + 1,
 					NewV:          VersionRef{LineID: f.second.Line, NodeID: f.first.ID},
 					Thread:        f.thread(),
-					ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 3, AnchorNode: f.first.ID},
+					ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: old.Generation + 1, AnchorNode: f.first.ID},
 				},
 				LineEffect: LineEffect{Kind: "compareAdvance", Line: f.second.Line, ExpectedHead: f.second.ID, NewHead: f.first.ID},
-			}, &RehomeCommitOut{AtUTCns: 54, Generation: 3})
+			}, &RehomeCommitOut{AtUTCns: 54, Generation: old.Generation + 1})
 		}}}
 }

@@ -66,6 +66,7 @@ var terminalKinds = map[string]bool{
 	"operation_cancel":  true,
 	"program_loss":      true,
 	"program_retire":    true,
+	"rehome_commit":     true,
 	"retained_release":  true,
 	"save_verified":     true,
 	"switch_commit":     true,

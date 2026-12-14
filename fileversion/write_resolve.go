@@ -175,7 +175,7 @@ func (w *Workspace) resolveAgainstLedger(idx *index, seat *Seat, req WriteReques
 
 // ownerKind returns the kind of the record that owns the write.
 func ownerKind(idx *index, op OperationID) (string, error) {
-	for _, kind := range []string{"prepared", "write_plan", "restore_prepared", "dir_identity", "save_intent"} {
+	for _, kind := range []string{"prepared", "write_plan", "restore_prepared", "dir_identity", "save_intent", "rehome_prepared"} {
 		if info, ok := idx.ext.records[recordKey(string(op), kind)]; ok {
 			return info.Kind, nil
 		}
