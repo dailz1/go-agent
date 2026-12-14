@@ -286,7 +286,7 @@ func (w *Workspace) admitSwitchRequest(idx *index, req SwitchRequest, scope Scan
 			Thread:       req.Thread,
 			Expectation:  switchExpectation(req),
 			Version:      req.Base,
-			Attachment:   req.Selection.Route,
+			Attachment:   switchAttachment(req.Selection.Route),
 			Owner:        req.Owner,
 			ScopeHash:    scope.Hash,
 		},
@@ -305,6 +305,20 @@ func switchExpectation(req SwitchRequest) Expectation {
 		return Expectation{}
 	}
 	return *req.Expect
+}
+
+// switchAttachment names how the switch attaches the copy.
+//
+// The live head of a line and a fixed node that moves no line are the two
+// attachments. A route that writes on the source line attaches the live
+// head, and a route that binds a node attaches that node.
+func switchAttachment(route string) string {
+	switch route {
+	case switchRouteHead, switchRouteAppendSource:
+		return switchRouteHead
+	default:
+		return switchRouteHistory
+	}
 }
 
 // checkSwitchFacts checks the facts of a switch against the projection.

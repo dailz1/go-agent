@@ -711,7 +711,7 @@ func (w *Workspace) commitRestorePrepared(ctx context.Context, req SwitchApplyRe
 	for _, row := range rows {
 		planRows = append(planRows, row.row)
 	}
-	planID := string(req.Plan.Operation) + ":plan"
+	planID := string(switchPlanOp(req.Plan.Operation))
 	seal, err := SealPlanRows(planID, planRows)
 	if err != nil {
 		return RecordRef{}, err
