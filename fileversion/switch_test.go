@@ -633,6 +633,100 @@ func TestSwitchConflictDecisionHeldTheSeatWhenRecorded(t *testing.T) {
 	}
 }
 
+// TestSwitchWithoutReferenceRefusesAConflictedOpening checks that a request
+// without a conflict reference cannot skip the conflict of its opening.
+// The conflict is recorded through the real opening: the opening scan meets
+// a head another copy advanced, and CommitScan publishes the head conflict.
+// A switch that names the conflict waits for its decision, and a switch that
+// names nothing is refused the same way, whatever route it asks for and
+// whether or not the site changed. A clean opening with no reference is
+// admitted as before.
+func TestSwitchWithoutReferenceRefusesAConflictedOpening(t *testing.T) {
+	for _, shape := range []string{"ordinary", "pendingWithRef", "pendingNoRef", "cleanNewLineNoRef"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := &scanFixture{workspaceFixture: newWorkspaceFixture(t)}
+			content := "three"
+			if shape == "cleanNewLineNoRef" {
+				content = "two"
+			}
+			writeFile(t, f.root, "a.txt", content)
+			seat := f.seat(t)
+			duty := f.openObligation(t)
+			owner := Owner{HolderID: "holder-1", ClaimEpoch: 1}
+			copyState := CopyState{
+				CopyID: "copy-1", Generation: 1,
+				RegistrationID: f.workspace.Registration().RegistrationID,
+			}
+			request := SwitchRequest{
+				Operation: "op:switch", Seat: seat, Obligation: duty, Owner: owner, Copy: copyState,
+				Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Base: f.base(),
+				FrontEnd: "ui", SaveOp: "op:save",
+				Selection: Selection{Action: switchActionWhole, Route: switchRouteHistory, TargetV: f.base()},
+			}
+			if shape == "ordinary" {
+				writeFile(t, f.root, "a.txt", "two")
+			}
+			scan, err := f.workspace.FullScan(ctx, seat, ScanRequest{Occasion: ScanOpening, Base: f.base()})
+			requireOK(t, err)
+			if shape != "ordinary" {
+				// Another copy advances the line under the opening scan.
+				commitNode(t, f.store, "op:switch-head", NodeRequest{
+					Line: f.line, Parent: f.node, Changes: []Change{blobChange("b.txt", "winner", 0o644)},
+				})
+			}
+			_, err = f.workspace.CommitScan(ctx, ScanCommitRequest{
+				Seat: seat, Occasion: ScanOpening, ScanOp: "op:switch-start", Obligation: &duty,
+				Phase: "opening", Copy: copyState, Base: f.base(), ExpectedHead: f.node,
+				Generation: 1, Scope: scan.Scope, Result: scan,
+			})
+			if shape == "ordinary" {
+				requireOK(t, err)
+				writeFile(t, f.root, "a.txt", "three")
+			} else if !errors.Is(err, ErrStartConflict) {
+				t.Fatalf("the opening scan returned %v, want ErrStartConflict", err)
+			}
+			appendRecord(t, f.store, "op:switch-exit", &RunExitAsk{
+				Project: operationProject, Obligation: duty, Owner: owner,
+				LastC: copyState, ExitToken: "exit", ExitClass: "done",
+			}, &RunExitOut{AtUTCns: 43})
+			if shape == "pendingWithRef" {
+				ref := holderRef(t, f.store, "op:switch-start", "head_conflict")
+				request.ConflictRef = &ref
+			}
+			if shape == "cleanNewLineNoRef" {
+				request.Selection.Route = switchRouteNewLine
+				request.Selection.NewLineName = "unapproved"
+			}
+			plan, planErr := seat.PlanSwitch(ctx, request)
+			conflicts := countRecords(t, f.store, "head_conflict")
+			decisions := countRecords(t, f.store, "conflict_decision")
+			requests := countRecords(t, f.store, "switch_request")
+			saves := countRecords(t, f.store, "boundary_saved")
+			if shape == "ordinary" {
+				// A clean opening is admitted with no reference.
+				requireOK(t, planErr)
+				if conflicts != 0 || requests != 1 || saves != 1 {
+					t.Fatalf("the clean opening recorded conflict=%d request=%d save=%d, want 0/1/1",
+						conflicts, requests, saves)
+				}
+				return
+			}
+			if conflicts != 1 || decisions != 0 {
+				t.Fatalf("wrong fixture: conflict=%d decision=%d, want 1/0", conflicts, decisions)
+			}
+			// The counts come from the physical log, not from the projection.
+			if planErr == nil || requests != 0 || saves != 0 {
+				t.Fatalf("the conflicted opening admitted the switch %q: err=%v request=%d save=%d source=%v route=%q",
+					shape, planErr, requests, saves, plan.Source, plan.Route)
+			}
+			if !errors.Is(planErr, ErrPendingWork) {
+				t.Fatalf("the conflicted opening refused the switch %q with %v, want ErrPendingWork", shape, planErr)
+			}
+		})
+	}
+}
+
 // TestRestoreRequiresDurableFullSource checks that the restore needs a
 // source that was saved durably. A plan without a source, a plan whose
 // source save never committed and a scan that never settled all refuse

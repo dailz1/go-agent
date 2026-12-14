@@ -388,8 +388,11 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 
 // checkSwitchConflict checks the conflict a switch answers.
 //
-// A request that names a conflict must name a recorded conflict of its own
-// duty, and the conflict must carry a decision that authorizes exactly the
+// The opening of the duty decides whether an ordinary switch may start: a
+// recorded conflict closes the ordinary admission of the duty, decided or
+// not, and a request without a reference cannot opt out of that. A request
+// that names a conflict must name a recorded conflict of its own duty,
+// and the conflict must carry a decision that authorizes exactly the
 // selection of the request: the decision was recorded by the owner and
 // epoch that held the duty at that time, and it chose the whole-switch
 // target on its line, by the one route its choice answers, with a matching
@@ -398,6 +401,10 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 // authorizes nothing.
 func checkSwitchConflict(idx *index, req SwitchRequest) error {
 	if req.ConflictRef == nil {
+		if conflict := switchOpeningConflict(idx, req.Obligation); conflict != "" {
+			return fmt.Errorf("fileversion: the opening of the duty %q has the conflict %q, "+
+				"which the switch must name: %w", req.Obligation, conflict, ErrPendingWork)
+		}
 		return nil
 	}
 	ref, err := idx.resolveRef(*req.ConflictRef)
@@ -478,6 +485,24 @@ func checkSwitchConflict(idx *index, req SwitchRequest) error {
 			state.Decision, decision.Extension.SelectionDigest, digest, ErrApprovalStale)
 	}
 	return nil
+}
+
+// switchOpeningConflict returns the ID of a conflict the opening of a duty
+// recorded, the smallest one when there are several, or an empty string
+// when the opening is clean.
+//
+// A head conflict closes the ordinary admission of its duty. The
+// projection keeps every conflict of the log, and a decision does not
+// reopen the ordinary route: the switch that answers the conflict names
+// it, and a switch that names nothing answers nothing.
+func switchOpeningConflict(idx *index, duty ObligationID) string {
+	found := ""
+	for id, conflict := range idx.ext.conflicts {
+		if conflict.Obligation == duty && (found == "" || id < found) {
+			found = id
+		}
+	}
+	return found
 }
 
 // switchConflictRoute returns the one route a conflict choice answers.
