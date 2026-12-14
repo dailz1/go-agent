@@ -65,6 +65,10 @@ var (
 	// whose enqueue failed without a verdict; the step pauses the head with
 	// PauseEnqueueUncertain.
 	ErrNotificationEnqueueUncertain = errors.New("fileversion: notice enqueue inconclusive")
+
+	// ErrNoticeNamespace is returned when the head of a queue names a thread
+	// of a session store namespace the request does not serve.
+	ErrNoticeNamespace = errors.New("fileversion: notice names another session store namespace")
 )
 
 // NoticePause is the pause that holds one notice.
@@ -151,6 +155,12 @@ type DeliveryRequest struct {
 	// CopyID names the copy whose queue is delivered.
 	CopyID string
 
+	// Namespace is the session store namespace the callback serves. A head
+	// whose thread lives in another namespace blocks the step before the
+	// thread API is entered: the destination of a notice is resolved as it
+	// was stored, never replaced by the store at hand.
+	Namespace string
+
 	// RetryPaused allows a paused head to be attempted again. Without it a
 	// paused head blocks the step and every notice behind it.
 	RetryPaused bool
@@ -184,6 +194,10 @@ const (
 	// BlockOpeningConflict: an open duty of the thread holds a recorded
 	// opening conflict.
 	BlockOpeningConflict = "openingConflict"
+
+	// BlockForeignNamespace: the thread of the head lives in a session store
+	// namespace other than the one the request serves.
+	BlockForeignNamespace = "foreignNamespace"
 )
 
 // DeliveryResult is what one delivery step did.
@@ -219,9 +233,10 @@ type DeliveryResult struct {
 // generation stays the historical fact it is while the copy has moved on.
 //
 // A paused head blocks the step unless the request asks to retry it; a
-// frozen thread, or one whose open duty holds an opening conflict, blocks
-// the step without entering the thread API. In both cases the head and
-// every later notice stay untouched.
+// frozen thread, one whose open duty holds an opening conflict, or one of
+// a session store namespace the request does not serve blocks the step
+// without entering the thread API. In both cases the head and every later
+// notice stay untouched.
 //
 // The callback then delivers the head. On success the step appends and
 // syncs the acknowledgement and only then is the head removed. On failure
@@ -233,6 +248,9 @@ type DeliveryResult struct {
 func (w *Workspace) DeliverNext(ctx context.Context, req DeliveryRequest, deliver DeliveryFunc) (DeliveryResult, error) {
 	if req.CopyID == "" {
 		return DeliveryResult{}, fmt.Errorf("fileversion: the delivery names no copy: %w", ErrInvalid)
+	}
+	if req.Namespace == "" {
+		return DeliveryResult{}, fmt.Errorf("fileversion: the delivery names no session store namespace: %w", ErrInvalid)
 	}
 	if deliver == nil {
 		return DeliveryResult{}, fmt.Errorf("fileversion: the delivery names no callback: %w", ErrInvalid)
@@ -251,6 +269,11 @@ func (w *Workspace) DeliverNext(ctx context.Context, req DeliveryRequest, delive
 			result.Reason = BlockPaused
 			result.Cause = fmt.Errorf("fileversion: the notice %q is paused (%s): %w",
 				head.Notice.NotificationID, head.Pause.Reason, ErrNotificationPaused)
+			return nil
+		case head.Notice.Thread.StoreNamespace != req.Namespace:
+			result.Reason = BlockForeignNamespace
+			result.Cause = fmt.Errorf("fileversion: the notice %q names the thread %q of the namespace %q, not the namespace %q the delivery serves: %w",
+				head.Notice.NotificationID, head.Notice.Thread.ThreadID, head.Notice.Thread.StoreNamespace, req.Namespace, ErrNoticeNamespace)
 			return nil
 		case switchThreadFrozen(idx, head.Notice.Thread):
 			result.Reason = BlockFrozen

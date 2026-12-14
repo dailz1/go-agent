@@ -14,6 +14,7 @@ package host
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -109,9 +110,10 @@ func queueNotice(t *testing.T, s *Session, handle *fileversion.Store, registrati
 	op string, thread fileversion.ThreadRef, from, to fileversion.VersionRef, generation uint64) fileversion.OutboxItem {
 	t.Helper()
 	notice := fileversion.OutboxItem{
-		NotificationID: op + "-notice", OperationID: fileversion.OperationID(op), Thread: thread, CopyID: s.copyID,
+		NotificationID: string(fileversion.ChildOperationID(fileversion.OperationID(op), "ui-notice", 0)),
+		OperationID:    fileversion.OperationID(op), Thread: thread, CopyID: s.copyID,
 		Generation: generation, OldLine: from.LineID, NewLine: to.LineID, TargetNode: to.NodeID,
-		ChangedCount: 1, TemplateVersion: 1, IdempotencyKey: "fv1:" + op,
+		ChangedCount: 1, TemplateVersion: 1, IdempotencyKey: noticeKey(s.project, thread, string(fileversion.ChildOperationID(fileversion.OperationID(op), "ui-notice", 0))),
 	}
 	text, err := fileversion.RenderSwitchNotice(s.project, 1, notice)
 	if err != nil {
@@ -131,6 +133,20 @@ func queueNotice(t *testing.T, s *Session, handle *fileversion.Store, registrati
 		},
 	}, &fileversion.BindOut{AtUTCns: 50, Generation: generation})
 	return notice
+}
+
+// noticeKey derives the idempotency key of a notice the way the lane does:
+// "fv1:" and the hex SHA-256 of the length-prefixed project, namespace,
+// thread and notification identifiers.
+func noticeKey(project string, thread fileversion.ThreadRef, notificationID string) string {
+	digest := sha256.New()
+	for _, part := range []string{project, thread.StoreNamespace, thread.ThreadID, notificationID} {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(part)))
+		digest.Write(length[:])
+		digest.Write([]byte(part))
+	}
+	return "fv1:" + hex.EncodeToString(digest.Sum(nil))
 }
 
 // freezeThread records an open duty of the first thread and freezes it
@@ -167,6 +183,14 @@ func (n *noticeFixture) pending(t *testing.T) []string {
 	return status.Notifications
 }
 
+// sameIDs reports whether the ledger waits on exactly these notifications;
+// the ledger lists them sorted, so the comparison is order-free.
+func sameIDs(got []string, want ...string) bool {
+	slices.Sort(got)
+	slices.Sort(want)
+	return slices.Equal(got, want)
+}
+
 // threadsOf lists the threads of the enqueue calls so far.
 func (n *noticeFixture) threadsOf() []string {
 	var out []string
@@ -186,7 +210,7 @@ func TestCopyOutboxTwoThreadsFreezeFailureAndBudget(t *testing.T) {
 	ctx := t.Context()
 	t.Run("two threads receive their notices in generation order", func(t *testing.T) {
 		n := newNoticeFixture(t)
-		if !slices.Equal(n.pending(t), []string{n.g.NotificationID, n.h.NotificationID}) {
+		if !sameIDs(n.pending(t), n.g.NotificationID, n.h.NotificationID) {
 			t.Fatalf("the ledger waits on %v, want g then h", n.pending(t))
 		}
 		proof := &proofStore{DurableStore: n.session.store.Store}
@@ -264,7 +288,7 @@ func TestCopyOutboxTwoThreadsFreezeFailureAndBudget(t *testing.T) {
 				t.Fatalf("%s made %d calls and reported %+v, want no call and the frozen head", name, len(n.calls), report.Blocked)
 			}
 		}
-		if !slices.Equal(n.pending(t), []string{n.g.NotificationID, n.h.NotificationID}) {
+		if !sameIDs(n.pending(t), n.g.NotificationID, n.h.NotificationID) {
 			t.Fatalf("the ledger waits on %v, want both notices", n.pending(t))
 		}
 	})
@@ -315,7 +339,7 @@ func TestCopyOutboxTwoThreadsFreezeFailureAndBudget(t *testing.T) {
 			errors.Is(blocked.Cause, ErrThreadRecordUnconfirmed) || strings.Contains(blocked.Cause.Error(), noticeMessageUnconfirmed) {
 			t.Fatalf("the block is %+v, want the budget refusal of g reported as an admission failure", blocked)
 		}
-		if !slices.Equal(n.pending(t), []string{n.g.NotificationID, n.h.NotificationID}) {
+		if !sameIDs(n.pending(t), n.g.NotificationID, n.h.NotificationID) {
 			t.Fatalf("the ledger waits on %v, want both notices", n.pending(t))
 		}
 	})
@@ -363,7 +387,7 @@ func TestDeliveryUsesReturnedIDNotReconstructed(t *testing.T) {
 	if fact.NotificationID != n.g.NotificationID || fact.QueuedID != returned || fact.SessionRef.RecordID != returned || fact.SessionRef.Seq != uint64(head.Head) {
 		t.Fatalf("the delivery is %+v, want the record %q at seq %d", fact, returned, head.Head)
 	}
-	if !slices.Equal(n.pending(t), []string{n.h.NotificationID}) {
+	if !sameIDs(n.pending(t), n.h.NotificationID) {
 		t.Fatalf("the ledger waits on %v, want h alone", n.pending(t))
 	}
 }
@@ -475,4 +499,82 @@ func TestNoticeBeforeCheckpointConfirmedOnce(t *testing.T) {
 	if len(report.Delivered) != 0 || report.Blocked != nil || len(n.calls) != 4 {
 		t.Fatalf("the drain delivered %+v with the block %+v after %d calls, want an empty queue", report.Delivered, report.Blocked, len(n.calls))
 	}
+}
+
+// TestDeliveryRefusesANoticeUnderAnotherNamespace is the reviewer's input
+// for O3: a notice whose thread lives in another session store namespace is
+// the head of the queue of the copy. The drain makes no interface call,
+// writes nothing into the store the session owns, acknowledges nothing and
+// reports the head as blocked; the notice behind it stays behind it. The
+// callback itself refuses such a notice before it touches the store.
+func TestDeliveryRefusesANoticeUnderAnotherNamespace(t *testing.T) {
+	ctx := t.Context()
+	n := newRunFixture(t)
+	s := n.session
+	handle, err := fileversion.Open(ctx, n.repo)
+	if err != nil {
+		t.Fatalf("fileversion.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = handle.Close() })
+	v := fileversion.VersionRef{LineID: n.line, NodeID: n.node}
+	dev := qaCommitNode(t, ctx, handle, "gate:dev", fileversion.NodeRequest{
+		NewLine: "dev", Parent: n.node, Changes: []fileversion.Change{{Path: "z", Src: fileversion.Source{Data: []byte("zz")}}},
+	})
+	next := fileversion.VersionRef{LineID: dev.Line, NodeID: dev.ID}
+	foreign := fileversion.ThreadRef{StoreNamespace: "foreign", ThreadID: "th-1"}
+	g := queueNotice(t, s, handle, s.registration, "gate:other", foreign, v, next, 2)
+	h := queueNotice(t, s, handle, s.registration, "gate:own", fileversion.ThreadRef{StoreNamespace: s.store.Namespace, ThreadID: "th-2"}, next, v, 3)
+	calls := 0
+	previous := enqueueInput
+	enqueueInput = func(ctx context.Context, a *agent.Agent, thread, key, text string) (agent.QueuedInputID, error) {
+		calls++
+		return previous(ctx, a, thread, key, text)
+	}
+	t.Cleanup(func() { enqueueInput = previous })
+	report, err := s.DeliverPending(ctx)
+	if err != nil {
+		t.Fatalf("DeliverPending: %v", err)
+	}
+	retried, err := s.RetryNotifications(ctx)
+	if err != nil {
+		t.Fatalf("RetryNotifications: %v", err)
+	}
+	queuedHere := queuedRecords(t, s.store.Store, "th-1")
+	status, err := s.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	for _, drain := range []DeliveryReport{report, retried} {
+		if len(drain.Delivered) != 0 || drain.Blocked == nil || drain.Blocked.NotificationID != g.NotificationID ||
+			drain.Blocked.Reason != fileversion.BlockForeignNamespace || !errors.Is(drain.Blocked.Cause, fileversion.ErrNoticeNamespace) ||
+			drain.Blocked.Pause != nil {
+			t.Fatalf("the drain delivered %+v and blocked %+v, want the foreign head blocked without a pause", drain.Delivered, drain.Blocked)
+		}
+	}
+	if calls != 0 || queuedHere != 0 ||
+		!sameIDs(status.Notifications, g.NotificationID, h.NotificationID) {
+		t.Fatalf("the drains made %d calls and queued %d records into the owned store under th-1; pending=%v",
+			calls, queuedHere, status.Notifications)
+	}
+	// The callback refuses the notice of another namespace before it
+	// reaches the kernel, whatever path calls it.
+	if _, err := s.deliverNotice(ctx, g); !errors.Is(err, fileversion.ErrNoticeNamespace) || calls != 0 {
+		t.Fatalf("the callback returned %v after %d calls for a notice of another namespace", err, calls)
+	}
+}
+
+// queuedRecords counts the input_queued records of a thread of a store.
+func queuedRecords(t *testing.T, durable DurableStore, thread string) int {
+	t.Helper()
+	records, err := durable.History(t.Context(), thread, 0)
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	count := 0
+	for _, record := range records {
+		if record.Kind == store.KindInputQueued {
+			count++
+		}
+	}
+	return count
 }

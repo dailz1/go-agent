@@ -220,7 +220,8 @@ func switchKindCases() []kindCase {
 				BindRef: ref, Thread: notice.Thread, CopyID: notice.CopyID, Generation: notice.Generation,
 				QueuedID: "queue-1",
 				SessionRef: SessionRef{
-					Thread: notice.Thread, Seq: 1, RecordID: "queue-1", Kind: "input_queued", Schema: 2, PayloadSHA256: "payload-1",
+					Thread: notice.Thread, Seq: 1, RecordID: "queue-1", Kind: "input_queued", Schema: 2,
+					PayloadSHA256: queuedPayloadDigest(notice.ExactText),
 				},
 			}, &OutboxAckOut{AtUTCns: 60})
 		}},

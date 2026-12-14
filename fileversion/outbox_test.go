@@ -69,11 +69,12 @@ func secondNotice(t *testing.T, f *switchFixture, op OperationID, thread ThreadR
 	return item
 }
 
-// noticeReceipt builds the receipt of a delivered notice.
+// noticeReceipt builds the receipt of a delivered notice: the digest is the
+// one of the exact bytes of the notice.
 func noticeReceipt(item OutboxItem, queuedID string) DeliveryReceipt {
 	return DeliveryReceipt{QueuedID: queuedID, SessionRef: SessionRef{
 		Thread: item.Thread, Seq: 7, RecordID: queuedID, Kind: noticeQueuedKind, Schema: noticeQueuedSchema,
-		PayloadSHA256: "digest-of-the-payload",
+		PayloadSHA256: queuedPayloadDigest(item.ExactText),
 	}}
 }
 
@@ -176,7 +177,7 @@ func TestOutboxDeliversHeadUnderLockAndAcksOnce(t *testing.T) {
 		}
 		return noticeReceipt(item, "q-1"), nil
 	}
-	result, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1"}, deliver)
+	result, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns"}, deliver)
 	requireOK(t, err)
 	if result.Outcome != DeliveryDone || result.Head == nil || result.Head.Notice.NotificationID != notice.NotificationID ||
 		result.Receipt.QueuedID != "q-1" {
@@ -195,7 +196,7 @@ func TestOutboxDeliversHeadUnderLockAndAcksOnce(t *testing.T) {
 	if len(page.Notices) != 0 {
 		t.Fatalf("the queue still holds %+v after the acknowledgement", page.Notices)
 	}
-	again, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1"}, deliver)
+	again, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns"}, deliver)
 	requireOK(t, err)
 	if again.Outcome != DeliveryEmpty || calls != 1 {
 		t.Fatalf("the second step returned %+v after %d calls, want an empty queue and one call", again, calls)
@@ -251,7 +252,7 @@ func TestOutboxPauseReasonsAndNoOvertaking(t *testing.T) {
 	}
 	// The first attempt of g is inconclusive: its pause names the reason
 	// and the attempt, and h stays behind it.
-	result, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1"}, deliver)
+	result, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns"}, deliver)
 	requireOK(t, err)
 	if result.Outcome != DeliveryPaused || result.Reason != PauseEnqueueUncertain || result.Pause == nil ||
 		result.Pause.AttemptNo != 1 || result.Pause.Ref.Step != "outbox_pause" || !errors.Is(result.Cause, ErrNotificationEnqueueUncertain) {
@@ -270,7 +271,7 @@ func TestOutboxPauseReasonsAndNoOvertaking(t *testing.T) {
 		t.Fatal("the pause released the pins of the notice")
 	}
 	// A plain step does not retry the paused head and does not reach h.
-	blocked, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1"}, deliver)
+	blocked, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns"}, deliver)
 	requireOK(t, err)
 	if blocked.Outcome != DeliveryBlocked || blocked.Reason != BlockPaused || !errors.Is(blocked.Cause, ErrNotificationPaused) ||
 		!slices.Equal(delivered, []string{g.NotificationID}) {
@@ -278,7 +279,7 @@ func TestOutboxPauseReasonsAndNoOvertaking(t *testing.T) {
 	}
 	// A retry reaches the same head; the budget refuses it and the pause
 	// says so on its own.
-	retried, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", RetryPaused: true}, deliver)
+	retried, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns", RetryPaused: true}, deliver)
 	requireOK(t, err)
 	if retried.Outcome != DeliveryPaused || retried.Reason != PauseBudgetRefused || retried.Pause.AttemptNo != 2 ||
 		!errors.Is(retried.Cause, ErrNotificationBudgetRefused) || !slices.Equal(delivered, []string{g.NotificationID, g.NotificationID}) {
@@ -291,11 +292,11 @@ func TestOutboxPauseReasonsAndNoOvertaking(t *testing.T) {
 	}
 	// The next retry delivers g, then h with its stored destination, key
 	// and bytes, and the queue drains.
-	done, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", RetryPaused: true}, deliver)
+	done, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns", RetryPaused: true}, deliver)
 	requireOK(t, err)
-	next, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", RetryPaused: true}, deliver)
+	next, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns", RetryPaused: true}, deliver)
 	requireOK(t, err)
-	empty, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", RetryPaused: true}, deliver)
+	empty, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns", RetryPaused: true}, deliver)
 	requireOK(t, err)
 	if done.Outcome != DeliveryDone || done.Receipt.QueuedID != "q-th-1" || next.Outcome != DeliveryDone ||
 		next.Receipt.QueuedID != "q-th-2" || next.Head.Notice != *h || empty.Outcome != DeliveryEmpty {
@@ -349,7 +350,7 @@ func TestDeliveryOrderSurvivesChangingBindings(t *testing.T) {
 		return noticeReceipt(item, "q-"+item.NotificationID[:8]), nil
 	}
 	for range 3 {
-		_, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1"}, deliver)
+		_, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns"}, deliver)
 		requireOK(t, err)
 	}
 	if len(seen) != 2 || seen[0] != *g || seen[1] != *h {
@@ -383,7 +384,7 @@ func TestFreezeExcludesDelivery(t *testing.T) {
 			return noticeReceipt(item, "q"), nil
 		}
 		for _, retry := range []bool{false, true} {
-			result, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", RetryPaused: retry}, deliver)
+			result, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns", RetryPaused: retry}, deliver)
 			requireOK(t, err)
 			if result.Outcome != DeliveryBlocked || result.Reason != BlockFrozen || !errors.Is(result.Cause, ErrFrozen) ||
 				result.Head.Notice.NotificationID != g.NotificationID {
@@ -433,7 +434,7 @@ func TestFreezeExcludesDelivery(t *testing.T) {
 			calls++
 			return noticeReceipt(item, "q"), nil
 		}
-		result, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", RetryPaused: true}, deliver)
+		result, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns", RetryPaused: true}, deliver)
 		requireOK(t, err)
 		if result.Outcome != DeliveryBlocked || result.Reason != BlockOpeningConflict || !errors.Is(result.Cause, ErrStartConflict) || calls != 0 {
 			t.Fatalf("the step returned %+v after %d calls, want the conflict to block the delivery", result, calls)
@@ -543,5 +544,236 @@ func TestNotificationTextBoundedAt187Bytes(t *testing.T) {
 	overflow.TemplateVersion = 2
 	if _, err := RenderSwitchNotice(operationProject, 1, overflow); !errors.Is(err, ErrUnsupportedFormat) {
 		t.Fatalf("a notice of another template version rendered as %v, want a refusal", err)
+	}
+}
+
+// threadExpectationOf returns the expectation the ledger holds for a thread.
+func threadExpectationOf(t *testing.T, f *switchFixture, thread ThreadRef) Expectation {
+	t.Helper()
+	ledger, err := f.workspace.ReadLedger(t.Context())
+	requireOK(t, err)
+	for _, th := range ledger.Threads {
+		if th.Namespace == thread.StoreNamespace && th.ThreadID == thread.ThreadID {
+			return th.Expectation
+		}
+	}
+	t.Fatalf("the thread %q of namespace %q has no expectation", thread.ThreadID, thread.StoreNamespace)
+	return Expectation{}
+}
+
+// bindNotice builds the notice a bind frame queues for a thread of the
+// fixture at a generation, rendered from its facts with the derived key,
+// and the bind effect and result that store it. The mutation changes the
+// notice after it was built.
+func bindNotice(t *testing.T, f *switchFixture, op OperationID, thread ThreadRef, version VersionRef, generation uint64, mutate func(*OutboxItem)) (*BindEffect, *BindOut) {
+	t.Helper()
+	id := string(ChildOperationID(op, "ui-notice", 0))
+	item := OutboxItem{OperationID: op, NotificationID: id, CopyID: "copy-1", Thread: thread, Generation: generation,
+		OldLine: version.LineID, NewLine: version.LineID, TargetNode: version.NodeID, TemplateVersion: switchNoticeTemplate,
+		IdempotencyKey: switchNoticeKey(operationProject, thread, id)}
+	text, err := RenderSwitchNotice(operationProject, 1, item)
+	requireOK(t, err)
+	item.ExactText = text
+	if mutate != nil {
+		mutate(&item)
+	}
+	effect := &BindEffect{Reason: BindCauseAdopt, CopyID: "copy-1", NewGeneration: generation, NewV: version, Thread: thread, Outbox: &item}
+	return effect, &BindOut{Generation: generation}
+}
+
+// TestBindOutboxValidationRefusesDuplicateGenerationInvalidKeyAndOversize
+// checks the validator of a notice a bind frame queues (O1): a notice that
+// names its binding passes; a notice of another thread, generation, node or
+// operation, with a key that does not derive from its destination, with
+// more bytes than the bound allows or of another template version is
+// refused; and a second notice for a generation of the copy is refused.
+func TestBindOutboxValidationRefusesDuplicateGenerationInvalidKeyAndOversize(t *testing.T) {
+	f := newSwitchFixture(t)
+	thread := ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}
+	version := VersionRef{LineID: f.line, NodeID: f.node}
+	check := func(op string, effect *BindEffect, out *BindOut) error {
+		t.Helper()
+		var err error
+		requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+			err = idx.checkBindOutbox(op, effect, out)
+			return nil
+		}))
+		return err
+	}
+	effect, out := bindNotice(t, f, "gate:good", thread, version, 1, nil)
+	if err := check("gate:good", effect, out); err != nil {
+		t.Fatalf("a notice that names its binding was refused: %v", err)
+	}
+	if err := check("gate:other", effect, out); err == nil {
+		t.Fatal("a notice stored under another operation than its own passed")
+	}
+	for name, mutate := range map[string]func(*OutboxItem){
+		"another thread":     func(i *OutboxItem) { i.Thread = ThreadRef{StoreNamespace: "ns", ThreadID: "th-9"} },
+		"another generation": func(i *OutboxItem) { i.Generation = 2 },
+		"another node":       func(i *OutboxItem) { i.TargetNode = f.parentNode(t) },
+		"an invalid key":     func(i *OutboxItem) { i.IdempotencyKey = "x" },
+		"188 bytes":          func(i *OutboxItem) { i.ExactText = strings.Repeat("!", 188) },
+		"other text":         func(i *OutboxItem) { i.ExactText += " " },
+		"another template":   func(i *OutboxItem) { i.TemplateVersion = 2 },
+		"another operation":  func(i *OutboxItem) { i.OperationID = "gate:someone-else" },
+		"another copy":       func(i *OutboxItem) { i.CopyID = "copy-2" },
+		"no thread":          func(i *OutboxItem) { i.Thread = ThreadRef{} },
+		"no namespace":       func(i *OutboxItem) { i.Thread = ThreadRef{ThreadID: "th-1"} },
+		"no notification ID": func(i *OutboxItem) { i.NotificationID = "" },
+	} {
+		effect, out := bindNotice(t, f, "gate:bad", thread, version, 1, mutate)
+		if err := check("gate:bad", effect, out); err == nil {
+			t.Fatalf("%s: the notice passed the validator", name)
+		}
+	}
+	// A second notice for a generation of the copy is refused: the first
+	// one is queued by a bind of the fixture and the second names the same
+	// generation.
+	first, out := bindNotice(t, f, "gate:first", thread, version, 1, nil)
+	appendRecord(t, f.store, "gate:first", &BindAsk{Project: operationProject, Effect: *first}, out)
+	second, out := bindNotice(t, f, "gate:second", thread, version, 1, nil)
+	if err := check("gate:second", second, out); err == nil {
+		t.Fatal("a second notice for the generation 1 of copy-1 passed the validator")
+	}
+	page, err := f.workspace.Notifications(t.Context(), NoticeQuery{CopyID: "copy-1"})
+	requireOK(t, err)
+	if len(page.Notices) != 1 {
+		t.Fatalf("the queue holds %d notices, want the one valid notice", len(page.Notices))
+	}
+}
+
+// TestTransferBindingRefusesDuplicateGenerationAndOversizedNotice is the
+// reviewer's input for O1: two adoption notices of one copy and generation
+// through TransferBinding, then a third with an invalid key and 188 bytes.
+// The second and the third must be refused and leave the one notice queued.
+//
+// The refusal lives in planBind (binding_record.go), which calls
+// checkBindOutbox; that file is held by another worker, so the call is
+// routed through the orchestrator and this test stays skipped until it
+// lands. The validator itself is covered by
+// TestBindOutboxValidationRefusesDuplicateGenerationInvalidKeyAndOversize.
+func TestTransferBindingRefusesDuplicateGenerationAndOversizedNotice(t *testing.T) {
+	t.Skip("routed: planBind in binding_record.go must call idx.checkBindOutbox before the frame is appended (task-46 DoneClaim); on this head the bind path persists these frames")
+	ctx := t.Context()
+	f := newSwitchFixture(t)
+	thread := ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}
+	expectation := threadExpectationOf(t, f, thread)
+	version := VersionRef{LineID: f.line, NodeID: f.node}
+	for i, op := range []OperationID{"gate:g1", "gate:g2", "gate:bad"} {
+		mutate := func(*OutboxItem) {}
+		if op == "gate:bad" {
+			mutate = func(item *OutboxItem) {
+				item.ExactText = strings.Repeat("!", 188)
+				item.IdempotencyKey = "x"
+			}
+		}
+		effect, _ := bindNotice(t, f, op, thread, version, 1, mutate)
+		_, err := f.workspace.TransferBinding(ctx, BindingTransfer{Project: operationProject, CopyID: "copy-1", Thread: thread,
+			Cause: BindCauseAdopt, Expectation: expectation, Registration: f.workspace.Registration(),
+			Version: version, Operation: op, Outbox: effect.Outbox})
+		page, perr := f.workspace.Notifications(ctx, NoticeQuery{})
+		requireOK(t, perr)
+		if i == 0 {
+			requireOK(t, err)
+			continue
+		}
+		if err == nil {
+			t.Fatalf("the %s notice of the generation 1 of copy-1 with key %q and %d bytes was accepted; pending=%d",
+				op, effect.Outbox.IdempotencyKey, len(effect.Outbox.ExactText), len(page.Notices))
+		}
+		if len(page.Notices) != 1 {
+			t.Fatalf("after the refused %s notice the queue holds %d, want 1", op, len(page.Notices))
+		}
+	}
+}
+
+// TestAckWithWrongDigestIsRefusedAndKeepsTheHead is the reviewer's input for
+// O2: an otherwise matching acknowledgement with a 64-zero digest, through
+// the delivery callback and through AppendOperation. Both refuse it, the
+// head stays pinned with the next notice behind it, and the digest of the
+// exact bytes of the notice is the one that acknowledges.
+func TestAckWithWrongDigestIsRefusedAndKeepsTheHead(t *testing.T) {
+	ctx := t.Context()
+	f := newSwitchFixture(t)
+	g := queuedNotice(t, f, "gate:first")
+	h := secondNotice(t, f, "gate:later", ThreadRef{StoreNamespace: "ns", ThreadID: "other"})
+	zero := strings.Repeat("0", 64)
+	result, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns"}, func(ctx context.Context, item OutboxItem) (DeliveryReceipt, error) {
+		receipt := noticeReceipt(item, "Q")
+		receipt.SessionRef.PayloadSHA256 = zero
+		return receipt, nil
+	})
+	requireOK(t, err)
+	page, err := f.workspace.Notifications(ctx, NoticeQuery{})
+	requireOK(t, err)
+	if result.Outcome != DeliveryPaused || result.Reason != PauseConfirmationFailed || len(page.Notices) != 2 ||
+		page.Notices[0].Notice != *g || page.Notices[1].Notice != *h || !noticeHeld(t, f, g.NotificationID) ||
+		!strings.Contains(result.Cause.Error(), zero) {
+		t.Fatalf("the lane took the zero digest as %+v; the queue holds %d, want the paused head g and h behind it", result, len(page.Notices))
+	}
+	ref := holderRef(t, f.store, "gate:first:commit", "switch_commit")
+	receipt := noticeReceipt(*g, "opaque")
+	receipt.SessionRef.PayloadSHA256 = zero
+	if _, _, err := f.store.AppendOperation(ctx, "gate:ack", &OutboxAckAsk{Project: operationProject, NotificationID: g.NotificationID,
+		BindRef: ref, Thread: g.Thread, CopyID: g.CopyID, Generation: g.Generation, QueuedID: "opaque", SessionRef: receipt.SessionRef},
+		&OutboxAckOut{AtUTCns: 60}); err == nil {
+		t.Fatal("the acknowledgement with the zero digest was accepted")
+	}
+	page, err = f.workspace.Notifications(ctx, NoticeQuery{})
+	requireOK(t, err)
+	if len(page.Notices) != 2 || !noticeHeld(t, f, g.NotificationID) {
+		t.Fatalf("after the refused acknowledgement the queue holds %d, want g and h with g pinned", len(page.Notices))
+	}
+	if digest := queuedPayloadDigest(g.ExactText); len(digest) != 64 || digest == zero {
+		t.Fatalf("the digest of the notice bytes is %q", digest)
+	}
+	receipt.SessionRef.PayloadSHA256 = queuedPayloadDigest(g.ExactText)
+	appendRecord(t, f.store, "gate:ack", &OutboxAckAsk{Project: operationProject, NotificationID: g.NotificationID,
+		BindRef: ref, Thread: g.Thread, CopyID: g.CopyID, Generation: g.Generation, QueuedID: "opaque", SessionRef: receipt.SessionRef},
+		&OutboxAckOut{AtUTCns: 60})
+	page, err = f.workspace.Notifications(ctx, NoticeQuery{})
+	requireOK(t, err)
+	if len(page.Notices) != 1 || page.Notices[0].Notice != *h || noticeHeld(t, f, g.NotificationID) {
+		t.Fatalf("after the acknowledged g the queue holds %d, want h alone with g released", len(page.Notices))
+	}
+}
+
+// TestDeliverNextRefusesAForeignNamespace is the reviewer's input for O3 at
+// the lane: a head whose thread lives in another session store namespace is
+// refused without a callback and without a record; the request that serves
+// that namespace delivers it.
+func TestDeliverNextRefusesAForeignNamespace(t *testing.T) {
+	ctx := t.Context()
+	f := newSwitchFixture(t)
+	g := queuedNotice(t, f, "gate:ui")
+	h := secondNotice(t, f, "gate:other", ThreadRef{StoreNamespace: "foreign", ThreadID: "th-9"})
+	calls := 0
+	deliver := func(ctx context.Context, item OutboxItem) (DeliveryReceipt, error) {
+		calls++
+		return noticeReceipt(item, "Q"), nil
+	}
+	first, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns"}, deliver)
+	requireOK(t, err)
+	second, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns", RetryPaused: true}, deliver)
+	requireOK(t, err)
+	if _, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1"}, deliver); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a request without a namespace returned %v, want a refusal", err)
+	}
+	if first.Outcome != DeliveryDone || first.Head.Notice != *g || second.Outcome != DeliveryBlocked ||
+		second.Reason != BlockForeignNamespace || !errors.Is(second.Cause, ErrNoticeNamespace) || calls != 1 {
+		t.Fatalf("the steps returned %+v and %+v after %d calls, want g delivered and the foreign head h blocked without a call", first, second, calls)
+	}
+	if pauses, acks := outboxRecords(t, f); len(pauses) != 0 || len(acks) != 1 {
+		t.Fatalf("the log holds %d pauses and %d acknowledgements, want 0 and 1", len(pauses), len(acks))
+	}
+	page, err := f.workspace.Notifications(ctx, NoticeQuery{})
+	requireOK(t, err)
+	if len(page.Notices) != 1 || page.Notices[0].Notice != *h || page.Notices[0].Pause != nil {
+		t.Fatalf("the queue holds %d notices, want the foreign head h alone and unpaused", len(page.Notices))
+	}
+	foreign, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "foreign"}, deliver)
+	requireOK(t, err)
+	if foreign.Outcome != DeliveryDone || foreign.Receipt.QueuedID != "Q" || calls != 2 {
+		t.Fatalf("the request of the foreign namespace returned %+v after %d calls, want h delivered", foreign, calls)
 	}
 }

@@ -83,7 +83,8 @@ type BlockedNotice struct {
 	Thread fileversion.ThreadRef
 
 	// Reason is a pause reason when the drain paused the head itself, or
-	// "paused", "frozen" or "openingConflict" when the head blocked it.
+	// "paused", "frozen", "openingConflict" or "foreignNamespace" when the
+	// head blocked it.
 	Reason string
 
 	// Cause is the delivery failure of the pause, or the refusal of the
@@ -137,7 +138,7 @@ func (s *Session) drainNotices(ctx context.Context, retryPaused bool) (DeliveryR
 		err := s.withProject(func() error {
 			var err error
 			step, err = s.workspace.DeliverNext(ctx,
-				fileversion.DeliveryRequest{CopyID: s.copyID, RetryPaused: retryPaused}, s.deliverNotice)
+				fileversion.DeliveryRequest{CopyID: s.copyID, Namespace: s.store.Namespace, RetryPaused: retryPaused}, s.deliverNotice)
 			return err
 		})
 		if err != nil {
@@ -179,12 +180,23 @@ func (s *Session) drainNotices(ctx context.Context, retryPaused bool) (DeliveryR
 // stored bytes under the stored key, then finds the record the enqueue
 // returned and confirms it durable.
 //
+// The notice must name a thread of the session store the session owns: a
+// notice of another namespace is refused before the store at hand is
+// touched, because a record of this store would never confirm a notice
+// that was stored for another. The lane blocks such a head before the
+// callback runs; the check here holds for a caller that reaches the
+// callback on another path.
+//
 // A refusal of the admission budget keeps the kernel's error and carries
 // the budget class of the lane. Every other failure of the enqueue ended
 // without a verdict and carries the uncertain class. A failure after the
 // enqueue, a missing or mismatched record or a failed sync, is an
 // unconfirmed queue record.
 func (s *Session) deliverNotice(ctx context.Context, notice fileversion.OutboxItem) (fileversion.DeliveryReceipt, error) {
+	if notice.Thread.StoreNamespace != s.store.Namespace {
+		return fileversion.DeliveryReceipt{}, fmt.Errorf("fileversion/host: the notice names the thread %q of the namespace %q, the session owns %q: %w",
+			notice.Thread.ThreadID, notice.Thread.StoreNamespace, s.store.Namespace, fileversion.ErrNoticeNamespace)
+	}
 	queued, err := enqueueInput(ctx, s.managed, notice.Thread.ThreadID, notice.IdempotencyKey, notice.ExactText)
 	if err != nil {
 		if errors.Is(err, agent.ErrInputTooLarge) {

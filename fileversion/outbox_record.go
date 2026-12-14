@@ -2,6 +2,9 @@ package fileversion
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -183,8 +186,9 @@ func noticeNamedBy(frame noticeFrame, notificationID string, thread ThreadRef, c
 // checkQueuedConfirmation checks that a receipt confirms the queue record
 // of a notice: the identifier the enqueue returned, and an input_queued
 // record of schema 2 whose record ID is that identifier, in the thread the
-// notice names. The payload digest is the host's statement about the bytes
-// it confirmed; the lane only requires that it is stated.
+// notice names, whose raw payload is the kernel's encoding of the exact
+// bytes of the notice. The digest is compared with the digest of those
+// bytes: a stated digest that is not theirs confirms nothing.
 func checkQueuedConfirmation(item OutboxItem, queuedID string, ref SessionRef) error {
 	if queuedID == "" || ref.RecordID == "" || ref.PayloadSHA256 == "" {
 		return fmt.Errorf("the confirmation names no queue record")
@@ -195,7 +199,35 @@ func checkQueuedConfirmation(item OutboxItem, queuedID string, ref SessionRef) e
 			"not the returned queue record %q of the notice in thread %q",
 			ref.Kind, ref.RecordID, ref.Schema, ref.Thread.ThreadID, queuedID, item.Thread.ThreadID)
 	}
+	if want := queuedPayloadDigest(item.ExactText); ref.PayloadSHA256 != want {
+		return fmt.Errorf("the confirmation carries the digest %s, not the digest %s of the exact bytes of the notice",
+			ref.PayloadSHA256, want)
+	}
 	return nil
+}
+
+// QueuedInputPayload is the encoding of the payload of an input_queued
+// record the kernel writes for an enqueued input: {input: text}. The lane
+// and the host compare the stored payload and its digest against it.
+func QueuedInputPayload(text string) ([]byte, error) {
+	payload, err := json.Marshal(struct {
+		Input string `json:"input"`
+	}{Input: text})
+	if err != nil {
+		return nil, fmt.Errorf("fileversion: encode the queued input: %w", err)
+	}
+	return payload, nil
+}
+
+// queuedPayloadDigest is the SHA-256 of the queued input payload of a
+// text, in lowercase hex.
+func queuedPayloadDigest(text string) string {
+	payload, err := QueuedInputPayload(text)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }
 
 // planOutboxPause records why the delivery of the head of a copy's queue
@@ -264,4 +296,58 @@ func (idx *index) planOutboxAck(_ record, ask *OutboxAckAsk, _ *OutboxAckOut) (r
 // outboxHolderKey is the holder key of the pins one notification holds.
 func outboxHolderKey(notificationID string) string {
 	return "outbox:" + notificationID
+}
+
+// checkBindOutbox checks a notice a bind frame queues against the frame
+// that stores it, the way the switch commit checks its own: the notice
+// names the operation, the copy, the thread, the generation, the old and
+// the new line and the target node of the binding; its identifier is the
+// ui-notice child of the operation; its key derives from its destination;
+// its template is the one this build renders; its bytes render from its
+// facts within the bound; and the copy holds no other notice for the
+// generation. The planBind planner of the binding lane calls it before the
+// frame is appended, so a bind that queues a notice is refused as a whole
+// when the notice fails any of these checks.
+func (idx *index) checkBindOutbox(op string, effect *BindEffect, out *BindOut) error {
+	item := effect.Outbox
+	if item == nil {
+		return nil
+	}
+	copyState, ok := idx.ext.copies[effect.CopyID]
+	if !ok {
+		return fmt.Errorf("copy %q is not registered", effect.CopyID)
+	}
+	oldLine := copyState.Line
+	if effect.OldV != nil {
+		oldLine = effect.OldV.LineID
+	}
+	if item.OperationID != OperationID(op) || item.Thread.ThreadID == "" || item.Thread.StoreNamespace == "" ||
+		item.Thread != effect.Thread || item.CopyID != effect.CopyID || item.Generation != out.Generation ||
+		item.OldLine != oldLine || item.NewLine != effect.NewV.LineID || item.TargetNode == 0 ||
+		item.TargetNode != effect.NewV.NodeID || !idx.alive(item.TargetNode) {
+		return fmt.Errorf("the notice does not name the binding it is stored in")
+	}
+	if item.NotificationID != string(ChildOperationID(item.OperationID, "ui-notice", 0)) {
+		return fmt.Errorf("the notice ID is not the one of its operation")
+	}
+	project := idx.projectName()
+	if item.IdempotencyKey != switchNoticeKey(project, item.Thread, item.NotificationID) {
+		return fmt.Errorf("the notice key does not derive from its destination")
+	}
+	if len(item.ExactText) > maxSwitchNoticeBytes {
+		return fmt.Errorf("the notice carries %d bytes, past the bound of %d: %w",
+			len(item.ExactText), maxSwitchNoticeBytes, ErrOutputLimit)
+	}
+	text, err := renderSwitchNotice(project, copyState.Code, item)
+	if err != nil {
+		return err
+	}
+	if text != item.ExactText {
+		return fmt.Errorf("the notice text does not render from its facts")
+	}
+	prior, err := idx.priorNotices()
+	if err != nil {
+		return err
+	}
+	return idx.checkOneNoticePerGeneration(item, prior)
 }

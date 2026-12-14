@@ -29,13 +29,6 @@ import (
 // when its durability was not confirmed.
 var ErrThreadRecordUnconfirmed = errors.New("fileversion/host: thread record unconfirmed")
 
-// queuedInputPayload is the kernel's encoding of an input_queued payload
-// (agent/steering.go, inputQueuedPayload): {input: text}. The comparison
-// with the stored payload is byte for byte.
-type queuedInputPayload struct {
-	Input string `json:"input"`
-}
-
 // consumedInputs is the kernel's encoding of an input_consumed payload: the
 // queue entries a drain took into the history.
 type consumedInputs struct {
@@ -54,7 +47,9 @@ func confirmQueuedRecord(ctx context.Context, durable DurableStore, thread filev
 	if err != nil {
 		return fileversion.SessionRef{}, fmt.Errorf("%w: read the log of thread %q: %w", ErrThreadRecordUnconfirmed, thread.ThreadID, err)
 	}
-	payload, err := json.Marshal(queuedInputPayload{Input: text})
+	// The stored payload is compared byte for byte with the encoding of
+	// {input: text} the lane also digests for the acknowledgement.
+	payload, err := fileversion.QueuedInputPayload(text)
 	if err != nil {
 		return fileversion.SessionRef{}, fmt.Errorf("%w: encode the notice: %w", ErrThreadRecordUnconfirmed, err)
 	}
