@@ -1,5 +1,18 @@
 package fileversion
 
+import "strconv"
+
+// The reservation classes of the typed operation records: the pins a
+// holder declares over seats, threads, stages and the line IDs and names a
+// pending switch preparation reserved.
+const (
+	reservationLine     = "line"
+	reservationLineName = "line-name"
+)
+
+// lineReservationID names the reservation of one reserved line ID.
+func lineReservationID(line LineID) string { return strconv.FormatUint(uint64(line), 10) }
+
 // extIndex is the projection of the typed operation records: the records
 // themselves, the obligations, the copies, the reservations and the three
 // reference classes.

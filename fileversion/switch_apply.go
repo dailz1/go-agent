@@ -122,6 +122,7 @@ func (w *Workspace) checkSwitchSavedSource(ctx context.Context, req SwitchApplyR
 	var savedOut BoundarySavedOut
 	var request SwitchRequestAsk
 	var copyState copyState
+	var duty *obligationState
 	err := w.store.withReadIndex(ctx, func(idx *index) error {
 		info, ok := idx.ext.records[recordKey(string(plan.Operation)+":source", "boundary_saved")]
 		if !ok {
@@ -153,17 +154,49 @@ func (w *Workspace) checkSwitchSavedSource(ctx context.Context, req SwitchApplyR
 			return fmt.Errorf("fileversion: the copy %q is not registered: %w", plan.Copy.CopyID, ErrNotFound)
 		}
 		copyState = *state
+		// The live authority of the duty: its holder and its freeze are
+		// read again here, under the lock, right before the plan arms.
+		if request.Base.Obligation != nil {
+			d, ok := idx.ext.obligations[string(*request.Base.Obligation)]
+			if !ok {
+				return fmt.Errorf("fileversion: the duty %q is not open: %w", *request.Base.Obligation, ErrNotFound)
+			}
+			duty = d
+		}
+		if switchThreadFrozen(idx, request.Base.Thread) {
+			return fmt.Errorf("fileversion: the thread %q is frozen: %w", request.Base.Thread.ThreadID, ErrPendingWork)
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	// The binding, the owner and the duty are live facts: the copy is still
+	// bound where the plan found it, the holder still holds the duty, and
+	// nobody saved, bound or froze the copy after the plan was made.
 	if copyState.Generation != plan.Copy.Generation {
 		return nil, fmt.Errorf("fileversion: the copy %q is at generation %d, the plan names %d: %w",
 			plan.Copy.CopyID, copyState.Generation, plan.Copy.Generation, ErrGenerationChanged)
 	}
 	if copyState.Registration.RegistrationID != plan.Copy.RegistrationID {
 		return nil, fmt.Errorf("fileversion: the copy %q belongs to another root: %w", plan.Copy.CopyID, ErrRootChanged)
+	}
+	if copyState.Node != 0 && copyState.Node != plan.Source && copyState.Node != plan.Head {
+		return nil, fmt.Errorf("fileversion: the copy %q is bound to the node %v, the plan was made at %v: %w",
+			plan.Copy.CopyID, copyState.Node, plan.Head, ErrBindingConfirmationRequired)
+	}
+	if copyState.Line != 0 && copyState.Line != plan.SourceV.LineID && copyState.Line != saved.SourceV.LineID {
+		return nil, fmt.Errorf("fileversion: the copy %q is on the line %v, the plan was made on %v: %w",
+			plan.Copy.CopyID, copyState.Line, saved.SourceV.LineID, ErrBindingConfirmationRequired)
+	}
+	if duty != nil {
+		if duty.Owner != plan.Owner {
+			return nil, fmt.Errorf("fileversion: the duty %q belongs to the holder %q at the epoch %d, the plan was made by %q at the epoch %d: %w",
+				plan.Obligation, duty.Owner.HolderID, duty.Owner.ClaimEpoch, plan.Owner.HolderID, plan.Owner.ClaimEpoch, ErrInvalid)
+		}
+		if duty.Copy != plan.Copy {
+			return nil, fmt.Errorf("fileversion: the duty %q belongs to another copy state: %w", plan.Obligation, ErrInvalid)
+		}
 	}
 	if saved.Image == nil || saved.Image.NodeID != plan.Source || saved.Image.Tree != plan.SourceTree {
 		return nil, fmt.Errorf("fileversion: the plan names the source %v with the tree %q, the saved boundary holds %v with the tree %q: %w",
@@ -200,10 +233,36 @@ func (w *Workspace) checkSwitchSavedSource(ctx context.Context, req SwitchApplyR
 		return nil, fmt.Errorf("fileversion: the plan scope hash %q disagrees with the recorded scope %q: %w",
 			plan.Scope.Hash, request.Base.ScopeHash, ErrApprovalStale)
 	}
+	// The scope is recomputed from the rules the request froze: a plan
+	// whose scope rules differ from the recorded request narrowed or
+	// widened the scope under the same hash. The hash is derived from the
+	// rules and the never list, so a plan scope that does not reproduce
+	// the recorded hash is not the recorded scope.
+	computed, err := scopeDigest(ScanScope{Rules: plan.Scope.Rules, Never: plan.Scope.Never})
+	if err != nil {
+		return nil, fmt.Errorf("fileversion: digest the scope of the plan: %w", err)
+	}
+	if computed != request.Base.ScopeHash {
+		return nil, fmt.Errorf("fileversion: the plan scope digests %q, the recorded scope is %q: %w",
+			computed, request.Base.ScopeHash, ErrApprovalStale)
+	}
 	if req.Consent.SourceR != (Registration{}) && req.Consent.SourceR != request.Base.Registration {
 		return nil, fmt.Errorf("fileversion: the consent registration disagrees with the recorded switch request: %w", ErrApprovalStale)
 	}
-	return request.ConflictRef, nil
+	// A conflict reference on the consent has to be the one the recorded
+	// request named. A consent that names none inherits the recorded one:
+	// the decision the request answered is the decision the approval covers.
+	recorded := request.ConflictRef
+	named := req.Consent.ConflictRef
+	if recorded != nil && named != nil && *recorded != *named {
+		return nil, fmt.Errorf("fileversion: the consent names the conflict %v, the recorded request named %v: %w",
+			*named, *recorded, ErrApprovalStale)
+	}
+	if recorded == nil && named != nil {
+		return nil, fmt.Errorf("fileversion: the consent names the conflict %v, the recorded request named none: %w",
+			*named, ErrApprovalStale)
+	}
+	return recorded, nil
 }
 
 // imageTree returns the tree of an optional image, empty when absent.
@@ -270,6 +329,13 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 	if err := w.preflightSwitch(ctx, req, rows); err != nil {
 		return SwitchApplyOutcome{}, err
 	}
+	// A resident program of the copy is loaded against the tree this plan
+	// produces, never against a tree the caller picked: the load a switch
+	// proves names the result of the plan, and a copy with a resident
+	// program is never switched without one.
+	if err := w.checkSwitchLoad(ctx, req, rows); err != nil {
+		return SwitchApplyOutcome{}, err
+	}
 	reservations, err := w.reserveSwitchCapacity(ctx, req, rows)
 	if err != nil {
 		return SwitchApplyOutcome{}, err
@@ -312,6 +378,63 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 		outcome.Load = &evidence
 	}
 	return outcome, nil
+}
+
+// checkSwitchLoad binds the load of a resident program to the result of
+// the plan.
+//
+// A copy with a resident program needs the load: the restore changed the
+// bytes the program holds, and a program left on another tree is a loss
+// waiting to happen. The load the request carries names the tree the plan
+// produces, which is the verified target for a whole switch and the
+// private candidate of a single-file switch, and the program it loads is
+// the program of the copy. A load for another tree or another program is
+// refused before any preparation or write.
+func (w *Workspace) checkSwitchLoad(ctx context.Context, req SwitchApplyRequest, rows []switchRow) error {
+	var resident *programState
+	err := w.store.withReadIndex(ctx, func(idx *index) error {
+		for _, program := range idx.ext.programs {
+			if program.Copy.CopyID == req.Plan.Copy.CopyID && program.ResidentLoaded {
+				copy := *program
+				resident = &copy
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if resident == nil {
+		return nil
+	}
+	if req.Load == nil || req.Proof == nil {
+		return fmt.Errorf("fileversion: the copy %q holds the resident program %q: the switch needs its load and proof: %w",
+			req.Plan.Copy.CopyID, resident.InstanceID, ErrLoadUnconfirmed)
+	}
+	if req.Load.TargetProgram.InstanceID != resident.InstanceID ||
+		req.Load.TargetProgram.EngineeringProjectID != resident.EngineeringProjectID {
+		return fmt.Errorf("fileversion: the load names the program %q, the copy holds %q: %w",
+			req.Load.TargetProgram.InstanceID, resident.InstanceID, ErrLoadUnconfirmed)
+	}
+	result, err := w.switchResultTree(ctx, req.Plan, rows)
+	if err != nil {
+		return err
+	}
+	if req.Load.ExpectedTree != result {
+		return fmt.Errorf("fileversion: the load expects the tree %q, the plan produces %q: %w",
+			req.Load.ExpectedTree, result, ErrLoadUnconfirmed)
+	}
+	return nil
+}
+
+// switchResultTree returns the tree the plan produces on the site.
+func (w *Workspace) switchResultTree(ctx context.Context, plan SwitchPlan, rows []switchRow) (string, error) {
+	image, staged, err := w.switchResultImage(ctx, plan, rows)
+	if err != nil {
+		return "", err
+	}
+	w.store.discardStaged(staged)
+	return image.Tree, nil
 }
 
 // verifySwitchTarget reads the target of a switch back.
@@ -370,6 +493,31 @@ func checkSwitchApproval(req SwitchApplyRequest) error {
 	consent := req.Consent
 	if consent.Principal == "" {
 		return fmt.Errorf("fileversion: the switch has no consent: %w", ErrApprovalRequired)
+	}
+	// The consent names who decided, for which actor and on which root.
+	// An invented principal, a missing decision, a blank actor and a blank
+	// root are no identity, and a model consent carries its grant and its
+	// call or it is not a model consent.
+	switch consent.Principal {
+	case "ui":
+	case "model":
+		if consent.ModelGrant == nil || consent.Call == nil {
+			return fmt.Errorf("fileversion: the model consent carries no grant or no call: %w", ErrApprovalRequired)
+		}
+	default:
+		return fmt.Errorf("fileversion: the consent names the unknown principal %q: %w", consent.Principal, ErrApprovalRequired)
+	}
+	if consent.DecisionID == "" {
+		return fmt.Errorf("fileversion: the consent names no decision: %w", ErrApprovalRequired)
+	}
+	if consent.ActorT == (ThreadRef{}) || consent.ActorT != req.Plan.Thread {
+		return fmt.Errorf("fileversion: the consent names the actor %q/%q, the plan belongs to %q/%q: %w",
+			consent.ActorT.StoreNamespace, consent.ActorT.ThreadID,
+			req.Plan.Thread.StoreNamespace, req.Plan.Thread.ThreadID, ErrApprovalStale)
+	}
+	if consent.SourceR == (Registration{}) || consent.SourceR.RegistrationID != req.Plan.Copy.RegistrationID {
+		return fmt.Errorf("fileversion: the consent names the root %q, the plan names %q: %w",
+			consent.SourceR.RegistrationID, req.Plan.Copy.RegistrationID, ErrApprovalStale)
 	}
 	if consent.SourceC.CopyID != req.Plan.Copy.CopyID {
 		return fmt.Errorf("fileversion: the consent belongs to the copy %q, the plan names %q: %w",
@@ -436,6 +584,12 @@ func checkSwitchApproval(req SwitchApplyRequest) error {
 		return fmt.Errorf("fileversion: the grant names the source %v, the plan saved %v: %w",
 			req.Grant.SourceV, req.Plan.SourceV, ErrApprovalStale)
 	}
+	// A grant that names a target node names the selected target, or it
+	// authorizes another switch.
+	if req.Grant.TargetNode != nil && *req.Grant.TargetNode != req.Plan.Target.NodeID {
+		return fmt.Errorf("fileversion: the grant names the target %v, the plan selected %v: %w",
+			*req.Grant.TargetNode, req.Plan.Target.NodeID, ErrApprovalStale)
+	}
 	if req.Grant.PlanOrScopeDigest != seal.Digest {
 		return fmt.Errorf("fileversion: the grant names the plan %q, the rows seal %q: %w",
 			req.Grant.PlanOrScopeDigest, seal.Digest, ErrApprovalStale)
@@ -493,6 +647,13 @@ func (w *Workspace) buildSwitchRows(ctx context.Context, seat *Seat, plan Switch
 	}
 	slices.Sort(paths)
 	paths = switchSelectionPaths(plan.Selection, paths)
+	// The frozen scope narrows the selection: a path the rules do not
+	// include is neither restored nor deleted, whatever the selection says.
+	if len(plan.Scope.Rules.OrdinaryIncludes) > 0 || len(plan.Scope.Rules.Excludes) > 0 || len(plan.Scope.Never) > 0 {
+		paths = slices.DeleteFunc(paths, func(name string) bool {
+			return plan.Scope.Excluded(name) || !plan.Scope.InScope(name)
+		})
+	}
 	var rows []switchRow
 	for _, name := range paths {
 		row, ok, err := w.switchRowFor(ctx, seat, plan, name, desired)
@@ -550,6 +711,13 @@ func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan,
 	}
 	slices.Sort(allPaths)
 	selected := switchSelectionPaths(plan.Selection, allPaths)
+	// The frozen scope narrows the selection: a path the rules do not
+	// include is neither restored nor deleted, whatever the selection says.
+	if len(plan.Scope.Rules.OrdinaryIncludes) > 0 {
+		selected = slices.DeleteFunc(selected, func(name string) bool {
+			return plan.Scope.Excluded(name) || !plan.Scope.InScope(name)
+		})
+	}
 	allowedFiles := make(map[string]bool, len(selected))
 	allowedParents := map[string]bool{}
 	for _, name := range selected {
@@ -625,13 +793,23 @@ func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan,
 	}
 	// A whole or directory switch restores the selected subtree exactly:
 	// every path the saved source holds and the target does not hold leaves
-	// the site. Iterating selected keeps the error deterministic.
+	// the site. Iterating selected keeps the error deterministic. A deletion
+	// is still a write into the scope: a source-only path the frozen scope
+	// does not include is never deleted, and it is never a row.
 	if plan.Selection.Action == switchActionWhole || plan.Selection.Action == switchActionDirectory {
 		for _, name := range selected {
 			if sourceOnly[name] && !seenFiles[name] {
 				return nil, fmt.Errorf("fileversion: the plan omits the deletion of the source-only path %q: %w",
 					name, ErrInvalid)
 			}
+		}
+	}
+	// Every row has to be inside the frozen scope: the hash is derived
+	// from the rules, so the rules decide what the switch may touch.
+	for _, row := range rows {
+		if plan.Scope.Excluded(row.path) || (len(plan.Scope.Rules.OrdinaryIncludes) > 0 && !plan.Scope.InScope(row.path)) {
+			return nil, fmt.Errorf("fileversion: the row %q is outside the frozen scope of the switch: %w",
+				row.path, ErrUnsupportedPathType)
 		}
 	}
 	return rows, nil
@@ -647,8 +825,15 @@ func validateSwitchPlanRow(approved PlanRow, action string, allowedFiles, allowe
 			return fmt.Errorf("fileversion: the parent row %q does not belong to the selection: %w",
 				approved.Path, ErrInvalid)
 		}
-		if approved.DesiredF == nil || approved.DesiredF.Type != fileTypeDirectory {
-			return fmt.Errorf("fileversion: the parent row %q does not name a directory: %w",
+		// A parent row names the exact directory the plan creates and the
+		// exact absence it expects: no object, no size, a real mode.
+		if approved.DesiredF == nil || approved.DesiredF.Type != fileTypeDirectory ||
+			approved.DesiredF.Blob != nil || approved.DesiredF.Size != 0 || approved.DesiredF.Mode == 0 || approved.DesiredF.Mode&^0o7777 != 0 {
+			return fmt.Errorf("fileversion: the parent row %q does not name an exact directory state: %w",
+				approved.Path, ErrInvalid)
+		}
+		if approved.ExpectedF.Type != fileTypeAbsent || approved.ExpectedF.Blob != nil || approved.ExpectedF.Size != 0 || approved.ExpectedF.Mode != 0 {
+			return fmt.Errorf("fileversion: the parent row %q does not expect an exact absence: %w",
 				approved.Path, ErrInvalid)
 		}
 		return nil
@@ -675,8 +860,10 @@ func validateSwitchPlanRow(approved PlanRow, action string, allowedFiles, allowe
 			return fmt.Errorf("fileversion: the row %q requests %q for a path the target does not hold: %w",
 				approved.Path, action, ErrInvalid)
 		}
-		if approved.DesiredF != nil && approved.DesiredF.Type != fileTypeAbsent {
-			return fmt.Errorf("fileversion: the delete row %q names a non-absent desired state: %w",
+		// A deletion names the exact absent state it wants: a delete row
+		// without a desired state proves nothing about the absence.
+		if approved.DesiredF == nil || approved.DesiredF.Type != fileTypeAbsent {
+			return fmt.Errorf("fileversion: the delete row %q names no absent desired state: %w",
 				approved.Path, ErrInvalid)
 		}
 		return nil
@@ -868,6 +1055,13 @@ func (w *Workspace) preflightSwitch(ctx context.Context, req SwitchApplyRequest,
 		}
 	}
 	seenParent := map[string]bool{}
+	// The ordinal the write service will give every row: it numbers every
+	// row of the plan, the checked no-write rows included, so the bound on
+	// writes is agreed against that numbering before anything is written.
+	if req.Limits.MaxWrites > 0 && int64(len(rows)) > req.Limits.MaxWrites {
+		return fmt.Errorf("fileversion: the plan names %d rows, past the bound of %d writes: %w",
+			len(rows), req.Limits.MaxWrites, ErrOutputLimit)
+	}
 	writes := int64(0)
 	if req.Limits.MaxPaths > 0 && int64(len(rows)) > req.Limits.MaxPaths {
 		return fmt.Errorf("fileversion: the plan names %d paths, past the bound of %d: %w",
@@ -963,6 +1157,9 @@ func (w *Workspace) preflightSwitch(ctx context.Context, req SwitchApplyRequest,
 // path of the plan is a directory the site holds now or a parent an
 // earlier row of the plan creates.
 func preflightAncestors(root writeDir, name string, parents, seenParent map[string]bool) error {
+	// The whole chain is inspected: the nearest directory that exists does
+	// not end the check, because a link or a file further up is still an
+	// ancestor the write would install through.
 	for current := path.Dir(name); current != "." && current != "/"; current = path.Dir(current) {
 		info, err := root.Lstat(current)
 		switch {
@@ -973,7 +1170,6 @@ func preflightAncestors(root writeDir, name string, parents, seenParent map[stri
 			if !info.IsDir() {
 				return fmt.Errorf("fileversion: the ancestor %q is not a directory: %w", current, ErrUnsupportedPathType)
 			}
-			return nil
 		case errors.Is(err, fs.ErrNotExist):
 			if !parents[current] {
 				return fmt.Errorf("fileversion: the ancestor %q of %q does not exist and the plan creates none: %w",
@@ -1002,6 +1198,7 @@ func (w *Workspace) reserveSwitchCapacity(ctx context.Context, req SwitchApplyRe
 	}
 	var need int64
 	var inodes uint64
+	var recovery int64
 	for _, row := range rows {
 		if row.action == writeActionDelete {
 			continue
@@ -1009,18 +1206,39 @@ func (w *Workspace) reserveSwitchCapacity(ctx context.Context, req SwitchApplyRe
 		need += int64(len(row.data))
 		inodes++
 	}
+	// The recovery space protects the old content the writes replace: the
+	// bytes the site holds at every row that really writes. A sample of
+	// the free space is not a reservation, and neither is a recovery
+	// allocation of zero over content that is about to be destroyed.
+	for _, row := range rows {
+		if row.action == "" || row.action == writeActionEnsureParent || row.action == writeActionDelete {
+			continue
+		}
+		recovery += int64(row.row.ExpectedF.Size)
+	}
+	if req.Limits.MaxRecoveryBytes > 0 && recovery > req.Limits.MaxRecoveryBytes {
+		return nil, fmt.Errorf("fileversion: the switch needs %d bytes of recovery space, past the bound of %d: %w",
+			recovery, req.Limits.MaxRecoveryBytes, ErrOutputLimit)
+	}
 	allocations := make([]Allocation, 0, 2)
 	for _, class := range []string{"workspace", "recovery"} {
 		arena, ok := req.Capacity.plan.arenaOf(class)
 		if !ok {
 			return nil, fmt.Errorf("fileversion: the %s class has no arena: %w", class, ErrUnsupported)
 		}
+		bytes := need
+		if class == "recovery" {
+			bytes = recovery
+			if bytes < need {
+				bytes = need
+			}
+		}
 		allocations = append(allocations, Allocation{
 			ReservationID:   switchReservationID(req.Plan.Operation, class),
 			FsID:            arena.FsID,
 			Class:           class,
 			ArenaID:         arena.ArenaID,
-			AllocatedBytes:  need,
+			AllocatedBytes:  bytes,
 			AllocatedInodes: inodes,
 		})
 	}
@@ -1086,11 +1304,16 @@ func switchPrepareOp(op OperationID) OperationID { return op + ":prepare" }
 // switchReservationID names the reservation of one class of a switch.
 //
 // A reservation ID is a file name: it holds the letters, the digits, the
-// dot, the dash and the underscore only.
+// dot, the dash and the underscore only. A long operation is not cut to
+// the bound, which would fold two classes into one ID: its tail is
+// digested into a fixed-width suffix, so two classes of one operation
+// and two operations never share a reservation ID.
 func switchReservationID(op OperationID, class string) string {
-	name := strings.ReplaceAll(string(op), ":", "-") + "-" + class
+	clean := strings.ReplaceAll(string(op), ":", "-")
+	name := clean + "-" + class
 	if len(name) > 64 {
-		name = name[:64]
+		sum := sha256.Sum256([]byte(name))
+		name = clean[:64-len(class)-12] + "-" + hex.EncodeToString(sum[:5]) + "-" + class
 	}
 	return name
 }

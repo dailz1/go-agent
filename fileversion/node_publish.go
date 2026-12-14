@@ -128,6 +128,16 @@ func (s *Store) nodePublish(ctx context.Context, op string, r NodeRequest, ask [
 		}
 		if r.NewLine != "" {
 			out.Line = s.idx.nextLine
+			// A line ID or a line name a pending switch preparation reserved is
+			// not allocated to another line: the ordinary allocator waits for
+			// the preparation to end instead of taking the reserved resource.
+			// The refusal comes before any record is appended.
+			if s.idx.ext.resPins[reservationLine+"/"+lineReservationID(out.Line)] != nil {
+				return fmt.Errorf("fileversion: the line ID %v is reserved by a pending switch preparation: %w", out.Line, ErrBusy)
+			}
+			if s.idx.ext.resPins[reservationLineName+"/"+r.NewLine] != nil {
+				return fmt.Errorf("fileversion: the line name %q is reserved by a pending switch preparation: %w", r.NewLine, ErrBusy)
+			}
 		}
 		encoded, err := encodeCanonical(out)
 		if err != nil {

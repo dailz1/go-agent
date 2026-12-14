@@ -1633,6 +1633,814 @@ func TestSwitchRetryWithChangedSelectionRefusesMismatch(t *testing.T) {
 	}
 }
 
+// siteOrAbsent returns the bytes the managed tree holds at a path, or
+// "ABS" when the path is absent.
+func (f *switchFixture) siteOrAbsent(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.root, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return "ABS"
+	}
+	requireOK(t, err)
+	return string(data)
+}
+
+// head5 returns the head of the fixture's source line.
+func head5(t *testing.T, f *switchFixture) NodeID {
+	t.Helper()
+	head, err := f.workspace.LineHead(t.Context(), f.line)
+	requireOK(t, err)
+	return head
+}
+
+// donorWith commits a donor line whose head holds the given changes below
+// the fixture's base node and returns its version.
+func donorWith(t *testing.T, f *switchFixture, name string, changes []Change) VersionRef {
+	t.Helper()
+	v := commitNode(t, f.store, "op:"+name, NodeRequest{NewLine: name, Parent: f.base.NodeID, Changes: changes})
+	return VersionRef{LineID: v.Line, NodeID: v.ID}
+}
+
+// TestSwitchSeatIsFencedByAcquisition checks B1 (40ab revived): after a
+// release, a new reader on the same workspace handle takes the copy; the
+// old writer must stay dead for both planning and applying. Copy presence
+// alone does not revive a released acquisition.
+func TestSwitchSeatIsFencedByAcquisition(t *testing.T) {
+	for _, shape := range []string{"revived", "reviveApply", "liveControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			var plan SwitchPlan
+			var err error
+			if shape == "reviveApply" {
+				plan, err = f.seat.PlanSwitch(ctx, f.request("op:gate5"))
+				requireOK(t, err)
+			}
+			if shape != "liveControl" {
+				requireOK(t, f.seat.Release(ctx))
+				reader, err := f.workspace.Acquire(ctx, AdmissionRequest{
+					CopyID: f.state.CopyID, Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Mode: "read",
+				})
+				requireOK(t, err)
+				t.Cleanup(func() { _ = reader.Release(ctx) })
+			}
+			requests := countRecords(t, f.store, "switch_request")
+			switch shape {
+			case "liveControl":
+				plan, err = f.seat.PlanSwitch(ctx, f.request("op:gate5"))
+				requireOK(t, err)
+				outcome, applyErr := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+				requireOK(t, applyErr)
+				if !outcome.Prepared || f.siteContent(t, "a.txt") != "one" {
+					t.Fatalf("the live seat got prepared=%t a=%q", outcome.Prepared, f.siteContent(t, "a.txt"))
+				}
+				return
+			case "revived":
+				_, err = f.seat.PlanSwitch(ctx, f.request("op:gate5"))
+				if !errors.Is(err, ErrInvalid) || requests != 0 || countRecords(t, f.store, "boundary_saved") != 0 {
+					t.Fatalf("the released seat planned under a new reader: err=%v request=%d save=%d", err, requests, countRecords(t, f.store, "boundary_saved"))
+				}
+			case "reviveApply":
+				outcome, applyErr := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+				prepared := countRecords(t, f.store, "restore_prepared")
+				if !errors.Is(applyErr, ErrInvalid) || outcome.Prepared || prepared != 0 || f.siteContent(t, "a.txt") != "two" {
+					t.Fatalf("the released seat applied under a new reader: err=%v prepared=%t (%d) a=%q", applyErr, outcome.Prepared, prepared, f.siteContent(t, "a.txt"))
+				}
+			}
+		})
+	}
+}
+
+// TestSwitchAdmissionEnforcesFreezeFrontEndAndEarlierWork checks B2 (40a):
+// a thread frozen under any redirect ID refuses the switch; a front end
+// that is neither ui nor model is refused; an un-started export save
+// intent, and a durable interrupted restore write intent, refuse a second
+// ordinary request on the copy.
+func TestSwitchAdmissionEnforcesFreezeFrontEndAndEarlierWork(t *testing.T) {
+	for _, shape := range []string{"frozen", "freezeEqualControl", "invalidFront", "activeUIControl", "modelControl", "pendingSave", "startedSaveControl", "pendingWrite"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			q := f.request("op:gate5")
+			if shape == "invalidFront" || shape == "modelControl" || shape == "activeUIControl" {
+				appendRecord(t, f.store, "op:run5", &RunEstablishedAsk{
+					Project: operationProject, Obligation: f.obligation,
+					StartRef: holderRef(t, f.store, "op:switch-duty", "boundary_open"), Witness: "directRequest", KernelRunID: "run5",
+				}, &RunEstablishedOut{AtUTCns: 11})
+			}
+			switch shape {
+			case "frozen", "freezeEqualControl":
+				id := "redirect5"
+				if shape == "freezeEqualControl" {
+					id = q.Thread.ThreadID
+				}
+				appendRecord(t, f.store, "op:freeze5", &RedirectFreezeAsk{
+					Project: operationProject, RedirectID: id, Obligation: f.obligation, HostRunNo: 1, Thread: q.Thread,
+					Owner: f.owner, SourceC: f.state, SourceV: f.base, Stage: "W", Frozen: true, SaveOp: q.SaveOp,
+				}, &RedirectFreezeOut{AtUTCns: 11})
+			case "invalidFront":
+				q.FrontEnd = "not-ui-or-model"
+			case "modelControl":
+				q.FrontEnd = "model"
+			case "pendingSave", "startedSaveControl":
+				g := Program{InstanceID: "editor5", EngineeringProjectID: "proj5"}
+				_, err := f.seat.PlanSwitch(ctx, f.request("op:stageOwner"))
+				requireOK(t, err)
+				appendRecord(t, f.store, "op:attach", &ProgramAttachAsk{
+					Project: operationProject, Obligation: f.obligation, Copy: f.state, Program: g, State: "clean", PairedNode: &f.base.NodeID, PairedTree: f.tree,
+				}, &ProgramAttachOut{AtUTCns: 12})
+				appendRecord(t, f.store, "op:dirty", &DirtyBumpAsk{
+					Project: operationProject, Obligation: f.obligation, CausingOp: "op:cause", Copy: f.state, Program: g, PreviousVersion: 1, NewVersion: 2,
+				}, &DirtyBumpOut{AtUTCns: 13})
+				appendRecord(t, f.store, "op:stage-res", &ReserveAsk{
+					Project: operationProject, OwnerOp: "op:stageOwner", Copy: f.state,
+					Allocations: []Allocation{{ReservationID: "stage-res", FsID: "fs-1", Class: "stage", ArenaID: "arena-5", AllocatedBytes: 4096, AllocatedInodes: 2}},
+				}, &ReserveOut{AtUTCns: 14, ReservationIDs: []string{"stage-res"}})
+				cred := ProgramCredential{CredentialID: "cred5", Project: operationProject, Copy: f.state, HostRunNo: 1, OperationID: "op:att5", Program: g, DirtyVersion: 2, ExportDirID: "stage5"}
+				appendRecord(t, f.store, "op:save", &SaveIntentAsk{
+					Project: operationProject, Obligation: f.obligation, SaveOp: "op:save", AttemptOp: "op:att5", Owner: f.owner,
+					Copy: f.state, SourceV: f.base, Program: g, SavedThrough: 1, High: 2, Credential: cred, Mode: "export",
+					Stage: ProgramStage{StageID: "stage5", ParentRegistration: f.state.RegistrationID, RelativeEntry: "out", FsID: "fs-1", HandleType: "dir", ReservationID: "stage-res"},
+				}, &SaveIntentOut{AtUTCns: 15})
+				if shape == "startedSaveControl" {
+					start, err := f.seat.StartProgram(ctx, ProgramStartRequest{
+						Obligation: f.obligation, IntentOp: "op:save", Credential: cred, Owner: f.owner, Copy: f.state, Action: "export", ArmID: "arm5",
+					})
+					requireOK(t, err)
+					if !start.Started {
+						t.Fatal("the control save did not start")
+					}
+				}
+				q.Program = &ProgramComponent{InstanceID: g.InstanceID, Tree: f.tree}
+			}
+			plan, planErr := f.seat.PlanSwitch(ctx, q)
+			requests := countRecords(t, f.store, "switch_request")
+			saves := countRecords(t, f.store, "boundary_saved")
+			switch shape {
+			case "frozen":
+				if planErr == nil || requests != 0 || saves != 0 {
+					t.Fatalf("a thread frozen under another redirect ID was admitted: err=%v request=%d save=%d", planErr, requests, saves)
+				}
+				if !errors.Is(planErr, ErrPendingWork) {
+					t.Fatalf("the frozen thread returned %v, want ErrPendingWork", planErr)
+				}
+			case "freezeEqualControl":
+				// The coincident freeze was already refused before this round.
+				if planErr == nil || !errors.Is(planErr, ErrPendingWork) || requests != 0 {
+					t.Fatalf("the coincident freeze returned err=%v requests=%d, want ErrPendingWork/0", planErr, requests)
+				}
+			case "activeUIControl":
+				// An active UI run over its own duty was already refused.
+				if planErr == nil || !errors.Is(planErr, ErrBusy) || requests != 0 {
+					t.Fatalf("the active UI duty returned err=%v requests=%d, want ErrBusy/0", planErr, requests)
+				}
+			case "invalidFront":
+				if planErr == nil || requests != 0 || saves != 0 || !errors.Is(planErr, ErrInvalid) {
+					t.Fatalf("an unknown front end was admitted: err=%v request=%d save=%d", planErr, requests, saves)
+				}
+			case "pendingSave", "startedSaveControl":
+				stage := countRecords(t, f.store, "switch_request")
+				if planErr == nil {
+					t.Fatalf("a copy with an unresolved export save admitted a second switch: requests=%d saves=%d", stage, saves)
+				}
+				if stage != 1 || saves != 1 {
+					t.Fatalf("the refused request left records: request=%d save=%d", stage, saves)
+				}
+			case "pendingWrite":
+				// Materialized below after the first apply.
+				_ = plan
+			default:
+				requireOK(t, planErr)
+			}
+			if shape != "pendingWrite" {
+				return
+			}
+			// A durable interrupted restore: the write intent is recorded and
+			// no receipt follows, so a second ordinary request must wait.
+			prev := writeApply
+			t.Cleanup(func() { writeApply = prev })
+			writeApply = func(func() error) error { return errors.New("stop before mutation") }
+			_, _ = f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+			writeApply = prev
+			intents := countRecords(t, f.store, "write_intent")
+			if intents == 0 {
+				t.Fatal("the interrupted restore left no intent")
+			}
+			_, nextErr := f.seat.PlanSwitch(ctx, f.request("op:next5"))
+			if nextErr == nil || countRecords(t, f.store, "switch_request") != 1 {
+				t.Fatalf("a copy with a pending restore write admitted a second request: err=%v requests=%d", nextErr, countRecords(t, f.store, "switch_request"))
+			}
+		})
+	}
+}
+
+// TestSwitchOperationIdentityIsFrozen checks B3 (40ab dutyRetry,
+// siteRetry, longOp): a retry that changes the duty or the save operation
+// mismatches; a retry after the site changed returns the same frozen
+// plan, seal and rows; a long operation ID plans and applies with valid,
+// distinct child IDs.
+func TestSwitchOperationIdentityIsFrozen(t *testing.T) {
+	for _, shape := range []string{"dutyRetry", "saveRetry", "siteRetry", "longOp", "exactRetryControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			q := f.request("op:gate5")
+			if shape == "longOp" {
+				q.Operation = OperationID(strings.Repeat("r", 66))
+			}
+			first, err := f.seat.PlanSwitch(ctx, q)
+			requireOK(t, err)
+			switch shape {
+			case "dutyRetry":
+				q.Obligation = "other"
+				_, err = f.seat.PlanSwitch(ctx, q)
+				if !errors.Is(err, ErrOperationMismatch) {
+					t.Fatalf("a retry with another duty returned %v, want ErrOperationMismatch", err)
+				}
+			case "saveRetry":
+				q.SaveOp = "op:else"
+				_, err = f.seat.PlanSwitch(ctx, q)
+				if !errors.Is(err, ErrOperationMismatch) {
+					t.Fatalf("a retry with another save operation returned %v, want ErrOperationMismatch", err)
+				}
+			case "siteRetry":
+				requireOK(t, os.WriteFile(filepath.Join(f.root, "a.txt"), []byte("one"), 0o644))
+				again, err := f.seat.PlanSwitch(ctx, q)
+				requireOK(t, err)
+				if again.Source != first.Source || again.Seal.Digest != first.Seal.Digest || !slices.Equal(again.HandEdits, first.HandEdits) || len(again.Rows) != len(first.Rows) || again.Rows[0].ReadID != first.Rows[0].ReadID {
+					t.Fatalf("the retry re-sealed the plan: source %v/%v seal %s/%s edits %v/%v rows %d/%d readID %s/%s",
+						first.Source, again.Source, first.Seal.Digest[:10], again.Seal.Digest[:10], first.HandEdits, again.HandEdits, len(first.Rows), len(again.Rows), first.Rows[0].ReadID[:8], again.Rows[0].ReadID[:8])
+				}
+				outcome, applyErr := f.seat.ApplySwitch(ctx, f.applyRequest(again))
+				prepared := countRecords(t, f.store, "restore_prepared")
+				if applyErr == nil || outcome.Prepared || prepared != 0 {
+					t.Fatalf("the retried plan applied over a changed site: err=%v prepared=%t (%d) a=%q", applyErr, outcome.Prepared, prepared, f.siteContent(t, "a.txt"))
+				}
+				if !errors.Is(applyErr, ErrStaleRead) {
+					t.Fatalf("the retried plan returned %v, want ErrStaleRead", applyErr)
+				}
+			case "longOp":
+				outcome, applyErr := f.seat.ApplySwitch(ctx, f.applyRequest(first))
+				if applyErr != nil || !outcome.Prepared || f.siteContent(t, "a.txt") != "one" {
+					t.Fatalf("the long operation ID failed: err=%v prepared=%t a=%q", applyErr, outcome.Prepared, f.siteContent(t, "a.txt"))
+				}
+			case "exactRetryControl":
+				again, err := f.seat.PlanSwitch(ctx, q)
+				requireOK(t, err)
+				if again.Source != first.Source || again.Seal.Digest != first.Seal.Digest || again.Scope.Hash != first.Scope.Hash {
+					t.Fatalf("the exact retry returned another plan: %v/%v %s/%s", first.Source, again.Source, first.Scope.Hash, again.Scope.Hash)
+				}
+			}
+		})
+	}
+}
+
+// TestSwitchSelectionIsValidatedBeforeRequestAndSourceIsValidatedEvenOnReuse
+// checks B4 (40bc badFileDirty, movedClean, held): an illegal single-file
+// path is refused before the request record and the source save; a head
+// that moved under the scan is caught even when the site is clean; the
+// held save is a private hold that the public line listing does not show
+// as a named line.
+func TestSwitchSelectionIsValidatedBeforeRequestAndSourceIsValidatedEvenOnReuse(t *testing.T) {
+	for _, shape := range []string{"badPath", "movedClean", "movedDirtyControl", "held", "heldPublic"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			q := f.request("op:gate5")
+			switch shape {
+			case "badPath":
+				q.Selection.Action = switchActionSingleFile
+				q.Selection.Route = switchRouteAppendSource
+				q.Selection.Path = "../bad"
+				writeFile(t, f.root, "note", "private")
+			case "movedClean", "movedDirtyControl":
+				q.Selection.Route = switchRouteNewLine
+				q.Selection.NewLineName = "gate-next"
+				if shape == "movedDirtyControl" {
+					writeFile(t, f.root, "a.txt", "dirty5")
+				}
+				prev := scanObserver
+				t.Cleanup(func() { scanObserver = prev })
+				scanObserver = func(occ ScanOccasion) {
+					if occ == ScanPreSwitch {
+						commitNode(t, f.store, "op:rival", NodeRequest{Line: f.line, Parent: f.node, Changes: []Change{blobChange("x", "won", 0o644)}})
+					}
+				}
+			case "held", "heldPublic":
+				writeFile(t, f.root, "a.txt", "draft")
+				writeFile(t, f.root, "m.txt", "hand")
+			}
+			before := head5(t, f)
+			plan, planErr := f.seat.PlanSwitch(ctx, q)
+			after := head5(t, f)
+			requests := countRecords(t, f.store, "switch_request")
+			saves := countRecords(t, f.store, "boundary_saved")
+			switch shape {
+			case "badPath":
+				if planErr == nil || requests != 0 || saves != 0 || after != before {
+					t.Fatalf("the illegal path was refused after effects: err=%v request=%d save=%d head=%v>%v", planErr, requests, saves, before, after)
+				}
+				if !errors.Is(planErr, ErrInvalid) {
+					t.Fatalf("the illegal path returned %v, want ErrInvalid", planErr)
+				}
+			case "movedClean", "movedDirtyControl":
+				if planErr == nil {
+					t.Fatalf("a head that moved under the scan produced a plan: P=%v route=%s head=%v>%v", plan.Source, plan.Route, before, after)
+				}
+				if !errors.Is(planErr, ErrLineAdvanced) {
+					t.Fatalf("the moved head returned %v, want ErrLineAdvanced", planErr)
+				}
+				if saves != 0 {
+					t.Fatalf("the moved head left %d source saves", saves)
+				}
+			case "held":
+				requireOK(t, planErr)
+				if plan.Route != switchSaveHeld || plan.Reused || after != before {
+					t.Fatalf("the dirty held save took route=%s reused=%t head=%v>%v", plan.Route, plan.Reused, before, after)
+				}
+				outcome, applyErr := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+				requireOK(t, applyErr)
+				if !outcome.Prepared || len(outcome.Writes) != 2 {
+					t.Fatalf("the held switch got prepared=%t writes=%d", outcome.Prepared, len(outcome.Writes))
+				}
+			case "heldPublic":
+				// The held save must not publish a visible named line.
+				_, _ = plan, planErr
+				requireOK(t, planErr)
+				lines, err := f.store.Lines(ctx)
+				requireOK(t, err)
+				for _, line := range lines {
+					if strings.HasPrefix(line.Name, "held-") {
+						t.Fatalf("the held save published the named line %q (visible lines: %v)", line.Name, lines)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestSwitchScopeIsImmutableAndEnforced checks B5 (40bd includeDelete,
+// clearNever, clearExclusion, scopeMissing): the approved scope is
+// recomputed from its rules and the never list, never trusted from the
+// stored hash; a path outside the inclusion scope is never deleted, and
+// an excluded or never path is never written.
+func TestSwitchScopeIsImmutableAndEnforced(t *testing.T) {
+	for _, shape := range []string{"includeDelete", "includeOnlyControl", "clearExclusion", "clearNever", "excludedControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			q := f.request("op:rows5")
+			var changes []Change
+			switch shape {
+			case "includeDelete", "includeOnlyControl":
+				// The target drops a.txt (tracked, outside the inclusion) and adds z.txt.
+				empty := commitNode(t, f.store, "op:del", NodeRequest{
+					NewLine: "empty", Parent: f.node, Changes: []Change{{Path: "a.txt", Delete: true}, blobChange("z.txt", "donor", 0o644)},
+				})
+				q.Selection.TargetV = VersionRef{LineID: empty.Line, NodeID: empty.ID}
+				q.Rules.OrdinaryIncludes = []string{"z.txt"}
+			case "clearExclusion", "excludedControl":
+				changes = []Change{blobChange("z.txt", "zzzzz", 0o644)}
+				q.Rules.Excludes = []string{"z.txt"}
+			case "clearNever":
+				changes = []Change{blobChange("z.txt", "zzzzz", 0o644)}
+				q.Never = []string{filepath.Join(f.root, "z.txt")}
+			}
+			if changes != nil {
+				q.Selection.TargetV = donorWith(t, f, "donor", changes)
+			}
+			plan, planErr := f.seat.PlanSwitch(ctx, q)
+			if planErr != nil {
+				if shape == "excludedControl" {
+					// The excluded z.txt never became a row; the plan may be empty.
+					_, zErr := os.Lstat(filepath.Join(f.root, "z.txt"))
+					if !errors.Is(zErr, os.ErrNotExist) {
+						t.Fatalf("the excluded path was written: %v", zErr)
+					}
+					return
+				}
+				t.Fatalf("the %s plan failed: %v", shape, planErr)
+			}
+			apply := f.applyRequest(plan)
+			switch shape {
+			case "clearExclusion":
+				plan.Scope.Rules.Excludes = nil
+			case "clearNever":
+				plan.Scope.Never = nil
+			}
+			if shape == "clearExclusion" || shape == "clearNever" {
+				apply = f.resealPlan(t, plan)
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+			_, zErr := os.Lstat(filepath.Join(f.root, "z.txt"))
+			prepared := countRecords(t, f.store, "restore_prepared")
+			switch shape {
+			case "includeDelete":
+				// A source-only path outside the inclusion scope is kept: the
+				// switch restores z.txt and never deletes a.txt.
+				got := f.siteOrAbsent(t, "a.txt")
+				requireOK(t, applyErr)
+				if !outcome.Prepared || got != "two" || f.siteOrAbsent(t, "z.txt") != "donor" {
+					t.Fatalf("a narrowed scope deleted a tracked file outside it or skipped the donor: err=%v prepared=%t a=%q z=%q",
+						applyErr, outcome.Prepared, got, f.siteOrAbsent(t, "z.txt"))
+				}
+			case "includeOnlyControl":
+				// The same request with the deletion already omitted by the
+				// planner is the control: the inclusion scope writes z.txt and
+				// leaves a.txt alone.
+				requireOK(t, applyErr)
+				if !outcome.Prepared || f.siteOrAbsent(t, "a.txt") != "two" || f.siteOrAbsent(t, "z.txt") != "donor" {
+					t.Fatalf("the inclusion scope wrote outside itself: a=%q z=%q", f.siteOrAbsent(t, "a.txt"), f.siteOrAbsent(t, "z.txt"))
+				}
+			case "clearExclusion", "clearNever":
+				if applyErr == nil || outcome.Prepared || prepared != 0 || !errors.Is(zErr, os.ErrNotExist) {
+					t.Fatalf("the %s plan applied: err=%v prepared=%t (%d) zErr=%v", shape, applyErr, outcome.Prepared, prepared, zErr)
+				}
+				if !errors.Is(applyErr, ErrApprovalStale) && !errors.Is(applyErr, ErrUnsupportedPathType) && !errors.Is(applyErr, ErrOutsideScope) {
+					t.Fatalf("the %s plan returned %v, want a scope refusal", shape, applyErr)
+				}
+			}
+		})
+	}
+}
+
+// TestSwitchApprovalVerifiesExactIdentityAndLiveAuthority checks B6 (40d
+// missingIdentity, grantTarget, bindAhead, lateOwner, postFreeze): the
+// consent names a recognized principal, a non-empty decision, the exact
+// actor and registration; a model consent carries a model grant and
+// call; the grant's target node is the selected target; a consent
+// conflict reference agrees with the recorded one; and the live binding,
+// owner and freeze are rechecked under the lock before arming.
+func TestSwitchApprovalVerifiesExactIdentityAndLiveAuthority(t *testing.T) {
+	for _, shape := range []string{"missingIdentity", "blankActor", "blankRoot", "modelNoCall", "grantTarget", "badConflict", "bindAhead", "lateOwner", "postFreeze", "exactControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			q := f.request("op:proof5")
+			q.Selection.TargetV = donorWith(t, f, "other", []Change{blobChange("z.txt", "content", 0o644)})
+			bind := func(version VersionRef, anchor NodeID) {
+				appendRecord(t, f.store, "op:bind5", &BindAsk{
+					Project: operationProject,
+					Effect: BindEffect{Reason: "save", CopyID: f.state.CopyID, NewR: f.workspace.Registration(), OldV: &f.base,
+						NewV: version, NewGeneration: 1, Thread: q.Thread, ExpectedAfter: Expectation{CopyID: f.state.CopyID, ExpectedLine: version.LineID, ExpectedGeneration: 1, AnchorNode: anchor}},
+				}, &BindOut{AtUTCns: 101, Generation: 1})
+			}
+			plan, err := f.seat.PlanSwitch(ctx, q)
+			requireOK(t, err)
+			apply := f.applyRequest(plan)
+			switch shape {
+			case "missingIdentity":
+				apply.Consent.SourceR = Registration{}
+				apply.Consent.ActorT = ThreadRef{}
+				apply.Consent.DecisionID = ""
+				apply.Consent.Principal = "invented"
+			case "blankActor":
+				apply.Consent.ActorT = ThreadRef{}
+			case "blankRoot":
+				apply.Consent.SourceR = Registration{}
+			case "modelNoCall":
+				apply.Consent.Principal = "model"
+			case "grantTarget":
+				apply.Grant.TargetNode = &f.node
+			case "badConflict":
+				apply.Consent.ConflictRef = &RecordRef{Seq: 111, Op: "wrong", Step: "head_conflict"}
+			case "bindAhead":
+				newHead := commitNode(t, f.store, "op:other-save", NodeRequest{Line: f.line, Parent: f.base.NodeID, Changes: []Change{blobChange("more", "extra", 0o644)}})
+				bind(VersionRef{LineID: f.line, NodeID: newHead.ID}, newHead.ID)
+			case "lateOwner":
+				next := f.owner
+				next.ClaimEpoch++
+				next.HolderID = "successor"
+				appendRecord(t, f.store, "op:pass", &ObligationClaimAsk{Project: operationProject, Copy: f.state, Obligation: f.obligation, PreviousOwner: f.owner, NewOwner: next}, &ObligationClaimOut{AtUTCns: 80})
+			case "postFreeze":
+				appendRecord(t, f.store, "op:freeze5", &RedirectFreezeAsk{
+					Project: operationProject, RedirectID: q.Thread.ThreadID, Obligation: f.obligation, HostRunNo: 1, Thread: q.Thread,
+					Owner: f.owner, SourceC: f.state, SourceV: f.base, Stage: "W", Frozen: true, SaveOp: q.SaveOp,
+				}, &RedirectFreezeOut{AtUTCns: 99})
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+			prepared := countRecords(t, f.store, "restore_prepared")
+			if shape == "exactControl" {
+				requireOK(t, applyErr)
+				if !outcome.Prepared || f.siteContent(t, "z.txt") != "content" {
+					t.Fatalf("the exact approval got prepared=%t z=%q", outcome.Prepared, f.siteContent(t, "z.txt"))
+				}
+				return
+			}
+			if applyErr == nil || outcome.Prepared || prepared != 0 || len(outcome.Writes) != 0 || (f.siteOrAbsent(t, "z.txt") != "ABS" && !errors.Is(applyErr, ErrApprovalStale) && !errors.Is(applyErr, ErrApprovalRequired) && !errors.Is(applyErr, ErrInvalid) && !errors.Is(applyErr, ErrPendingWork) && !errors.Is(applyErr, ErrBindingConfirmationRequired) && !errors.Is(applyErr, ErrGenerationChanged)) {
+				t.Fatalf("the %s approval applied: err=%v prepared=%t (%d) writes=%d z=%q", shape, applyErr, outcome.Prepared, prepared, len(outcome.Writes), f.siteContent(t, "z.txt"))
+			}
+			_, zErr := os.Lstat(filepath.Join(f.root, "z.txt"))
+			if !errors.Is(zErr, os.ErrNotExist) {
+				t.Fatalf("the %s approval wrote z.txt: %v", shape, zErr)
+			}
+		})
+	}
+}
+
+// TestSwitchPreflightAgreesOrdinalsAndFullParentStates checks B7 (40d
+// ordinal, ancestor, parentSize, parentBlob, parentWitness): every
+// write's ordinal is agreed against the bound before any mutation; the
+// whole ancestor chain is inspected at preflight; and the exact
+// directory and absence states of the parent rows are required before
+// anything is created.
+func TestSwitchPreflightAgreesOrdinalsAndFullParentStates(t *testing.T) {
+	for _, shape := range []string{"ordinal", "ancestor", "parentSize", "parentBlob", "parentWitness", "exactControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			q := f.request("op:rows5")
+			changes := []Change{blobChange("z.txt", "zzzzz", 0o644)}
+			switch shape {
+			case "ordinal":
+				// a.txt replace, mid.txt replace, z.txt create: the write
+				// service numbers every row, so the create is ordinal 3 under a
+				// bound of two and has to be refused before any mutation.
+				writeFile(t, f.root, "mid.txt", "same")
+				changes = []Change{blobChange("mid.txt", "same", 0o644), blobChange("z.txt", "zzzzz", 0o644)}
+			case "ancestor", "parentSize", "parentBlob", "parentWitness":
+				changes = []Change{blobChange("folder/sub/z.txt", "nested", 0o644)}
+				if shape == "ancestor" {
+					requireOK(t, os.MkdirAll(filepath.Join(f.root, "folder/sub"), 0o755))
+				}
+			}
+			q.Selection.TargetV = donorWith(t, f, "donor", changes)
+			plan, err := f.seat.PlanSwitch(ctx, q)
+			requireOK(t, err)
+			apply := f.applyRequest(plan)
+			rows := plan.Rows
+			switch shape {
+			case "ordinal":
+				if len(rows) != 3 {
+					t.Fatalf("fixture: rows are %v", rows)
+				}
+				apply.Limits.MaxWrites = 2
+			case "ancestor":
+				// folder -> symlink to real (a real directory); folder/sub still a directory.
+				requireOK(t, os.Rename(filepath.Join(f.root, "folder"), filepath.Join(f.root, "real")))
+				requireOK(t, os.Symlink("real", filepath.Join(f.root, "folder")))
+			case "parentSize":
+				rows[1].DesiredF.Size = 7
+				apply = f.resealPlan(t, plan)
+			case "parentBlob":
+				rows[1].DesiredF.Blob = rows[2].DesiredF.Blob
+				apply = f.resealPlan(t, plan)
+			case "parentWitness":
+				rows[1].ExpectedF.Size = 3
+				apply = f.resealPlan(t, plan)
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+			prepared := countRecords(t, f.store, "restore_prepared")
+			if shape == "exactControl" {
+				requireOK(t, applyErr)
+				if !outcome.Prepared || f.siteContent(t, "z.txt") != "zzzzz" {
+					t.Fatalf("the exact plan got prepared=%t z=%q", outcome.Prepared, f.siteContent(t, "z.txt"))
+				}
+				return
+			}
+			if applyErr == nil || outcome.Prepared || prepared != 0 || len(outcome.Writes) != 0 {
+				t.Fatalf("the %s plan left writes behind: err=%v prepared=%t (%d) writes=%d a=%q", shape, applyErr, outcome.Prepared, prepared, len(outcome.Writes), f.siteContent(t, "a.txt"))
+			}
+			if f.siteContent(t, "a.txt") != "two" {
+				t.Fatalf("the %s plan changed a.txt: %q", shape, f.siteContent(t, "a.txt"))
+			}
+			if shape == "parentSize" || shape == "parentBlob" || shape == "parentWitness" {
+				if st, statErr := os.Lstat(filepath.Join(f.root, "folder")); statErr == nil {
+					t.Fatalf("the %s plan created the first parent (mode %o) before the second failed", shape, st.Mode().Perm())
+				}
+			}
+		})
+	}
+}
+
+// TestSwitchDeleteAndCandidateAreRecoverable checks B8 (40de deleteNil,
+// privateSweep): a delete row needs an exact absent desired state, the
+// result candidate never retains a deleted path, and the private
+// candidate tree survives an ordinary sweep while the preparation is
+// pending.
+func TestSwitchDeleteAndCandidateAreRecoverable(t *testing.T) {
+	for _, shape := range []string{"deleteNil", "deleteNormalControl", "privateSweep"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			q := f.request("op:rows5")
+			q.Selection.Action = switchActionSingleFile
+			q.Selection.Route = switchRouteAppendSource
+			switch shape {
+			case "deleteNil", "deleteNormalControl":
+				q.Selection.Path = "note.txt"
+				writeFile(t, f.root, "note.txt", "keep")
+			case "privateSweep":
+				q.Selection.Path = "a.txt"
+				writeFile(t, f.root, "a.txt", "source5")
+			}
+			plan, err := f.seat.PlanSwitch(ctx, q)
+			requireOK(t, err)
+			apply := f.applyRequest(plan)
+			if shape == "deleteNil" {
+				plan.Rows[0].DesiredF = nil
+				apply = f.resealPlan(t, plan)
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+			prepared := countRecords(t, f.store, "restore_prepared")
+			var ask RestorePreparedAsk
+			if outcome.Prepared {
+				requireOK(t, f.workspace.store.withReadIndex(ctx, func(idx *index) error {
+					return decodeCanonicalShape(idx.receipts[receiptKey{"op:rows5:prepare", "restore_prepared"}].ask, &ask)
+				}))
+			}
+			switch shape {
+			case "deleteNil":
+				if applyErr == nil || outcome.Prepared || prepared != 0 {
+					t.Fatalf("a delete row without a desired state applied: err=%v prepared=%t (%d) note=%q", applyErr, outcome.Prepared, prepared, f.siteOrAbsent(t, "note.txt"))
+				}
+				if !errors.Is(applyErr, ErrInvalid) {
+					t.Fatalf("the nil delete returned %v, want ErrInvalid", applyErr)
+				}
+				if _, statErr := os.Lstat(filepath.Join(f.root, "note.txt")); statErr != nil {
+					t.Fatalf("the refused nil delete touched note.txt: %v", statErr)
+				}
+			case "deleteNormalControl":
+				requireOK(t, applyErr)
+				if manifestOf(t, f, ask.ResultI.Tree) != "[a.txt=two(3)]" {
+					t.Fatalf("the delete candidate retains the deleted file: %s", manifestOf(t, f, ask.ResultI.Tree))
+				}
+			case "privateSweep":
+				requireOK(t, applyErr)
+				result := manifestOf(t, f, ask.ResultI.Tree)
+				_, sweepErr := f.store.Sweep(ctx)
+				requireOK(t, sweepErr)
+				if got := manifestOf(t, f, ask.ResultI.Tree); got != result || got != "[a.txt=one(3)]" {
+					t.Fatalf("the private candidate did not survive the sweep: before=%s after=%s", result, got)
+				}
+			}
+		})
+	}
+}
+
+// manifestOf reads the manifest of a tree through the object store.
+func manifestOf(t *testing.T, f *switchFixture, tree string) string {
+	t.Helper()
+	root, err := parseHash(tree)
+	requireOK(t, err)
+	var got []string
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		return f.store.treeReader(nil).walk(root, func(name string, entry Entry) error {
+			data, err := f.workspace.captureBlob(entry.Hash.String())
+			if err != nil {
+				return err
+			}
+			got = append(got, fmt.Sprintf("%s=%s(%d)", name, data, len(data)))
+			return nil
+		})
+	}))
+	return fmt.Sprint(got)
+}
+
+// TestSwitchReservationsHoldIDsNamesAndLimits checks B9 (40d newLine
+// IDs/name taken, capLimit): the spare and new line IDs and the approved
+// new line name are held against ordinary allocators while the
+// preparation is pending, and a reservation may not exceed the caller's
+// stated recovery bound.
+func TestSwitchReservationsHoldIDsNamesAndLimits(t *testing.T) {
+	for _, shape := range []string{"newLineIDs", "newLineName", "capLimit", "newLineControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			q := f.request("op:gate5")
+			q.Selection.Route = switchRouteNewLine
+			q.Selection.NewLineName = "gate-next"
+			plan, err := f.seat.PlanSwitch(ctx, q)
+			requireOK(t, err)
+			apply := f.applyRequest(plan)
+			if shape == "capLimit" {
+				apply.Limits.MaxRecoveryBytes = 1
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+			if shape == "capLimit" {
+				prepared := countRecords(t, f.store, "restore_prepared")
+				if applyErr == nil || outcome.Prepared || prepared != 0 {
+					t.Fatalf("a reservation past the recovery bound was accepted: err=%v prepared=%t (%d)", applyErr, outcome.Prepared, prepared)
+				}
+				return
+			}
+			requireOK(t, applyErr)
+			if !outcome.Prepared {
+				t.Fatal("the newLine switch prepared nothing")
+			}
+			var ask RestorePreparedAsk
+			var out RestorePreparedOut
+			requireOK(t, f.workspace.store.withReadIndex(ctx, func(idx *index) error {
+				r := idx.receipts[receiptKey{"op:gate5:prepare", "restore_prepared"}]
+				if err := decodeCanonicalShape(r.ask, &ask); err != nil {
+					return err
+				}
+				return decodeCanonicalShape(r.out, &out)
+			}))
+			if shape == "newLineIDs" {
+				// While the preparation is pending, an ordinary allocator is
+				// refused the reserved line IDs: it waits instead of taking them.
+				_, rivalErr := f.store.CommitNode(ctx, "op:compete", NodeRequest{NewLine: "unrelated", Parent: f.node, Changes: []Change{blobChange("y", "other", 0o644)}})
+				if rivalErr == nil || !errors.Is(rivalErr, ErrBusy) {
+					t.Fatalf("an ordinary allocator was not refused the reserved line IDs: spare=%d new=%d err=%v", out.SpareLine, out.NewLine, rivalErr)
+				}
+			}
+			if shape == "newLineName" {
+				_, rivalErr := f.store.CommitNode(ctx, "op:compete", NodeRequest{NewLine: "gate-next", Parent: f.node, Changes: []Change{blobChange("x", "other", 0o644)}})
+				if rivalErr == nil {
+					t.Fatal("an ordinary allocator took the approved new line name while the preparation is pending")
+				}
+			}
+			_ = ask
+		})
+	}
+}
+
+// TestSwitchResidentProgramIsSavedAndLoadedAgainstTheResult checks B10
+// (40ce dirtyMissing, otherNode): a resident program with unresolved
+// dirty state stops the switch before any restore write unless the save
+// lane saved it; a clean resident program must be loaded and its proof
+// bound to the approved result tree, so a self-consistent load for
+// another node is refused.
+func TestSwitchResidentProgramIsSavedAndLoadedAgainstTheResult(t *testing.T) {
+	for _, shape := range []string{"dirtyMissing", "dirtyLoadControl", "otherNode", "cleanMissing", "exactControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSwitchFixture(t)
+			g := Program{InstanceID: "editor5", EngineeringProjectID: "proj5"}
+			appendRecord(t, f.store, "op:attach", &ProgramAttachAsk{
+				Project: operationProject, Obligation: f.obligation, Copy: f.state, Program: g, State: "clean", PairedNode: &f.base.NodeID, PairedTree: f.tree,
+			}, &ProgramAttachOut{AtUTCns: 12})
+			q := f.request("op:load5")
+			if strings.HasPrefix(shape, "dirty") {
+				appendRecord(t, f.store, "op:dirty", &DirtyBumpAsk{
+					Project: operationProject, Obligation: f.obligation, CausingOp: "op:cause", Copy: f.state, Program: g, PreviousVersion: 1, NewVersion: 2,
+				}, &DirtyBumpOut{AtUTCns: 13})
+				q.Program = &ProgramComponent{InstanceID: g.InstanceID, Tree: f.tree}
+			}
+			plan, planErr := f.seat.PlanSwitch(ctx, q)
+			if strings.HasPrefix(shape, "dirty") {
+				// Dirty resident state has to be saved before the source is
+				// taken, or the switch has to stop before the restore.
+				saveIntents := countRecords(t, f.store, "save_intent")
+				verified := countRecords(t, f.store, "save_verified")
+				if planErr == nil && saveIntents == 0 && verified == 0 {
+					apply := f.applyRequest(plan)
+					outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+					if applyErr == nil && outcome.Prepared {
+						t.Fatalf("an attached dirty program was restored without a save or a stop: P=%v writes=%d", plan.Source, len(outcome.Writes))
+					}
+				}
+				if planErr != nil && !errors.Is(planErr, ErrStopPending) && !errors.Is(planErr, ErrPendingWork) && !errors.Is(planErr, ErrBusy) && !errors.Is(planErr, ErrLoadUnconfirmed) && !errors.Is(planErr, ErrInvalid) {
+					t.Fatalf("the dirty resident returned %v", planErr)
+				}
+				return
+			}
+			requireOK(t, planErr)
+			apply := f.applyRequest(plan)
+			adapter := &loadFakeProgram{program: g}
+			switch shape {
+			case "cleanMissing":
+				// No load and no proof are supplied for a clean resident.
+			case "exactControl":
+				apply.Proof = &StopProof{Stop: StopEvidence{Method: "cgroup", IssuerID: "host", InstanceID: "inst-1", ExecutionDomain: "domain-1", ArmID: "arm-1", Copy: f.state}, Disposition: "joined", SealID: "seal-1", LastWriteOrdinal: 1}
+				apply.Load = &ManagedLoadRequest{Obligation: f.obligation, LoadOp: "op:load", ParentSwitchOp: plan.Operation, AttemptOp: "op:attempt", Owner: f.owner, Copy: f.state, SourceV: f.base, SourceHigh: 1, SourceSavedThrough: 1, TargetC: f.state, TargetV: plan.Target, TargetProgram: g, ExpectedTree: targetTree(t, f, plan.Target.NodeID), Adapter: adapter, Plan: plan.Rows}
+			case "otherNode":
+				apply.Proof = &StopProof{Stop: StopEvidence{Method: "cgroup", IssuerID: "host", InstanceID: "inst-1", ExecutionDomain: "domain-1", ArmID: "arm-1", Copy: f.state}, Disposition: "joined", SealID: "seal-1", LastWriteOrdinal: 1}
+				apply.Load = &ManagedLoadRequest{Obligation: f.obligation, LoadOp: "op:load", ParentSwitchOp: plan.Operation, AttemptOp: "op:attempt", Owner: f.owner, Copy: f.state, SourceV: f.base, SourceHigh: 1, SourceSavedThrough: 1, TargetC: f.state, TargetV: f.base, TargetProgram: g, ExpectedTree: f.tree, Adapter: adapter}
+				m, err := f.store.Manifest(ctx, f.node)
+				requireOK(t, err)
+				h := m[0].Hash.String()
+				apply.Load.Plan = []PlanRow{{Path: "a.txt", DesiredF: &FileState{Type: fileTypeRegular, Blob: &h, Size: m[0].Size, Mode: m[0].Mode}}}
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+			switch shape {
+			case "exactControl":
+				requireOK(t, applyErr)
+				if !outcome.Prepared || outcome.Load == nil || outcome.Load.Load.VerifiedTree != targetTree(t, f, plan.Target.NodeID) {
+					t.Fatalf("the exact load got prepared=%t load=%+v", outcome.Prepared, outcome.Load)
+				}
+			default:
+				prepared := countRecords(t, f.store, "restore_prepared")
+				if shape == "cleanMissing" {
+					if applyErr == nil && outcome.Prepared {
+						t.Fatalf("a clean resident skipped the load: prepared=%t", outcome.Prepared)
+					}
+					return
+				}
+				if applyErr == nil || outcome.Prepared || prepared != 0 {
+					t.Fatalf("a load bound to another node proved the switch: err=%v prepared=%t (%d) a=%q proof=%s", applyErr, outcome.Prepared, prepared, f.siteContent(t, "a.txt"), func() string {
+						if outcome.Load == nil {
+							return ""
+						}
+						return outcome.Load.Load.VerifiedTree
+					}())
+				}
+			}
+		})
+	}
+}
+
 // TestRestoreRequiresDurableFullSource checks that the restore needs a
 // source that was saved durably. A plan without a source, a plan whose
 // source save never committed and a scan that never settled all refuse
@@ -1974,9 +2782,10 @@ func TestRestorePowerCutsDataAndDirectoryNames(t *testing.T) {
 func TestMixedRestorePreservesThirdAndIndeterminateReceipt(t *testing.T) {
 	f := newSwitchFixture(t)
 	// The target holds two files: the second one meets a third state
-	// after the first one was written.
+	// after the first one was written. The donor is a line of its own, so
+	// the head of the source line stays where the copy is bound.
 	target := commitNode(t, f.store, "op:target", NodeRequest{
-		Line: f.line, Parent: f.node,
+		NewLine: "mixed-target", Parent: f.node,
 		Changes: []Change{
 			blobChange("a.txt", "one", 0o644),
 			blobChange("b.txt", "new", 0o644),
@@ -2040,9 +2849,10 @@ func TestAllFilesNewStillRequiresOriginalLoadProof(t *testing.T) {
 		Disposition: "joined", SealID: "seal-1", LastWriteOrdinal: 1,
 	}
 	// The target holds a file the site does not hold: every file of the
-	// restore is new.
+	// restore is new. The donor is a line of its own, so the head of the
+	// source line stays where the copy is bound.
 	target := commitNode(t, f.store, "op:new", NodeRequest{
-		Line: f.line, Parent: f.node,
+		NewLine: "all-new-target", Parent: f.node,
 		Changes: []Change{blobChange("c.txt", "fresh", 0o644)},
 	})
 	plan, err := f.seat.PlanSwitch(t.Context(),

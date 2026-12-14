@@ -67,8 +67,8 @@ func (idx *index) planRestorePrepared(r record, ask *RestorePreparedAsk, out *Re
 	if err := boundedList("the reservations of the preparation", len(ask.ReservationIDs)); err != nil {
 		return recordRefs{}, nil, err
 	}
-	if out.SpareLine == 0 || out.NewLine == 0 {
-		return recordRefs{}, nil, fmt.Errorf("the preparation reserves no lines")
+	if out.SpareLine == 0 || out.NewLine == 0 || out.NewLine != out.SpareLine+1 {
+		return recordRefs{}, nil, fmt.Errorf("the reserved lines %v and %v do not follow each other", out.SpareLine, out.NewLine)
 	}
 	if err := idx.checkSeal(ask.Seal); err != nil {
 		return recordRefs{}, nil, err
@@ -82,6 +82,21 @@ func (idx *index) planRestorePrepared(r record, ask *RestorePreparedAsk, out *Re
 	}
 	for _, id := range ask.ReservationIDs {
 		refs.Reservations = append(refs.Reservations, reservationRef{Class: reservationStage, ID: id})
+	}
+	// The reserved line IDs are held like every other reservation: while the
+	// preparation is pending, no ordinary allocator hands them to another
+	// line, and the approved new line name is a duplicate for every other
+	// line. The hold ends with the holder, at the commit or the cancel.
+	refs.Reservations = append(refs.Reservations,
+		reservationRef{Class: reservationLine, ID: lineReservationID(out.SpareLine)},
+		reservationRef{Class: reservationLine, ID: lineReservationID(out.NewLine)},
+	)
+	if ask.Selection.Route == switchRouteNewLine {
+		if !validLineName(ask.Selection.NewLineName) || idx.names[ask.Selection.NewLineName] != 0 {
+			return recordRefs{}, nil, fmt.Errorf("the reserved line name %q is invalid or duplicate", ask.Selection.NewLineName)
+		}
+		refs.Reservations = append(refs.Reservations,
+			reservationRef{Class: reservationLineName, ID: ask.Selection.NewLineName})
 	}
 	return refs, func() {
 		idx.addHolder(r.Op, "restore_prepared", r.Seq, refs, "the preparation holds its endpoints")

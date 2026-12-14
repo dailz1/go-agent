@@ -40,12 +40,14 @@ func (idx *index) planNode(seq uint64, ask nodeAsk, out nodeOut) (func(), error)
 	newLine := len(ask.Line) > 0 && ask.Line[0] == '"'
 	if newLine {
 		var name string
-		if json.Unmarshal(ask.Line, &name) != nil || !validLineName(name) || idx.names[name] != 0 {
+		if json.Unmarshal(ask.Line, &name) != nil || !validLineName(name) || idx.names[name] != 0 ||
+			idx.ext.resPins[reservationLineName+"/"+name] != nil {
 			return nil, fmt.Errorf("invalid or duplicate line name %q", name)
 		}
 		if out.Line != idx.nextLine || out.Line == math.MaxUint64 {
 			return nil, fmt.Errorf("line ID %v does not match valid next allocation %v", out.Line, idx.nextLine)
 		}
+
 		line = LineInfo{ID: out.Line, Name: name}
 	} else {
 		var id LineID

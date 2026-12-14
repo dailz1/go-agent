@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // A seat is the claim of one physical copy by one run. It covers the
@@ -41,10 +42,31 @@ type Seat struct {
 	release  func()
 	once     sync.Once
 
+	// token is the claim of this acquisition. A seat is live only while
+	// the token is the one the workspace holds for its copy: a release
+	// retires the token and every later acquisition of the same copy takes
+	// another one, so a released seat never comes back by the copy being
+	// seated again.
+	token *seatToken
+
 	// workspace is the handle the seat was taken on. The program lane
 	// saves through it.
 	workspace *Workspace
 }
+
+// seatToken is the identity of one acquisition of a copy. The serial is
+// unique over the process, so two acquisitions never share an identity,
+// whatever the allocator does with the memory of a released token.
+type seatToken struct {
+	serial uint64
+}
+
+// seatSerial numbers the acquisitions of the process.
+var seatSerial atomic.Uint64
+
+// seatTokens holds the live token of every copy of every open workspace
+// handle: the seat that took the copy last.
+var seatTokens sync.Map
 
 // seatKey names one physical copy: the copy inside the repository that
 // owns it. Two runs that claim the same key contend for the same copy, even
@@ -113,12 +135,16 @@ func (w *Workspace) Acquire(ctx context.Context, req AdmissionRequest) (*Seat, e
 		return nil, err
 	}
 	held = true
+	token := &seatToken{serial: seatSerial.Add(1)}
+	seatTokens.Store(key, token)
 	return &Seat{
 		copyID:    req.CopyID,
 		identity:  w.rootID,
 		mode:      mode,
 		workspace: w,
+		token:     token,
 		release: func() {
+			seatTokens.CompareAndDelete(key, token)
 			releaseCopy()
 			releaseSeat(key)
 		},
