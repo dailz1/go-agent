@@ -147,52 +147,6 @@ func (idx *index) planRestoreDirection(r record, ask *RestoreDirectionAsk, _ *Re
 	}, nil
 }
 
-// planSwitchCommit lands a switch: it applies the line effect, publishes the
-// result, changes the binding and the generation, transfers the duties and
-// ends the decision in one frame.
-func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCommitOut) (recordRefs, func(), error) {
-	prepared, err := idx.resolveRef(ask.PreparedRef)
-	if err != nil {
-		return recordRefs{}, nil, err
-	}
-	if prepared.Kind != "restore_prepared" {
-		return recordRefs{}, nil, fmt.Errorf("the commit owner is a %s record", prepared.Kind)
-	}
-	if !idx.alive(ask.ResultNode) {
-		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", ask.ResultNode)
-	}
-	switch ask.LineEffect.Kind {
-	case "unchanged", "requireHead", "newReservedLine", "compareAdvance":
-	default:
-		return recordRefs{}, nil, fmt.Errorf("unknown line effect %q", ask.LineEffect.Kind)
-	}
-	copyState, ok := idx.ext.copies[ask.Bind.CopyID]
-	if !ok {
-		return recordRefs{}, nil, fmt.Errorf("copy %q is not registered", ask.Bind.CopyID)
-	}
-	if out.Generation != copyState.Generation+1 {
-		return recordRefs{}, nil, fmt.Errorf("the generation %d does not follow %d", out.Generation, copyState.Generation)
-	}
-	refs := recordRefs{
-		Nodes:   compactNodes(ask.ResultNode, ask.VisibleI.NodeID, ask.Bind.NewV.NodeID),
-		Objects: rootHash(ask.EndCheck.ObservationTree),
-	}
-	if ask.Bind.Outbox != nil && ask.Bind.Outbox.TargetNode != 0 {
-		refs.Extra = append(refs.Extra, holderRefs{
-			Key:  outboxHolderKey(ask.Bind.Outbox.NotificationID),
-			Refs: recordRefs{Nodes: []NodeID{ask.Bind.Outbox.TargetNode}},
-		})
-	}
-	return refs, func() {
-		copyState.Generation = out.Generation
-		copyState.Line = out.Line
-		copyState.Node = out.Node
-		copyState.Registration = ask.Bind.NewR
-		idx.releaseHolders("switch_commit")
-		idx.addHolder(r.Op, "switch_commit", r.Seq, refs, "the commit holds the new line")
-	}, nil
-}
-
 // checkSeal checks a plan seal against the folded parts of its plan.
 func (idx *index) checkSeal(seal PlanSeal) error {
 	if seal.PlanID == "" {

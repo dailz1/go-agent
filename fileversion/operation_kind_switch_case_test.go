@@ -5,20 +5,55 @@ import "testing"
 // The cases below cover the kinds of the switch lane, the directory change,
 // the relocation and the redirect and notification lanes.
 
+// switchCatalogState reads the binding the copy of the fixture shows, the
+// head of its line and the expectation of its thread at this point of the
+// chain.
+func switchCatalogState(t *testing.T, f *operationFixture) (VersionRef, VersionRef, Expectation) {
+	t.Helper()
+	var shown, head VersionRef
+	var expectation Expectation
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		copy := idx.ext.copies[f.copyID]
+		shown = VersionRef{LineID: copy.Line, NodeID: copy.Node}
+		head = VersionRef{LineID: copy.Line, NodeID: idx.lines[copy.Line].Head}
+		expectation = idx.ext.threads[threadKey(f.thread())]
+		return nil
+	}))
+	return shown, head, expectation
+}
+
 // switchKindCases returns the cases of the switch side of the catalog.
 func switchKindCases() []kindCase {
 	return []kindCase{
 		{kind: "switch_request", op: "op:switch", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
-			return wrap(f.switchRequestAsk("op:switch", f.first.ID))
+			// The request records the binding the copy shows at that point
+			// of the chain and targets the head of its line: the commit of
+			// the head route compares both again.
+			shown, head, _ := switchCatalogState(t, f)
+			ask, out := f.switchRequestAsk("op:switch", head.NodeID)
+			ask.Base.Version, ask.Base.Expectation.AnchorNode = shown, shown.NodeID
+			return wrap(ask, out)
 		}},
 		{kind: "restore_prepared", op: "op:restore", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			// The preparation names the boundary save of the source, and
+			// the save names the request it answers.
+			shown, head, _ := switchCatalogState(t, f)
+			window := ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1}
+			appendRecord(t, f.store, "op:switch:source", &BoundarySavedAsk{
+				Project: operationProject, Obligation: f.obligation, Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
+				Copy: f.copyState(), SaveOp: "op:save", Route: "sourceHead",
+				SourceV:      shown,
+				ExpectedHead: shown.NodeID, ScanWindows: []ScanWindow{window}, Window: window,
+				Image:      &NodeImage{Kind: "existing", NodeID: shown.NodeID, Tree: nodeTreeHash(t, f.store, shown.NodeID)},
+				RequestRef: refPtr(holderRef(t, f.store, "op:switch", "switch_request")),
+			}, &BoundarySavedOut{AtUTCns: 42, Node: shown.NodeID, Line: shown.LineID})
 			return wrap(&RestorePreparedAsk{
 				Project:   operationProject,
-				SourceRef: holderRef(t, f.store, "op:switch", "switch_request"),
+				SourceRef: holderRef(t, f.store, "op:switch:source", "boundary_saved"),
 				SourceC:   f.copyState(), OldG: 1, NewG: 2,
-				P: f.first.ID, TargetV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+				P: shown.NodeID, TargetV: head,
 				Selection: Selection{
-					Action: "whole", TargetV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID}, Route: "lineHead",
+					Action: "whole", TargetV: head, Route: "lineHead",
 				},
 				SourceScope: Scope{RuleVersion: 1}, TargetScope: Scope{RuleVersion: 1},
 				Seal:           f.planSeal(),
@@ -70,6 +105,14 @@ func switchKindCases() []kindCase {
 			}, &RestoreDirectionOut{AtUTCns: 45})
 		}},
 		{kind: "switch_commit", op: "op:switch-commit", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			// The commit lands the preparation of the head route: the copy
+			// moves to the target, which is the head of its line, and the
+			// duty of the switch follows the generation.
+			shown, head, expectation := switchCatalogState(t, f)
+			registration := Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"}
+			version := shown
+			saveOp := OperationID("op:save")
+			oldGeneration := expectation.ExpectedGeneration
 			return wrap(&SwitchCommitAsk{
 				Project:     operationProject,
 				PreparedRef: holderRef(t, f.store, "op:restore", "restore_prepared"),
@@ -81,19 +124,27 @@ func switchKindCases() []kindCase {
 					Window:             ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1},
 					RootRegistrationID: "reg-1",
 				},
-				ResultNode: f.first.ID,
-				VisibleI:   NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst},
-				LineEffect: LineEffect{Kind: "compareAdvance", Line: f.second.Line, ExpectedHead: f.second.ID, NewHead: f.first.ID},
+				ResultNode: head.NodeID,
+				VisibleI:   NodeImage{Kind: "existing", NodeID: head.NodeID, Tree: nodeTreeHash(t, f.store, head.NodeID), Role: "restoreResult"},
+				LineEffect: LineEffect{Kind: "requireHead", Line: head.LineID, Head: head.NodeID},
 				Bind: BindPlus{
 					Reason: "switch", CopyID: f.copyID,
-					NewR:          Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
-					NewGeneration: 2,
-					NewV:          VersionRef{LineID: f.second.Line, NodeID: f.first.ID},
-					Thread:        f.thread(),
-					ExpectedAfter: Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 2, AnchorNode: f.first.ID},
-					OldAttachment: "lineHead", NewAttachment: "lineHead",
+					OldR: &registration, NewR: registration,
+					OldGeneration: &oldGeneration, NewGeneration: oldGeneration + 1,
+					OldV: &version, NewV: head,
+					Thread:         f.thread(),
+					ExpectedBefore: &expectation,
+					ExpectedAfter:  Expectation{CopyID: f.copyID, ExpectedLine: head.LineID, ExpectedGeneration: oldGeneration + 1, AnchorNode: head.NodeID},
+					DecisionID:     "decision-1", OldAttachment: "lineHead", NewAttachment: "lineHead",
+					GuardQ: &RequestAttempt{HostRunNo: 1, Thread: f.thread(), Round: 0, Attempt: 1},
+					DutyEffect: &DutyEffect{
+						Obligation: f.obligation,
+						OldC:       CopyState{CopyID: f.copyID, RegistrationID: "reg-1", Generation: oldGeneration},
+						NewC:       CopyState{CopyID: f.copyID, RegistrationID: "reg-1", Generation: oldGeneration + 1},
+						OldSaveOp:  &saveOp,
+					},
 				},
-			}, &SwitchCommitOut{AtUTCns: 46, Generation: 2, Node: f.first.ID, Line: f.second.Line})
+			}, &SwitchCommitOut{AtUTCns: 46, Generation: oldGeneration + 1, Node: head.NodeID, Line: head.LineID})
 		}}, {kind: "redirect_freeze", op: "op:redirect", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&RedirectFreezeAsk{
 				Project: operationProject, RedirectID: "redirect-1", Obligation: f.obligation,
