@@ -48,6 +48,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -62,7 +63,7 @@ const (
 	codemodeToolName = "codemode"
 
 	// codemodeToolDescription is the description the outer tool announces.
-	codemodeToolDescription = "runs one script in an exclusive instance and calls the tools of the run from it"
+	codemodeToolDescription = "runs one script in an exclusive instance and calls the tools of the run from it; the script is the code parameter"
 )
 
 // Codemode is the one-shot codemode adapter of a managed run.
@@ -116,10 +117,21 @@ type codemodeTool struct {
 }
 
 // Info announces the outer tool.
+//
+// The tool declares its parameters, so the model can form a call the
+// instance accepts: the script is the code parameter, and the catalog
+// version of the instance is optional because the adapter fills it in
+// when the caller names none.
 func (t *codemodeTool) Info() tool.ToolInfo {
+	parameters := tool.NewParameterSchema()
+	parameters.Properties["code"] = tool.Param("string", "the script the instance runs")
+	parameters.Properties["catalog_version"] = tool.Param("string",
+		"the catalog version of the instance; the adapter fills it in when the caller names none")
+	parameters.Required = []string{"code"}
 	return tool.ToolInfo{
 		Name:             t.adapter.name,
 		Description:      t.adapter.description,
+		Parameters:       parameters,
 		RequiresApproval: true,
 	}
 }
@@ -183,6 +195,41 @@ func (f *codemodeFailure) Error() string {
 
 // Unwrap gives the failure the call ended with.
 func (f *codemodeFailure) Unwrap() error { return f.err }
+
+// codemodeNotStarted is a failure that stopped a codemode call before
+// its script ran.
+//
+// The preparation of the call can fail before the script starts: the
+// arguments are no JSON object, the arguments name no script, or the
+// exposed registry holds no outer tool. The outer tool tells the model
+// whether the script ran, so those failures have to be distinguishable
+// from a failure of the script itself.
+type codemodeNotStarted struct {
+	// err is the failure that stopped the call before the script.
+	err error
+}
+
+// Error names the failure.
+func (e *codemodeNotStarted) Error() string { return e.err.Error() }
+
+// Unwrap gives the failure that stopped the call before the script.
+func (e *codemodeNotStarted) Unwrap() error { return e.err }
+
+// codemodeStarted reports whether the script of a call started.
+//
+// The second result is the failure that stopped the call before the
+// script, and it is nil when the script started or when the call failed
+// for another reason.
+func codemodeStarted(err error) (bool, error) {
+	if err == nil {
+		return true, nil
+	}
+	var notStarted *codemodeNotStarted
+	if errors.As(err, &notStarted) {
+		return false, notStarted.err
+	}
+	return true, nil
+}
 
 // ExecuteCodemode runs one codemode call in an exclusive instance.
 //
@@ -248,13 +295,18 @@ func (r *Run) ExecuteCodemode(ctx context.Context, adapter *Codemode, args json.
 	// The join: the Close of the instance has to really return before the
 	// live state of the workspace is read.
 	instance.Close()
+	started, notStarted := codemodeStarted(runErr)
 	if !instance.Joined() {
 		return nil, &codemodeFailure{
 			err: fmt.Errorf("fileversion/host: the codemode instance did not join: %w", ErrStopUnconfirmed),
-			ran: true,
+			ran: started,
 		}
 	}
 	if runErr != nil {
+		if notStarted != nil {
+			// The script never started: nothing ran and nothing was left.
+			return nil, &codemodeFailure{err: notStarted}
+		}
 		return nil, &codemodeFailure{err: runErr, ran: true, settled: true}
 	}
 	return result, nil
@@ -452,7 +504,9 @@ func (i *CodemodeInstance) Run(ctx context.Context, args json.RawMessage) (*tool
 	}
 	handle, ok := i.exposed.Get(i.mode.Name())
 	if !ok {
-		return nil, fmt.Errorf("fileversion/host: the codemode instance holds no outer tool: %w", ErrInvalidConfig)
+		return nil, &codemodeNotStarted{
+			err: fmt.Errorf("fileversion/host: the codemode instance holds no outer tool: %w", ErrInvalidConfig),
+		}
 	}
 	return handle.Execute(ctx, call)
 }
@@ -466,15 +520,21 @@ func (i *CodemodeInstance) Run(ctx context.Context, args json.RawMessage) (*tool
 func (i *CodemodeInstance) callArgs(args json.RawMessage) (json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(args, &fields); err != nil {
-		return nil, fmt.Errorf("fileversion/host: the arguments of the codemode call are no JSON object: %w", err)
+		return nil, &codemodeNotStarted{
+			err: fmt.Errorf("fileversion/host: the arguments of the codemode call are no JSON object: %w", err),
+		}
 	}
 	if _, ok := fields["code"]; !ok {
-		return nil, fmt.Errorf("fileversion/host: the codemode call names no script: %w", ErrInvalidConfig)
+		return nil, &codemodeNotStarted{
+			err: fmt.Errorf("fileversion/host: the codemode call names no script: %w", ErrInvalidConfig),
+		}
 	}
 	if _, ok := fields["catalog_version"]; !ok {
 		version, err := json.Marshal(i.mode.CatalogVersion())
 		if err != nil {
-			return nil, fmt.Errorf("fileversion/host: the catalog version of the codemode instance is no text: %w", err)
+			return nil, &codemodeNotStarted{
+				err: fmt.Errorf("fileversion/host: the catalog version of the codemode instance is no text: %w", err),
+			}
 		}
 		fields["catalog_version"] = version
 	}
