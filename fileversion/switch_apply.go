@@ -20,6 +20,7 @@ package fileversion
 // commit lane owns the line, the generation and the notice.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -105,6 +106,114 @@ type switchRow struct {
 	mode uint32
 }
 
+// checkSwitchSavedSource compares the plan and its approval with the
+// boundary the operation saved, the request it was planned from, and the
+// copy's current binding in the ledger.
+//
+// The boundary_saved record of the source carries the image and the
+// output of the save: the node, the line and the tree the plan has to
+// name. The switch_request record carries the selection, target, scope,
+// copy, thread, owner and registration the plan has to apply. A plan that
+// names another source, another selection or another target is not the
+// plan of this operation, whatever its consent says.
+func (w *Workspace) checkSwitchSavedSource(ctx context.Context, req SwitchApplyRequest) (*RecordRef, error) {
+	plan := req.Plan
+	var saved BoundarySavedAsk
+	var savedOut BoundarySavedOut
+	var request SwitchRequestAsk
+	var copyState copyState
+	err := w.store.withReadIndex(ctx, func(idx *index) error {
+		info, ok := idx.ext.records[recordKey(string(plan.Operation)+":source", "boundary_saved")]
+		if !ok {
+			return fmt.Errorf("fileversion: the switch %q has no source save: %w", plan.Operation, ErrNotFound)
+		}
+		stored, ok := idx.receipts[receiptKey{info.Op, info.Step}]
+		if !ok {
+			return fmt.Errorf("fileversion: the source save of %q is not in the log: %w", plan.Operation, ErrNotFound)
+		}
+		if err := decodeCanonicalShape(stored.ask, &saved); err != nil {
+			return fmt.Errorf("fileversion: the source save of %q does not decode: %w", plan.Operation, err)
+		}
+		if err := decodeCanonicalShape(stored.out, &savedOut); err != nil {
+			return fmt.Errorf("fileversion: the result of the source save of %q does not decode: %w", plan.Operation, err)
+		}
+		info, ok = idx.ext.records[recordKey(string(plan.Operation), "switch_request")]
+		if !ok {
+			return fmt.Errorf("fileversion: the operation %q has no request: %w", plan.Operation, ErrNotFound)
+		}
+		stored, ok = idx.receipts[receiptKey{info.Op, info.Step}]
+		if !ok {
+			return fmt.Errorf("fileversion: the request of %q is not in the log: %w", plan.Operation, ErrNotFound)
+		}
+		if err := decodeCanonicalShape(stored.ask, &request); err != nil {
+			return fmt.Errorf("fileversion: the request of %q does not decode: %w", plan.Operation, err)
+		}
+		state, ok := idx.ext.copies[plan.Copy.CopyID]
+		if !ok {
+			return fmt.Errorf("fileversion: the copy %q is not registered: %w", plan.Copy.CopyID, ErrNotFound)
+		}
+		copyState = *state
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if copyState.Generation != plan.Copy.Generation {
+		return nil, fmt.Errorf("fileversion: the copy %q is at generation %d, the plan names %d: %w",
+			plan.Copy.CopyID, copyState.Generation, plan.Copy.Generation, ErrGenerationChanged)
+	}
+	if copyState.Registration.RegistrationID != plan.Copy.RegistrationID {
+		return nil, fmt.Errorf("fileversion: the copy %q belongs to another root: %w", plan.Copy.CopyID, ErrRootChanged)
+	}
+	if saved.Image == nil || saved.Image.NodeID != plan.Source || saved.Image.Tree != plan.SourceTree {
+		return nil, fmt.Errorf("fileversion: the plan names the source %v with the tree %q, the saved boundary holds %v with the tree %q: %w",
+			plan.Source, plan.SourceTree, imageNode(saved.Image), imageTree(saved.Image), ErrApprovalStale)
+	}
+	if savedOut.Node != plan.Source || savedOut.Line != plan.SourceV.LineID {
+		return nil, fmt.Errorf("fileversion: the plan names the source %v on the line %v, the saved boundary published %v on the line %v: %w",
+			plan.Source, plan.SourceV.LineID, savedOut.Node, savedOut.Line, ErrApprovalStale)
+	}
+	if saved.Copy != plan.Copy || saved.Obligation != plan.Obligation || saved.Owner != plan.Owner || saved.Route != plan.Route {
+		return nil, fmt.Errorf("fileversion: the plan source metadata disagrees with the saved boundary: %w", ErrApprovalStale)
+	}
+	wantSel, err := encodeCanonical(request.Selection)
+	if err != nil {
+		return nil, fmt.Errorf("fileversion: encode the recorded selection: %w", err)
+	}
+	gotSel, err := encodeCanonical(plan.Selection)
+	if err != nil {
+		return nil, fmt.Errorf("fileversion: encode the plan selection: %w", err)
+	}
+	if !bytes.Equal(wantSel, gotSel) {
+		return nil, fmt.Errorf("fileversion: the plan names the selection %v, the recorded request selected %v: %w",
+			plan.Selection, request.Selection, ErrApprovalStale)
+	}
+	if request.Selection.TargetV != plan.Target {
+		return nil, fmt.Errorf("fileversion: the plan applies the target %v, the recorded request selected %v: %w",
+			plan.Target, request.Selection.TargetV, ErrApprovalStale)
+	}
+	if request.Base.Copy != plan.Copy || request.Base.Thread != plan.Thread || request.Base.Owner != plan.Owner ||
+		request.Base.ScopeHash != plan.ScopeHash {
+		return nil, fmt.Errorf("fileversion: the plan base disagrees with the recorded switch request: %w", ErrApprovalStale)
+	}
+	if plan.Scope.Hash != "" && plan.Scope.Hash != request.Base.ScopeHash {
+		return nil, fmt.Errorf("fileversion: the plan scope hash %q disagrees with the recorded scope %q: %w",
+			plan.Scope.Hash, request.Base.ScopeHash, ErrApprovalStale)
+	}
+	if req.Consent.SourceR != (Registration{}) && req.Consent.SourceR != request.Base.Registration {
+		return nil, fmt.Errorf("fileversion: the consent registration disagrees with the recorded switch request: %w", ErrApprovalStale)
+	}
+	return request.ConflictRef, nil
+}
+
+// imageTree returns the tree of an optional image, empty when absent.
+func imageTree(img *NodeImage) string {
+	if img == nil {
+		return ""
+	}
+	return img.Tree
+}
+
 // ApplySwitch applies a planned switch.
 //
 // The approval is checked first: the consent and the grant have to name
@@ -126,8 +235,8 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 	if w == nil {
 		return SwitchApplyOutcome{}, fmt.Errorf("fileversion: the seat holds no workspace: %w", ErrInvalid)
 	}
-	if req.Seat == nil || s.copyID != req.Plan.Copy.CopyID {
-		return SwitchApplyOutcome{}, fmt.Errorf("fileversion: the seat holds another copy: %w", ErrInvalid)
+	if err := s.checkLive(req.Seat, req.Plan.Copy.CopyID); err != nil {
+		return SwitchApplyOutcome{}, err
 	}
 	if req.Plan.Source == 0 || req.Plan.Target.NodeID == 0 {
 		return SwitchApplyOutcome{}, fmt.Errorf("fileversion: the plan names no source or no target: %w", ErrInvalid)
@@ -139,6 +248,15 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 		return SwitchApplyOutcome{}, fmt.Errorf("fileversion: the switch has no grant: %w", ErrApprovalRequired)
 	}
 	if err := checkSwitchApproval(req); err != nil {
+		return SwitchApplyOutcome{}, err
+	}
+	// The plan and the consent are the caller's word for the source. The
+	// saved boundary of the operation is the truth: the image and the
+	// output of its record have to be the node, the line and the tree the
+	// plan names, and the request it answers has to carry the selection
+	// and the target the plan applies.
+	conflictRef, err := w.checkSwitchSavedSource(ctx, req)
+	if err != nil {
 		return SwitchApplyOutcome{}, err
 	}
 	target, err := w.verifySwitchTarget(ctx, req.Plan.Target.NodeID)
@@ -156,7 +274,7 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 	if err != nil {
 		return SwitchApplyOutcome{}, err
 	}
-	prepared, err := w.commitRestorePrepared(ctx, req, rows, reservations)
+	prepared, err := w.commitRestorePrepared(ctx, req, rows, reservations, conflictRef)
 	if err != nil {
 		return SwitchApplyOutcome{}, err
 	}
@@ -322,6 +440,13 @@ func checkSwitchApproval(req SwitchApplyRequest) error {
 		return fmt.Errorf("fileversion: the grant names the plan %q, the rows seal %q: %w",
 			req.Grant.PlanOrScopeDigest, seal.Digest, ErrApprovalStale)
 	}
+	now := timeNow().UnixNano()
+	if req.Grant.ExpiryUTCns > 0 && now > req.Grant.ExpiryUTCns {
+		return fmt.Errorf("fileversion: the grant expired: %w", ErrApprovalStale)
+	}
+	if consent.ExpiresUTCns > 0 && now > consent.ExpiresUTCns {
+		return fmt.Errorf("fileversion: the consent expired: %w", ErrApprovalStale)
+	}
 	return nil
 }
 
@@ -411,8 +536,13 @@ func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan,
 	for _, entry := range source {
 		known[entry.Path] = true
 	}
+	sourceOnly := make(map[string]bool, len(source))
+	for _, entry := range source {
+		sourceOnly[entry.Path] = true
+	}
 	for name := range desired {
 		known[name] = true
+		delete(sourceOnly, name)
 	}
 	allPaths := make([]string, 0, len(known))
 	for name := range known {
@@ -452,6 +582,15 @@ func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan,
 			seenFiles[approved.Path] = true
 		}
 		row := switchRow{path: approved.Path, action: action, row: approved}
+		if action == writeActionEnsureParent {
+			// The parent is created with the mode the approval names; the
+			// write service proposes exactly that mode.
+			if approved.DesiredF == nil || approved.DesiredF.Type != fileTypeDirectory || approved.DesiredF.Mode == 0 {
+				return nil, fmt.Errorf("fileversion: the parent row %q names no directory mode: %w",
+					approved.Path, ErrInvalid)
+			}
+			row.mode = approved.DesiredF.Mode
+		}
 		if approved.DesiredF != nil && sameFileState(approved.ExpectedF, *approved.DesiredF) {
 			// The site already holds the content of the target: the row is
 			// checked, it is not written.
@@ -484,6 +623,17 @@ func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan,
 			return nil, fmt.Errorf("fileversion: the plan omits the target path %q: %w", name, ErrInvalid)
 		}
 	}
+	// A whole or directory switch restores the selected subtree exactly:
+	// every path the saved source holds and the target does not hold leaves
+	// the site. Iterating selected keeps the error deterministic.
+	if plan.Selection.Action == switchActionWhole || plan.Selection.Action == switchActionDirectory {
+		for _, name := range selected {
+			if sourceOnly[name] && !seenFiles[name] {
+				return nil, fmt.Errorf("fileversion: the plan omits the deletion of the source-only path %q: %w",
+					name, ErrInvalid)
+			}
+		}
+	}
 	return rows, nil
 }
 
@@ -505,6 +655,18 @@ func validateSwitchPlanRow(approved PlanRow, action string, allowedFiles, allowe
 	}
 	if !allowedFiles[approved.Path] {
 		return fmt.Errorf("fileversion: the row %q does not belong to the selected target or source: %w",
+			approved.Path, ErrInvalid)
+	}
+	// The action of a row is the one action its approval names, and the
+	// action has to fit the witnessed preimage: a path the plan expects
+	// absent is created, a path it expects present is replaced, and the
+	// two are never interchanged.
+	if action == writeActionCreate && approved.ExpectedF.Type != fileTypeAbsent {
+		return fmt.Errorf("fileversion: the row %q creates over an expected present path: %w",
+			approved.Path, ErrInvalid)
+	}
+	if action == writeActionReplace && approved.ExpectedF.Type == fileTypeAbsent {
+		return fmt.Errorf("fileversion: the row %q replaces an expected absent path: %w",
 			approved.Path, ErrInvalid)
 	}
 	want, inTarget := desired[approved.Path]
@@ -697,23 +859,81 @@ func (w *Workspace) preflightSwitch(ctx context.Context, req SwitchApplyRequest,
 	}
 	defer root.Close()
 	limit := req.Plan.Scope.Rules.MaxFileBytes
+	// The parents the plan creates. A file row whose parent is missing on
+	// the site needs one of them, and it has to come before the file.
+	parents := map[string]bool{}
 	for _, row := range rows {
 		if row.action == writeActionEnsureParent {
-			// The ancestor has to be missing: the write service creates
-			// exactly one approved component.
+			parents[row.path] = true
+		}
+	}
+	seenParent := map[string]bool{}
+	writes := int64(0)
+	if req.Limits.MaxPaths > 0 && int64(len(rows)) > req.Limits.MaxPaths {
+		return fmt.Errorf("fileversion: the plan names %d paths, past the bound of %d: %w",
+			len(rows), req.Limits.MaxPaths, ErrOutputLimit)
+	}
+	for i, row := range rows {
+		if err := validChangePath(row.path); err != nil {
+			return fmt.Errorf("fileversion: the row %q names an unusable path: %w", row.path, ErrInvalid)
+		}
+		if w.protectedPath(row.path) {
+			return fmt.Errorf("fileversion: the path %q is protected: %w", row.path, ErrOutsideScope)
+		}
+		if row.action != "" {
+			writes++
+			if req.Limits.MaxWrites > 0 && writes > req.Limits.MaxWrites {
+				return fmt.Errorf("fileversion: the row %d of the plan is past the bound of %d writes: %w",
+					i+1, req.Limits.MaxWrites, ErrOutputLimit)
+			}
+		}
+		if row.action == writeActionCreate || row.action == writeActionReplace {
+			// The same bounds the write service checks at the mutation point.
+			pastLimit := req.Limits.MaxFileBytes > 0 && int64(len(row.data)) > req.Limits.MaxFileBytes
+			pastRow := row.row.MaxNewBytes > 0 && int64(len(row.data)) > row.row.MaxNewBytes
+			if pastLimit || pastRow {
+				return fmt.Errorf("fileversion: the new content of %q is %d bytes, past the bound of the row or of the limits: %w",
+					row.path, len(row.data), ErrOutputLimit)
+			}
+		}
+		if row.action == writeActionEnsureParent {
+			// The parent's own ancestors must exist or be created earlier,
+			// the approval must name this parent, and the directory must be
+			// absent now.
+			if err := preflightAncestors(root, row.path, parents, seenParent); err != nil {
+				return err
+			}
+			if !slices.Contains(row.row.AllowedNewParents, row.path) {
+				return fmt.Errorf("fileversion: the approval does not name the parent %q: %w", row.path, ErrApprovalStale)
+			}
+			if row.row.ExpectedF.Type != fileTypeAbsent {
+				return fmt.Errorf("fileversion: the parent row %q expects a non-absent state: %w", row.path, ErrInvalid)
+			}
+			wantReadID := readIDOf(UpdateRequest{Path: row.path, Copy: req.Plan.Copy}, FileState{Type: fileTypeAbsent})
+			if row.row.ReadID != "" && row.row.ReadID != wantReadID {
+				return fmt.Errorf("fileversion: the approval of parent %q was built from the read %q: %w",
+					row.path, row.row.ReadID, ErrApprovalStale)
+			}
 			_, err := root.Lstat(row.path)
 			switch {
 			case err == nil:
 				return fmt.Errorf("fileversion: the ancestor %q exists: %w", row.path, ErrWriteConflict)
 			case errors.Is(err, fs.ErrNotExist):
-				continue
 			default:
 				return fmt.Errorf("fileversion: the ancestor %q may not be stat'ed: %w", row.path, err)
 			}
+			seenParent[row.path] = true
+			continue
 		}
 		if req.Plan.Scope.Excluded(row.path) {
 			return fmt.Errorf("fileversion: the path %q is outside the scope of the switch: %w",
 				row.path, ErrUnsupportedPathType)
+		}
+		// Every component between the root and the file has to be a
+		// directory the site holds now or a parent an earlier row of the
+		// plan creates.
+		if err := preflightAncestors(root, row.path, parents, seenParent); err != nil {
+			return err
 		}
 		read, err := w.ReadForUpdate(ctx, req.Seat, UpdateRequest{Path: row.path, Copy: req.Plan.Copy})
 		if err != nil {
@@ -730,6 +950,41 @@ func (w *Workspace) preflightSwitch(ctx context.Context, req SwitchApplyRequest,
 		if !sameFileState(read.Credential.State, row.row.ExpectedF) {
 			return fmt.Errorf("fileversion: the path %q changed under the plan: %w",
 				row.path, ErrStaleRead)
+		}
+		if row.row.ReadID != "" && row.row.ReadID != read.Credential.ReadID {
+			return fmt.Errorf("fileversion: the approval of %q was built from the read %q, the site reads %q: %w",
+				row.path, row.row.ReadID, read.Credential.ReadID, ErrApprovalStale)
+		}
+	}
+	return nil
+}
+
+// preflightAncestors checks that every component between the root and a
+// path of the plan is a directory the site holds now or a parent an
+// earlier row of the plan creates.
+func preflightAncestors(root writeDir, name string, parents, seenParent map[string]bool) error {
+	for current := path.Dir(name); current != "." && current != "/"; current = path.Dir(current) {
+		info, err := root.Lstat(current)
+		switch {
+		case err == nil:
+			if info.Mode()&fs.ModeSymlink != 0 {
+				return fmt.Errorf("fileversion: the ancestor %q is a link: %w", current, ErrUnsupportedPathType)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("fileversion: the ancestor %q is not a directory: %w", current, ErrUnsupportedPathType)
+			}
+			return nil
+		case errors.Is(err, fs.ErrNotExist):
+			if !parents[current] {
+				return fmt.Errorf("fileversion: the ancestor %q of %q does not exist and the plan creates none: %w",
+					current, name, ErrOutsideScope)
+			}
+			if !seenParent[current] {
+				return fmt.Errorf("fileversion: the parent %q is created after the row that needs it: %w",
+					current, ErrInvalid)
+			}
+		default:
+			return fmt.Errorf("fileversion: the ancestor %q may not be stat'ed: %w", current, err)
 		}
 	}
 	return nil
@@ -840,15 +1095,77 @@ func switchReservationID(op OperationID, class string) string {
 	return name
 }
 
+// switchResultImage builds the result image the preparation describes.
+//
+// For a whole switch the result is the existing target node. For a
+// single-file switch the result is a private candidate N derived from the
+// saved source P with only the selected path p replaced by the donor S's
+// state (or deleted where S omits p): Kind="new", Parent=P, Origin={S,[p]}.
+// Any newly staged tree objects are merged into staged and published with
+// restore_prepared.
+func (w *Workspace) switchResultImage(ctx context.Context, plan SwitchPlan,
+	rows []switchRow) (NodeImage, map[Hash]stagedObject, error) {
+	if plan.Selection.Action != switchActionSingleFile {
+		targetRoot, err := w.nodeRoot(ctx, plan.Target.NodeID)
+		if err != nil {
+			return NodeImage{}, nil, fmt.Errorf("fileversion: read the tree of the target: %w", err)
+		}
+		return NodeImage{Kind: "existing", NodeID: plan.Target.NodeID, Tree: targetRoot.String()}, nil, nil
+	}
+	sourceRoot, err := w.nodeRoot(ctx, plan.Source)
+	if err != nil {
+		return NodeImage{}, nil, fmt.Errorf("fileversion: read the tree of the saved source: %w", err)
+	}
+	changes := make([]Change, 0, len(rows))
+	origin := &ImageOrigin{NodeID: plan.Target.NodeID, Paths: []string{plan.Selection.Path}}
+	for _, row := range rows {
+		if row.row.DesiredF == nil || row.action == writeActionEnsureParent {
+			continue
+		}
+		switch row.row.DesiredF.Type {
+		case fileTypeAbsent:
+			changes = append(changes, Change{Path: row.path, Delete: true})
+		case fileTypeRegular:
+			if row.row.DesiredF.Blob == nil {
+				return NodeImage{}, nil, fmt.Errorf("fileversion: the row of %q names no content: %w", row.path, ErrInvalid)
+			}
+			data, err := w.captureBlob(*row.row.DesiredF.Blob)
+			if err != nil {
+				return NodeImage{}, nil, fmt.Errorf("fileversion: read the target object of %q: %w", row.path, err)
+			}
+			hash, err := parseHash(*row.row.DesiredF.Blob)
+			if err != nil {
+				return NodeImage{}, nil, err
+			}
+			changes = append(changes, Change{
+				Path: row.path, Src: Source{Data: data}, Hash: hash, Mode: row.row.DesiredF.Mode,
+			})
+		default:
+			return NodeImage{}, nil, fmt.Errorf("fileversion: the row of %q names a %q state: %w",
+				row.path, row.row.DesiredF.Type, ErrInvalid)
+		}
+	}
+	staged, root, err := w.store.nodeStage(NodeRequest{Changes: changes}, nodeState{parentRoot: sourceRoot})
+	if err != nil {
+		return NodeImage{}, nil, fmt.Errorf("fileversion: stage the result of the switch: %w", err)
+	}
+	image := NodeImage{
+		Kind: "new", Parent: plan.Source, Tree: root.String(),
+		Origin: origin, Role: "restoreResult",
+	}
+	return image, staged, nil
+}
+
 // commitRestorePrepared seals the plan of a switch and commits its
 // preparation.
 //
 // The preparation verifies the predicates of the preflight, the seal of
 // the plan and the state of the copy. It pins the saved source, the
-// target and the actual old site objects, and it reserves the line
-// numbers the commit lane needs.
+// target and the actual old site objects, it reserves the line numbers the
+// commit lane needs, and it describes the private result of the restore
+// as the saved source with the plan's paths replaced.
 func (w *Workspace) commitRestorePrepared(ctx context.Context, req SwitchApplyRequest,
-	rows []switchRow, reservations []string) (RecordRef, error) {
+	rows []switchRow, reservations []string, conflictRef *RecordRef) (RecordRef, error) {
 	planRows := make([]PlanRow, 0, len(rows))
 	for _, row := range rows {
 		planRows = append(planRows, row.row)
@@ -864,13 +1181,22 @@ func (w *Workspace) commitRestorePrepared(ctx context.Context, req SwitchApplyRe
 	}
 	sourceRef, err := w.switchSourceRef(ctx, req.Plan)
 	if err != nil {
+		w.store.discardStaged(staged)
 		return RecordRef{}, err
 	}
-	targetRoot, err := w.nodeRoot(ctx, req.Plan.Target.NodeID)
+	result, candidateStaged, err := w.switchResultImage(ctx, req.Plan, rows)
 	if err != nil {
-		return RecordRef{}, fmt.Errorf("fileversion: read the tree of the target: %w", err)
+		w.store.discardStaged(staged)
+		return RecordRef{}, err
 	}
-	result := NodeImage{Kind: "existing", NodeID: req.Plan.Target.NodeID, Tree: targetRoot.String()}
+	// The candidate's tree objects become durable with the preparation.
+	for hash, object := range candidateStaged {
+		if _, exists := staged[hash]; !exists {
+			staged[hash] = object
+		} else {
+			_ = removeObjectTemp(w.store.fs, object.tmp)
+		}
+	}
 	var requirement *ProgramRequirement
 	if req.Load != nil {
 		requirement = &ProgramRequirement{
@@ -913,6 +1239,7 @@ func (w *Workspace) commitRestorePrepared(ctx context.Context, req SwitchApplyRe
 			Consent:            req.Consent,
 			ReservationIDs:     reservations,
 			ProgramRequirement: requirement,
+			ConflictRef:        conflictRef,
 		}
 		out := &RestorePreparedOut{
 			AtUTCns:   timeNow().UnixNano(),

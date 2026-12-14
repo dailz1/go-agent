@@ -18,6 +18,7 @@ package fileversion
 // behind, and a head that moved under the scan is never advanced by it.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"path/filepath"
@@ -202,6 +203,32 @@ type SwitchPlan struct {
 	Seal PlanSeal
 }
 
+// checkLive reports whether the seat still holds the write copy lock it
+// was given and its physical root still matches the held descriptor. A
+// released seat, a read-only seat or a mismatched seat parameter
+// authorizes nothing.
+func (s *Seat) checkLive(reqSeat *Seat, copyID string) error {
+	if s == nil || s.workspace == nil {
+		return fmt.Errorf("fileversion: the seat holds no workspace: %w", ErrInvalid)
+	}
+	if reqSeat == nil || reqSeat != s || s.copyID != copyID {
+		return fmt.Errorf("fileversion: the seat holds another copy: %w", ErrInvalid)
+	}
+	if s.mode != "write" {
+		return fmt.Errorf("fileversion: the seat mode %q cannot run a switch: %w", s.mode, ErrInvalid)
+	}
+	s.workspace.mu.Lock()
+	live := s.workspace.held.copies[s.copyID]
+	s.workspace.mu.Unlock()
+	if !live {
+		return fmt.Errorf("fileversion: the seat of the copy %q was released: %w", s.copyID, ErrInvalid)
+	}
+	if _, active := activeSeats.Load(seatKey{repo: s.workspace.store.info.id, copyID: s.copyID}); !active {
+		return fmt.Errorf("fileversion: the seat of the copy %q is no longer active: %w", s.copyID, ErrInvalid)
+	}
+	return s.workspace.verifyRoot()
+}
+
 // PlanSwitch plans one switch.
 //
 // The plan takes the seat of the copy, checks the facts of the switch
@@ -226,24 +253,25 @@ func (s *Seat) PlanSwitch(ctx context.Context, req SwitchRequest) (SwitchPlan, e
 	if req.Obligation == "" {
 		return SwitchPlan{}, fmt.Errorf("fileversion: the switch names no duty: %w", ErrInvalid)
 	}
-	if req.Seat == nil || s.copyID != req.Copy.CopyID {
-		return SwitchPlan{}, fmt.Errorf("fileversion: the seat holds another copy: %w", ErrInvalid)
+	if err := s.checkLive(req.Seat, req.Copy.CopyID); err != nil {
+		return SwitchPlan{}, err
 	}
 	if req.Base.NodeID == 0 {
 		return SwitchPlan{}, fmt.Errorf("fileversion: the switch names no source version: %w", ErrInvalid)
 	}
-	// The operation is looked up before any new work: a switch that was
-	// planned answers the call with the plan it committed.
-	prior, err := w.lookupSwitchPlan(ctx, req.Seat, req.Operation)
+	scope, err := w.FrozenScope(req.Rules, req.Never)
+	if err != nil {
+		return SwitchPlan{}, err
+	}
+	// The operation is looked up before any new work: an identical retry
+	// answers with the committed plan, and a retry with changed input
+	// returns ErrOperationMismatch before checking mutable state.
+	prior, err := w.lookupSwitchPlan(ctx, req, scope)
 	if err != nil {
 		return SwitchPlan{}, err
 	}
 	if prior != nil {
 		return *prior, nil
-	}
-	scope, err := w.FrozenScope(req.Rules, req.Never)
-	if err != nil {
-		return SwitchPlan{}, err
 	}
 	// The facts of the seat, of the duty and of the selection are checked
 	// under the project lock, and the request is committed there.
@@ -255,6 +283,9 @@ func (s *Seat) PlanSwitch(ctx context.Context, req SwitchRequest) (SwitchPlan, e
 	plan, err := w.saveSwitchSource(ctx, req, scope)
 	if err != nil {
 		return SwitchPlan{}, err
+	}
+	if ref, err := w.switchRequestRef(ctx, req.Operation); err == nil {
+		plan.RequestRef = ref
 	}
 	// The rows of the plan are built and sealed here: the plan the front
 	// end shows is the plan the approval names. A row that cannot be
@@ -268,17 +299,9 @@ func (s *Seat) PlanSwitch(ctx context.Context, req SwitchRequest) (SwitchPlan, e
 	return plan, nil
 }
 
-// admitSwitchRequest checks the facts of a switch and writes its request.
-//
-// The request is the immutable top-level record of the operation. It
-// carries no write authority: it pins the source anchor, the selected
-// node and the scopes so that a retry finds the same key before a scan
-// allocates a node.
-func (w *Workspace) admitSwitchRequest(idx *index, req SwitchRequest, scope ScanScope) error {
-	if err := checkSwitchFacts(idx, req, scope); err != nil {
-		return err
-	}
-	ask := &SwitchRequestAsk{
+// switchRequestAsk builds the canonical switch_request ask for a request.
+func (w *Workspace) switchRequestAsk(req SwitchRequest, scope ScanScope) *SwitchRequestAsk {
+	return &SwitchRequestAsk{
 		Project: w.project,
 		Base: SwitchBase{
 			Registration: w.registration,
@@ -294,6 +317,19 @@ func (w *Workspace) admitSwitchRequest(idx *index, req SwitchRequest, scope Scan
 		FrontEnd:    req.FrontEnd,
 		ConflictRef: req.ConflictRef,
 	}
+}
+
+// admitSwitchRequest checks the facts of a switch and writes its request.
+//
+// The request is the immutable top-level record of the operation. It
+// carries no write authority: it pins the source anchor, the selected
+// node and the scopes so that a retry finds the same key before a scan
+// allocates a node.
+func (w *Workspace) admitSwitchRequest(idx *index, req SwitchRequest, scope ScanScope) error {
+	if err := checkSwitchFacts(idx, req, scope); err != nil {
+		return err
+	}
+	ask := w.switchRequestAsk(req, scope)
 	out := &SwitchRequestOut{AtUTCns: timeNow().UnixNano(), RequestID: string(req.Operation)}
 	_, err := w.appendSwitchRecord(req.Operation, ask, out, nil)
 	return err
@@ -1061,9 +1097,14 @@ func (w *Workspace) switchRequestRef(ctx context.Context, op OperationID) (Recor
 // The hand edits and the rows of a plan that is found again are read
 // outside the read lock of the records: the manifest of a version is read
 // under the project lock, and the rows are read from the live tree.
-func (w *Workspace) lookupSwitchPlan(ctx context.Context, seat *Seat, op OperationID) (*SwitchPlan, error) {
+func (w *Workspace) lookupSwitchPlan(ctx context.Context, req SwitchRequest, scope ScanScope) (*SwitchPlan, error) {
+	wantAsk, err := encodeCanonical(w.switchRequestAsk(req, scope))
+	if err != nil {
+		return nil, fmt.Errorf("fileversion: encode the switch request: %w", err)
+	}
+	op := req.Operation
 	var plan *SwitchPlan
-	err := w.store.withReadIndex(ctx, func(idx *index) error {
+	err = w.store.withReadIndex(ctx, func(idx *index) error {
 		info, ok := idx.ext.records[recordKey(string(op), "switch_request")]
 		if !ok {
 			return nil
@@ -1071,6 +1112,10 @@ func (w *Workspace) lookupSwitchPlan(ctx context.Context, seat *Seat, op Operati
 		stored, ok := idx.receipts[receiptKey{string(op), "switch_request"}]
 		if !ok {
 			return nil
+		}
+		if !bytes.Equal(stored.ask, wantAsk) {
+			return fmt.Errorf("fileversion: the switch operation %q was already planned for another request: %w",
+				op, ErrOperationMismatch)
 		}
 		var ask SwitchRequestAsk
 		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
@@ -1109,6 +1154,7 @@ func (w *Workspace) lookupSwitchPlan(ctx context.Context, seat *Seat, op Operati
 			Attempts:   savedAsk.ScanWindows,
 			Target:     ask.Selection.TargetV,
 			Selection:  ask.Selection,
+			Scope:      scope,
 			ScopeHash:  ask.Base.ScopeHash,
 			Generation: ask.Base.Copy.Generation,
 			SaveOp:     savedAsk.SaveOp,
@@ -1123,7 +1169,7 @@ func (w *Workspace) lookupSwitchPlan(ctx context.Context, seat *Seat, op Operati
 		return nil, err
 	}
 	plan.HandEdits = handEdits
-	rows, seal, err := w.switchPreview(ctx, seat, *plan)
+	rows, seal, err := w.switchPreview(ctx, req.Seat, *plan)
 	if err != nil {
 		return nil, err
 	}

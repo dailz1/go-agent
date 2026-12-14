@@ -2,8 +2,10 @@ package fileversion
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1139,6 +1141,495 @@ func TestSwitchApplyRefusesFullyApprovedExtraRowOutsideSelection(t *testing.T) {
 					shape, outcome.Prepared, prepared, len(outcome.Writes), f.siteContent(t, "a.txt"))
 			}
 		})
+	}
+}
+
+// resealPlan recomputes the seal of a plan from its rows and reissues the
+// approval for the resealed plan, the way a caller that changed the rows
+// would have to.
+func (f *switchFixture) resealPlan(t *testing.T, plan SwitchPlan) SwitchApplyRequest {
+	t.Helper()
+	seal, err := SealPlanRows(string(switchPlanOp(plan.Operation)), plan.Rows)
+	requireOK(t, err)
+	plan.Seal = seal
+	return f.applyRequest(plan)
+}
+
+// donorSwitch commits a donor line whose head holds the given files and
+// plans a whole switch to it; the site is left dirty ("three") so the
+// source saves a new node.
+func donorSwitch(t *testing.T, f *switchFixture, op string, changes []Change) SwitchPlan {
+	t.Helper()
+	other := commitNode(t, f.store, op+":donor", NodeRequest{
+		NewLine: op + ":line", Parent: f.parentNode(t), Changes: changes,
+	})
+	plan, err := f.seat.PlanSwitch(t.Context(), f.requestTo(OperationID(op),
+		VersionRef{LineID: other.Line, NodeID: other.ID}))
+	requireOK(t, err)
+	return plan
+}
+
+// TestSwitchReleasedSeatRefusesPlanAndApply checks that a seat whose lock
+// was released authorizes nothing: after Release, another handle takes the
+// copy, and PlanSwitch and ApplySwitch on the old seat both refuse before
+// anything is logged or written.
+func TestSwitchReleasedSeatRefusesPlanAndApply(t *testing.T) {
+	for _, shape := range []string{"released", "liveControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			if shape == "released" {
+				requireOK(t, f.seat.Release(ctx))
+				other := openSecondWorkspace(t, f.workspaceFixture)
+				active, err := other.Acquire(ctx, AdmissionRequest{
+					CopyID: f.state.CopyID, Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Mode: "write",
+				})
+				requireOK(t, err)
+				t.Cleanup(func() { _ = active.Release(ctx) })
+			}
+			plan, planErr := f.seat.PlanSwitch(ctx, f.requestTo("op:seat-switch", f.target))
+			requests := countRecords(t, f.store, "switch_request")
+			saves := countRecords(t, f.store, "boundary_saved")
+			if shape == "liveControl" {
+				requireOK(t, planErr)
+				outcome, err := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+				requireOK(t, err)
+				if !outcome.Prepared || f.siteContent(t, "a.txt") != "one" {
+					t.Fatalf("the live seat got prepared=%t a=%q", outcome.Prepared, f.siteContent(t, "a.txt"))
+				}
+				return
+			}
+			if !errors.Is(planErr, ErrInvalid) || requests != 0 || saves != 0 {
+				t.Fatalf("the released seat planned: err=%v request=%d save=%d, want ErrInvalid/0/0", planErr, requests, saves)
+			}
+			// A plan made while the seat was live is refused on the dead seat.
+			live, _, _ := newManagedSwitchFixture(t, "clean")
+			plan, err := live.seat.PlanSwitch(ctx, live.requestTo("op:live-switch", live.target))
+			requireOK(t, err)
+			apply := live.applyRequest(plan)
+			requireOK(t, live.seat.Release(ctx))
+			other := openSecondWorkspace(t, live.workspaceFixture)
+			active, err := other.Acquire(ctx, AdmissionRequest{
+				CopyID: live.state.CopyID, Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Mode: "write",
+			})
+			requireOK(t, err)
+			t.Cleanup(func() { _ = active.Release(ctx) })
+			outcome, applyErr := live.seat.ApplySwitch(ctx, apply)
+			prepared := countRecords(t, live.store, "restore_prepared")
+			if !errors.Is(applyErr, ErrInvalid) || outcome.Prepared || prepared != 0 || live.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the released seat applied: err=%v prepared=%t (%d) a=%q", applyErr, outcome.Prepared, prepared, live.siteContent(t, "a.txt"))
+			}
+		})
+	}
+}
+
+// TestSwitchApplyVerifiesSavedBoundaryAgainstPlan checks that a plan whose
+// source line or tree disagrees with the recorded boundary_saved of the
+// operation is refused before preparation, even when the consent and the
+// grant name the same wrong values.
+func TestSwitchApplyVerifiesSavedBoundaryAgainstPlan(t *testing.T) {
+	for _, shape := range []string{"swapTree", "swapLine", "exactControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			plan, err := f.seat.PlanSwitch(ctx, f.requestTo("op:switch", f.target))
+			requireOK(t, err)
+			if f.tree == plan.SourceTree {
+				t.Fatal("fixture: the base tree equals the saved source tree")
+			}
+			switch shape {
+			case "swapTree":
+				plan.SourceTree = f.tree
+			case "swapLine":
+				plan.SourceV.LineID = 73
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+			prepared := countRecords(t, f.store, "restore_prepared")
+			if shape == "exactControl" {
+				requireOK(t, applyErr)
+				if !outcome.Prepared || prepared != 1 || f.siteContent(t, "a.txt") != "one" {
+					t.Fatalf("the exact plan got prepared=%t (%d) a=%q", outcome.Prepared, prepared, f.siteContent(t, "a.txt"))
+				}
+				return
+			}
+			if !errors.Is(applyErr, ErrApprovalStale) || outcome.Prepared || prepared != 0 || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the %s plan applied: err=%v prepared=%t (%d) a=%q", shape, applyErr, outcome.Prepared, prepared, f.siteContent(t, "a.txt"))
+			}
+		})
+	}
+}
+
+// TestSwitchApplyEnforcesRecordedSelectionAndTarget checks that the plan
+// applied is the selection and the target the switch_request recorded: a
+// single-file selection widened to whole with a refreshed approval, and a
+// plan whose target was changed under an unchanged selection, are both
+// refused before preparation and before any file is created.
+func TestSwitchApplyEnforcesRecordedSelectionAndTarget(t *testing.T) {
+	for _, shape := range []string{"widen", "changeTarget", "keepSelection", "exactControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			// A donor whose head holds a.txt and z.txt below the base node.
+			other := commitNode(t, f.store, "op:wide-donor", NodeRequest{
+				NewLine: "wide", Parent: f.parentNode(t),
+				Changes: []Change{blobChange("a.txt", "one", 0o644), blobChange("z.txt", "included-in-other", 0o644)},
+			})
+			req := f.requestTo("op:switch", VersionRef{LineID: other.Line, NodeID: other.ID})
+			switch shape {
+			case "widen", "keepSelection", "exactControl":
+				req.Selection.Action = switchActionSingleFile
+				req.Selection.Route = switchRouteAppendSource
+				req.Selection.Path = "a.txt"
+			}
+			plan, err := f.seat.PlanSwitch(ctx, req)
+			requireOK(t, err)
+
+			// Add a genuine donor z.txt row with its own read credential.
+			read, err := f.workspace.ReadForUpdate(ctx, f.seat, UpdateRequest{Copy: f.state, Path: "z.txt"})
+			requireOK(t, err)
+			entries, err := f.store.Manifest(ctx, other.ID)
+			requireOK(t, err)
+			var zEntry Entry
+			for _, e := range entries {
+				if e.Path == "z.txt" {
+					zEntry = e.Entry
+				}
+			}
+			blob := zEntry.Hash.String()
+			zRow := PlanRow{
+				Path: "z.txt", AllowedActions: []string{writeActionCreate}, ExpectedF: read.Credential.State,
+				DesiredF:    &FileState{Type: fileTypeRegular, Blob: &blob, Size: zEntry.Size, Mode: zEntry.Mode},
+				MaxNewBytes: int64(zEntry.Size), ReadID: read.Credential.ReadID,
+			}
+			switch shape {
+			case "widen":
+				plan.Selection = Selection{Action: switchActionWhole, Route: switchRouteHistory, TargetV: plan.Target}
+				plan.Rows = append(plan.Rows, zRow)
+			case "keepSelection":
+				plan.Rows = append(plan.Rows, zRow)
+			case "changeTarget":
+				plan.Target = f.base
+				list, err := f.store.Manifest(ctx, f.node)
+				requireOK(t, err)
+				b := list[0].Hash.String()
+				plan.Rows[0].DesiredF = &FileState{Type: fileTypeRegular, Blob: &b, Mode: list[0].Mode, Size: list[0].Size}
+			}
+			apply := f.resealPlan(t, plan)
+			outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+			prepared := countRecords(t, f.store, "restore_prepared")
+			_, zErr := os.Lstat(filepath.Join(f.root, "z.txt"))
+			if shape == "exactControl" {
+				requireOK(t, applyErr)
+				if !outcome.Prepared || prepared != 1 || f.siteContent(t, "a.txt") != "one" || !errors.Is(zErr, os.ErrNotExist) {
+					t.Fatalf("the exact single-file plan got prepared=%t (%d) a=%q zErr=%v", outcome.Prepared, prepared, f.siteContent(t, "a.txt"), zErr)
+				}
+				return
+			}
+			// keepSelection is refused by the row validation (the surplus donor
+			// row is outside the single-file selection); widen and changeTarget
+			// pass the row validation and are refused by the recorded request.
+			want := ErrApprovalStale
+			if shape == "keepSelection" {
+				want = ErrInvalid
+			}
+			if !errors.Is(applyErr, want) || outcome.Prepared || prepared != 0 || !errors.Is(zErr, os.ErrNotExist) {
+				t.Fatalf("the %s plan applied: err=%v prepared=%t (%d) zErr=%v, want %v", shape, applyErr, outcome.Prepared, prepared, zErr, want)
+			}
+		})
+	}
+}
+
+// TestSwitchWholeRestoreCannotOmitSourceOnlyDeletion checks that a whole
+// plan may not drop the deletion of a path the saved source holds and the
+// target does not: the untouched plan deletes it, the plan without the
+// delete row is refused before any write.
+func TestSwitchWholeRestoreCannotOmitSourceOnlyDeletion(t *testing.T) {
+	for _, shape := range []string{"dropDelete", "sourceControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			writeFile(t, f.root, "notes.txt", "source-only")
+			plan, err := f.seat.PlanSwitch(ctx, f.requestTo("op:switch", f.target))
+			requireOK(t, err)
+			var deleteRow int = -1
+			for i, row := range plan.Rows {
+				if row.Path == "notes.txt" && row.AllowedActions[0] == writeActionDelete {
+					deleteRow = i
+				}
+			}
+			if deleteRow < 0 {
+				t.Fatalf("the plan holds no delete row for notes.txt: %v", plan.Rows)
+			}
+			apply := f.applyRequest(plan)
+			if shape == "dropDelete" {
+				plan.Rows = append(plan.Rows[:deleteRow], plan.Rows[deleteRow+1:]...)
+				apply = f.resealPlan(t, plan)
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+			prepared := countRecords(t, f.store, "restore_prepared")
+			_, notesErr := os.Lstat(filepath.Join(f.root, "notes.txt"))
+			if shape == "sourceControl" {
+				requireOK(t, applyErr)
+				if !outcome.Prepared || prepared != 1 || !errors.Is(notesErr, os.ErrNotExist) || f.siteContent(t, "a.txt") != "one" {
+					t.Fatalf("the whole plan got prepared=%t (%d) notesErr=%v a=%q", outcome.Prepared, prepared, notesErr, f.siteContent(t, "a.txt"))
+				}
+				return
+			}
+			if !errors.Is(applyErr, ErrInvalid) || outcome.Prepared || prepared != 0 || len(outcome.Writes) != 0 || notesErr != nil {
+				t.Fatalf("the plan without the deletion applied: err=%v prepared=%t (%d) writes=%d notesErr=%v",
+					applyErr, outcome.Prepared, prepared, len(outcome.Writes), notesErr)
+			}
+			if got := f.siteContent(t, "notes.txt"); got != "source-only" || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the refused plan wrote notes=%q a=%q", got, f.siteContent(t, "a.txt"))
+			}
+		})
+	}
+}
+
+// TestSwitchPreflightRefusesEveryBadLaterRowBeforeAnyWrite checks that a
+// plan whose later row is known to fail at the mutation point (a row bound
+// smaller than its content, a read credential of another path, or a
+// missing parent row) is refused in the preflight with no write at all,
+// so the earlier file is left as it was.
+func TestSwitchPreflightRefusesEveryBadLaterRowBeforeAnyWrite(t *testing.T) {
+	for _, shape := range []string{"rowLimit", "readID", "missingParent", "exactControl"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			var plan SwitchPlan
+			if shape == "missingParent" {
+				other := commitNode(t, f.store, "op:nest-donor", NodeRequest{
+					NewLine: "nested", Parent: f.parentNode(t),
+					Changes: []Change{blobChange("folder/z.txt", "nested", 0o644)},
+				})
+				var err error
+				plan, err = f.seat.PlanSwitch(ctx, f.requestTo("op:nest-2", VersionRef{LineID: other.Line, NodeID: other.ID}))
+				requireOK(t, err)
+				if len(plan.Rows) < 3 || plan.Rows[0].Path != "folder" {
+					t.Fatalf("fixture: the nested plan is %v", plan.Rows)
+				}
+				apply := f.resealPlan(t, func() SwitchPlan {
+					dropped := plan
+					dropped.Rows = plan.Rows[1:]
+					return dropped
+				}())
+				outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+				prepared := countRecords(t, f.store, "restore_prepared")
+				if !errors.Is(applyErr, ErrOutsideScope) || outcome.Prepared || prepared != 0 || len(outcome.Writes) != 0 {
+					t.Fatalf("the plan without the parent row applied: err=%v prepared=%t (%d) writes=%d", applyErr, outcome.Prepared, prepared, len(outcome.Writes))
+				}
+				if f.siteContent(t, "a.txt") != "three" {
+					t.Fatalf("the refused plan wrote a=%q", f.siteContent(t, "a.txt"))
+				}
+				return
+			}
+			plan = donorSwitch(t, f, "op:later", []Change{
+				blobChange("a.txt", "one", 0o644), blobChange("z.txt", "included-in-other", 0o644),
+			})
+			if len(plan.Rows) != 2 || plan.Rows[1].Path != "z.txt" {
+				t.Fatalf("fixture: the plan is %v", plan.Rows)
+			}
+			apply := f.applyRequest(plan)
+			switch shape {
+			case "rowLimit":
+				plan.Rows[1].MaxNewBytes = 1
+				apply = f.resealPlan(t, plan)
+			case "readID":
+				plan.Rows[1].ReadID = plan.Rows[0].ReadID
+				apply = f.resealPlan(t, plan)
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, apply)
+			prepared := countRecords(t, f.store, "restore_prepared")
+			if shape == "exactControl" {
+				requireOK(t, applyErr)
+				if !outcome.Prepared || prepared != 1 || len(outcome.Writes) != 2 || f.siteContent(t, "a.txt") != "one" {
+					t.Fatalf("the exact plan got prepared=%t (%d) writes=%d a=%q", outcome.Prepared, prepared, len(outcome.Writes), f.siteContent(t, "a.txt"))
+				}
+				return
+			}
+			want := ErrOutputLimit
+			if shape == "readID" {
+				want = ErrApprovalStale
+			}
+			if !errors.Is(applyErr, want) || outcome.Prepared || prepared != 0 || len(outcome.Writes) != 0 {
+				t.Fatalf("the %s plan applied: err=%v prepared=%t (%d) writes=%d, want %v/0/0", shape, applyErr, outcome.Prepared, prepared, len(outcome.Writes), want)
+			}
+			if got := f.siteContent(t, "a.txt"); got != "three" {
+				t.Fatalf("the refused plan wrote a=%q, want three", got)
+			}
+		})
+	}
+}
+
+// TestSwitchNestedRestoreKeepsApprovedParentMode checks that a valid plan
+// that creates a missing parent and a nested file materializes both with
+// their approved modes; the parent keeps its 0755.
+func TestSwitchNestedRestoreKeepsApprovedParentMode(t *testing.T) {
+	f, _, _ := newManagedSwitchFixture(t, "clean")
+	other := commitNode(t, f.store, "op:dir-target", NodeRequest{
+		NewLine: "folder", Parent: f.parentNode(t), Changes: []Change{blobChange("folder/z.txt", "nested", 0o644)},
+	})
+	plan, err := f.seat.PlanSwitch(t.Context(), f.requestTo("op:folder", VersionRef{LineID: other.Line, NodeID: other.ID}))
+	requireOK(t, err)
+	if len(plan.Rows) != 3 || plan.Rows[0].Path != "folder" || plan.Rows[0].DesiredF.Mode != 0o755 {
+		t.Fatalf("fixture: the nested plan is %v", plan.Rows)
+	}
+	outcome, applyErr := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan))
+	info, statErr := os.Lstat(filepath.Join(f.root, "folder"))
+	if applyErr != nil || !outcome.Prepared || len(outcome.Writes) != 3 || statErr != nil {
+		t.Fatalf("the nested restore got err=%v prepared=%t writes=%d folder stat err=%v", applyErr, outcome.Prepared, len(outcome.Writes), statErr)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("the created parent holds mode %o, want 755", info.Mode().Perm())
+	}
+	if got := f.siteContent(t, "folder/z.txt"); got != "nested" {
+		t.Fatalf("the nested file holds %q, want nested", got)
+	}
+	if got := f.siteContent(t, "a.txt"); got != "one" {
+		t.Fatalf("the first file holds %q, want one", got)
+	}
+}
+
+// TestSwitchPreparedResultIsSourceWithSelectedPathsReplaced checks that the
+// restore_prepared record describes the private result of the restore: for
+// a single-file switch it is P with only a.txt replaced (parent P, origin
+// naming the donor and a.txt), never the whole donor tree; for a whole
+// switch it is the target's tree with parent P and the donor's paths.
+func TestSwitchPreparedResultIsSourceWithSelectedPathsReplaced(t *testing.T) {
+	for _, shape := range []string{"singleFile", "whole"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := newManagedSwitchFixture(t, "clean")
+			writeFile(t, f.root, "notes.txt", "source-only")
+			req := f.requestTo("op:switch", f.target)
+			if shape == "singleFile" {
+				req.Selection = Selection{
+					Action: switchActionSingleFile, Route: switchRouteAppendSource, TargetV: f.target, Path: "a.txt",
+				}
+			}
+			plan, err := f.seat.PlanSwitch(ctx, req)
+			requireOK(t, err)
+			if plan.Reused {
+				t.Fatal("fixture: the source did not save a new node")
+			}
+			outcome, applyErr := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+			requireOK(t, applyErr)
+			if !outcome.Prepared {
+				t.Fatal("the switch prepared nothing")
+			}
+			var ask RestorePreparedAsk
+			requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
+				return decodeCanonicalShape(idx.receipts[receiptKey{"op:switch:prepare", "restore_prepared"}].ask, &ask)
+			}))
+			img := ask.ResultI
+			if img == nil {
+				t.Fatal("the prepared result image is nil")
+			}
+			// Read the candidate tree back and compare its manifest with P.
+			root, err := parseHash(img.Tree)
+			requireOK(t, err)
+			var got []string
+			requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
+				read := f.store.treeReader(nil)
+				return read.walk(root, func(p string, e Entry) error {
+					got = append(got, p)
+					return nil
+				})
+			}))
+			slices.Sort(got)
+			if shape == "singleFile" {
+				if img.Kind != "new" || img.Parent != plan.Source || img.Origin == nil || img.Origin.NodeID != plan.Target.NodeID {
+					t.Fatalf("the single-file prepared result is %+v, want kind=new parent=P(%v) origin=%v", img, plan.Source, plan.Target.NodeID)
+				}
+				if !slices.Equal(img.Origin.Paths, []string{"a.txt"}) {
+					t.Fatalf("the single-file origin is %v, want [a.txt]", img.Origin.Paths)
+				}
+				if !slices.Equal(got, []string{"a.txt", "notes.txt"}) {
+					t.Fatalf("the single-file candidate tree holds %v, want [a.txt notes.txt]", got)
+				}
+				// Verify preserved sibling notes.txt holds P's bytes and a.txt holds S's bytes.
+				var gotA, gotNotes []byte
+				requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
+					read := f.store.treeReader(nil)
+					ea, ok, err := read.lookup(root, "a.txt")
+					if err != nil || !ok {
+						return fmt.Errorf("a.txt missing from candidate: %v", err)
+					}
+					gotA, err = w_captureBlobForTest(f, ea.Hash.String())
+					if err != nil {
+						return err
+					}
+					en, ok, err := read.lookup(root, "notes.txt")
+					if err != nil || !ok {
+						return fmt.Errorf("notes.txt missing from candidate: %v", err)
+					}
+					gotNotes, err = w_captureBlobForTest(f, en.Hash.String())
+					return err
+				}))
+				if string(gotA) != "one" || string(gotNotes) != "source-only" {
+					t.Fatalf("candidate holds a=%q notes=%q, want one / source-only", gotA, gotNotes)
+				}
+				return
+			}
+			if img.Kind != "existing" || img.NodeID != plan.Target.NodeID {
+				t.Fatalf("the whole prepared result is %+v, want existing target %v", img, plan.Target.NodeID)
+			}
+			if !slices.Equal(got, []string{"a.txt"}) {
+				t.Fatalf("the whole result tree holds %v, want [a.txt]", got)
+			}
+		})
+	}
+}
+
+// w_captureBlobForTest reads a published object back through the workspace.
+func w_captureBlobForTest(f *switchFixture, name string) ([]byte, error) {
+	return f.workspace.captureBlob(name)
+}
+
+// TestSwitchApplyRefusesActionThatDoesNotFitTheWitnessedPreimage checks
+// that a row may not create over a path the plan expects present or
+// replace a path it expects absent, even with a refreshed approval.
+func TestSwitchApplyRefusesActionThatDoesNotFitTheWitnessedPreimage(t *testing.T) {
+	f, _, _ := newManagedSwitchFixture(t, "clean")
+	plan := donorSwitch(t, f, "op:action", []Change{
+		blobChange("a.txt", "one", 0o644), blobChange("z.txt", "included-in-other", 0o644),
+	})
+	if len(plan.Rows) != 2 || plan.Rows[1].Path != "z.txt" || plan.Rows[1].AllowedActions[0] != writeActionCreate {
+		t.Fatalf("fixture: the plan is %v", plan.Rows)
+	}
+	plan.Rows[1].AllowedActions = []string{writeActionReplace}
+	outcome, applyErr := f.seat.ApplySwitch(t.Context(), f.resealPlan(t, plan))
+	_, zErr := os.Lstat(filepath.Join(f.root, "z.txt"))
+	if !errors.Is(applyErr, ErrInvalid) || outcome.Prepared || !errors.Is(zErr, os.ErrNotExist) || f.siteContent(t, "a.txt") != "three" {
+		t.Fatalf("the replace-over-absent row applied: err=%v prepared=%t zErr=%v a=%q", applyErr, outcome.Prepared, zErr, f.siteContent(t, "a.txt"))
+	}
+}
+
+// TestSwitchRetryWithChangedSelectionRefusesMismatch checks that retrying
+// PlanSwitch under the same operation ID with an identical request returns
+// the planned switch, while changing the selection returns
+// ErrOperationMismatch.
+func TestSwitchRetryWithChangedSelectionRefusesMismatch(t *testing.T) {
+	ctx := t.Context()
+	f, _, _ := newManagedSwitchFixture(t, "clean")
+	firstReq := f.requestTo("op:retry-switch", f.target)
+	first, err := f.seat.PlanSwitch(ctx, firstReq)
+	requireOK(t, err)
+
+	// Identical retry returns the same plan.
+	again, err := f.seat.PlanSwitch(ctx, firstReq)
+	requireOK(t, err)
+	if again.Source != first.Source || again.Seal.Digest != first.Seal.Digest {
+		t.Fatalf("identical retry returned source=%v seal=%s, want %v / %s",
+			again.Source, again.Seal.Digest, first.Source, first.Seal.Digest)
+	}
+
+	// Retry under the same operation ID with a different selection refuses.
+	changed := firstReq
+	changed.Selection.Route = switchRouteNewLine
+	changed.Selection.NewLineName = "different"
+	if _, err := f.seat.PlanSwitch(ctx, changed); !errors.Is(err, ErrOperationMismatch) {
+		t.Fatalf("retry with changed selection returned %v, want ErrOperationMismatch", err)
 	}
 }
 
