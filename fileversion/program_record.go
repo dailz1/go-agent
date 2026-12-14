@@ -166,7 +166,7 @@ func (idx *index) planProgramAttach(r record, ask *ProgramAttachAsk, _ *ProgramA
 			SavedThrough:         savedThrough,
 			Outstanding:          map[uint64]bool{},
 			Abandoned:            map[uint64]bool{},
-			ResidentLoaded:       true,
+			ResidentLoaded:       ask.State != programStateUnloaded,
 		}
 		if ask.State == programStateUnpaired {
 			program.Outstanding[1] = true

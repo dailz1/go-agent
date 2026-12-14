@@ -208,6 +208,7 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 		},
 	}
 	return refs, func() {
+		copyState.Visibility = copyVisibilityOnline
 		copyState.Registration = ask.FinalR
 		copyState.Line = out.Line
 		copyState.Node = ask.PinnedNode
