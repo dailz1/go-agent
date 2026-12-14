@@ -380,7 +380,93 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 	if err := checkSwitchWriters(idx, req); err != nil {
 		return err
 	}
+	if err := checkSwitchConflict(idx, req); err != nil {
+		return err
+	}
 	return checkSwitchSelection(idx, req)
+}
+
+// checkSwitchConflict checks the conflict a switch answers.
+//
+// A request that names a conflict must name a recorded conflict of its own
+// duty, and the conflict must carry the decision of the seat holder that
+// chose the target of the selection. A conflict without a decision
+// authorizes nothing, and a decision of another holder authorizes nothing.
+func checkSwitchConflict(idx *index, req SwitchRequest) error {
+	if req.ConflictRef == nil {
+		return nil
+	}
+	ref, err := idx.resolveRef(*req.ConflictRef)
+	if err != nil {
+		return fmt.Errorf("fileversion: the conflict %q does not resolve: %w", req.ConflictRef.Op, err)
+	}
+	if ref.Kind != "head_conflict" {
+		return fmt.Errorf("fileversion: the conflict reference is a %s record: %w", ref.Kind, ErrInvalid)
+	}
+	found, ok := idx.receipts[receiptKey{ref.Op, ref.Step}]
+	if !ok {
+		return fmt.Errorf("fileversion: the conflict %q is not in the log: %w", ref.Op, ErrNotFound)
+	}
+	var conflict HeadConflictAsk
+	if err := decodeCanonicalShape(found.ask, &conflict); err != nil {
+		return err
+	}
+	state, ok := idx.ext.conflicts[conflict.ConflictID]
+	if !ok {
+		return fmt.Errorf("fileversion: the conflict %q is not recorded: %w", conflict.ConflictID, ErrNotFound)
+	}
+	if state.Obligation != req.Obligation {
+		return fmt.Errorf("fileversion: the conflict %q belongs to the duty %q, not %q: %w",
+			conflict.ConflictID, state.Obligation, req.Obligation, ErrInvalid)
+	}
+	if state.Decision == "" {
+		return fmt.Errorf("fileversion: the conflict %q has no decision: %w", conflict.ConflictID, ErrPendingWork)
+	}
+	decision, ok := findConflictDecision(idx, conflict.ConflictID, state.Decision)
+	if !ok {
+		return fmt.Errorf("fileversion: the decision %q of the conflict is not in the log: %w",
+			state.Decision, ErrNotFound)
+	}
+	if decision.Extension.Holder.HolderID != req.Owner.HolderID {
+		return fmt.Errorf("fileversion: the decision %q comes from another holder: %w",
+			state.Decision, ErrInvalid)
+	}
+	if decision.Obligation != req.Obligation {
+		return fmt.Errorf("fileversion: the decision %q belongs to the duty %q, not %q: %w",
+			state.Decision, decision.Obligation, req.Obligation, ErrInvalid)
+	}
+	switch decision.Choice {
+	case "adoptObserved", "returnOriginal":
+	default:
+		return fmt.Errorf("fileversion: the decision %q chose %q, which no switch answers: %w",
+			state.Decision, decision.Choice, ErrInvalid)
+	}
+	if decision.TargetV.NodeID != req.Selection.TargetV.NodeID {
+		return fmt.Errorf("fileversion: the decision %q chose the node %v, the switch names %v: %w",
+			state.Decision, decision.TargetV.NodeID, req.Selection.TargetV.NodeID,
+			ErrBindingConfirmationRequired)
+	}
+	return nil
+}
+
+// findConflictDecision returns the decision a conflict carries.
+//
+// The projection keeps the decision ID of the conflict and not its record,
+// so the log is scanned for the decision that carries it.
+func findConflictDecision(idx *index, conflictID, decisionID string) (ConflictDecisionAsk, bool) {
+	for _, stored := range idx.receipts {
+		if stored.kind != "conflict_decision" {
+			continue
+		}
+		var ask ConflictDecisionAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			continue
+		}
+		if ask.ConflictID == conflictID && ask.DecisionID == decisionID {
+			return ask, true
+		}
+	}
+	return ConflictDecisionAsk{}, false
 }
 
 // checkSwitchIdle refuses a switch while another duty of the copy is open.
@@ -534,7 +620,7 @@ func (w *Workspace) saveSwitchSource(ctx context.Context, req SwitchRequest, sco
 	}
 	handEdits := switchHandEdits(scan)
 	route := switchSaveSourceHead
-	if req.Selection.Route == switchRouteHistory {
+	if req.ConflictRef != nil || req.Selection.Route == switchRouteHistory {
 		route = switchSaveHeld
 	}
 	source, tree, err := w.commitSwitchSource(ctx, req, scan, route)
@@ -636,19 +722,20 @@ func (w *Workspace) switchSourceChanges(scan ScanResult) ([]Change, error) {
 // The source head route advances the source line to the saved node: the
 // save is an ordinary save of the source. The held route commits the
 // node on a private line, so the shared head of the source stays where it
-// was.
+// was. A held route moves no shared head, so it compares none.
 func (w *Workspace) commitSwitchNode(ctx context.Context, req SwitchRequest, changes []Change, route string) (NodeID, error) {
-	head, err := w.LineHead(ctx, req.Base.LineID)
-	if err != nil {
-		return 0, err
-	}
-	if head != req.Base.NodeID {
-		return 0, fmt.Errorf("fileversion: the head %v of the line %v moved to %v: %w",
-			req.Base.NodeID, req.Base.LineID, head, ErrLineAdvanced)
-	}
 	request := NodeRequest{Line: req.Base.LineID, Parent: req.Base.NodeID, Changes: changes}
 	if route == switchSaveHeld {
 		request = NodeRequest{NewLine: switchPrivateLineName(req.Operation), Parent: req.Base.NodeID, Changes: changes}
+	} else {
+		head, err := w.LineHead(ctx, req.Base.LineID)
+		if err != nil {
+			return 0, err
+		}
+		if head != req.Base.NodeID {
+			return 0, fmt.Errorf("fileversion: the head %v of the line %v moved to %v: %w",
+				req.Base.NodeID, req.Base.LineID, head, ErrLineAdvanced)
+		}
 	}
 	result, err := w.store.CommitNode(ctx, string(req.Operation)+":source", request)
 	if err != nil {

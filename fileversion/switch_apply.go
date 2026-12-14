@@ -242,10 +242,11 @@ func (w *Workspace) switchPreview(ctx context.Context, seat *Seat, plan SwitchPl
 // checkSwitchApproval checks that the approval names the exact plan and
 // the exact source.
 //
-// The consent names the saved source, the target, the scope, the
-// selection and the seal of the rows. The grant names the seal of the
-// plan. A plan that changed after the approval does not match it, and a
-// plan whose source is not the saved source is not the plan at all.
+// The seal of the rows is recomputed from the rows themselves, so an
+// approval names the plan and not the caller's word for it. The consent
+// names the saved source, the target, the scope, the selection and the
+// seal; the grant names the seal. A plan whose rows changed after the
+// approval does not match it.
 func checkSwitchApproval(req SwitchApplyRequest) error {
 	consent := req.Consent
 	if consent.Principal == "" {
@@ -275,13 +276,21 @@ func checkSwitchApproval(req SwitchApplyRequest) error {
 		return fmt.Errorf("fileversion: the consent names the selection %q, the plan names %q: %w",
 			consent.SelectionDigest, digest, ErrApprovalStale)
 	}
-	if consent.SealDigest != req.Plan.Seal.Digest {
-		return fmt.Errorf("fileversion: the consent names the plan %q, the plan seals %q: %w",
-			consent.SealDigest, req.Plan.Seal.Digest, ErrApprovalStale)
+	seal, err := SealPlanRows(string(switchPlanOp(req.Plan.Operation)), req.Plan.Rows)
+	if err != nil {
+		return fmt.Errorf("fileversion: the rows of the switch cannot be sealed: %w", err)
 	}
-	if req.Grant.PlanOrScopeDigest != req.Plan.Seal.Digest {
-		return fmt.Errorf("fileversion: the grant names the plan %q, the plan seals %q: %w",
-			req.Grant.PlanOrScopeDigest, req.Plan.Seal.Digest, ErrApprovalStale)
+	if seal.Digest != req.Plan.Seal.Digest {
+		return fmt.Errorf("fileversion: the plan seals %q, its rows seal %q: %w",
+			req.Plan.Seal.Digest, seal.Digest, ErrApprovalStale)
+	}
+	if consent.SealDigest != seal.Digest {
+		return fmt.Errorf("fileversion: the consent names the plan %q, the rows seal %q: %w",
+			consent.SealDigest, seal.Digest, ErrApprovalStale)
+	}
+	if req.Grant.PlanOrScopeDigest != seal.Digest {
+		return fmt.Errorf("fileversion: the grant names the plan %q, the rows seal %q: %w",
+			req.Grant.PlanOrScopeDigest, seal.Digest, ErrApprovalStale)
 	}
 	return nil
 }

@@ -269,6 +269,134 @@ func TestSwitchPlanSavesSourceAndRestoresTarget(t *testing.T) {
 	}
 }
 
+// TestSwitchApprovalBindsThePlanRows checks that the approval binds the
+// rows of the plan. A plan whose rows differ from the approved seal is
+// refused before the first write, and the file the approval never saw
+// stays where it is.
+func TestSwitchApprovalBindsThePlanRows(t *testing.T) {
+	f := newSwitchFixture(t)
+	plan, err := f.seat.PlanSwitch(t.Context(), f.request("op:switch"))
+	requireOK(t, err)
+
+	// The plan carries one row the approval never saw.
+	absent := FileState{Type: fileTypeAbsent}
+	evil := PlanRow{
+		Path:           "evil.txt",
+		AllowedActions: []string{writeActionCreate},
+		ExpectedF:      absent,
+		DesiredF:       plan.Rows[0].DesiredF,
+		ReadID:         readIDOf(UpdateRequest{Path: "evil.txt", Copy: f.state}, absent),
+	}
+	tampered := plan
+	tampered.Rows = append(append([]PlanRow{}, plan.Rows...), evil)
+
+	// The seal of the plan still names the approved rows: the rows and the
+	// seal do not agree, so the approval does not bind them.
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(tampered)); !errors.Is(err, ErrApprovalStale) {
+		t.Fatalf("the switch applied a plan the approval never saw: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "evil.txt")); err == nil {
+		t.Fatal("the refused switch wrote the file the approval never saw")
+	}
+
+	// A plan whose own seal was recomputed from the tampered rows is
+	// refused as well: the consent and the grant name the approved rows.
+	resealed := tampered
+	seal, err := SealPlanRows(string(switchPlanOp(plan.Operation)), tampered.Rows)
+	requireOK(t, err)
+	resealed.Seal = seal
+	request := f.applyRequest(plan)
+	request.Plan = resealed
+	if _, err := f.seat.ApplySwitch(t.Context(), request); !errors.Is(err, ErrApprovalStale) {
+		t.Fatalf("the switch applied a plan the consent never named: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "evil.txt")); err == nil {
+		t.Fatal("the refused switch wrote the file the approval never saw")
+	}
+
+	// The approved plan still applies.
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); err != nil {
+		t.Fatalf("the approved switch failed: %v", err)
+	}
+	if got := f.siteContent(t, "a.txt"); got != "one" {
+		t.Fatalf("the managed tree holds %q, want %q", got, "one")
+	}
+}
+
+// TestSwitchConflictMustBeAuthorizedAndTakesTheHeldRoute checks the
+// conflict a switch answers. A conflict that does not resolve authorizes
+// nothing, and a recorded conflict with the decision of the seat holder
+// keeps the saved source on a private line: the shared head does not move.
+func TestSwitchConflictMustBeAuthorizedAndTakesTheHeldRoute(t *testing.T) {
+	f := newSwitchFixture(t)
+	// The managed tree changed, so the save of the source has something to
+	// commit and the route of the save matters.
+	requireOK(t, os.WriteFile(filepath.Join(f.root, "a.txt"), []byte("three"), 0o644))
+
+	// A conflict that does not resolve authorizes nothing.
+	bogus := f.request("op:switch-bogus")
+	bogus.ConflictRef = &RecordRef{Op: "op:no-such-conflict", Step: "head_conflict", Seq: 7}
+	if _, err := f.seat.PlanSwitch(t.Context(), bogus); err == nil {
+		t.Fatal("the switch planned a conflict that does not exist")
+	}
+	head, err := f.workspace.LineHead(t.Context(), f.line)
+	requireOK(t, err)
+	if head != f.base.NodeID {
+		t.Fatalf("the refused switch moved the head to %v, want %v", head, f.base.NodeID)
+	}
+
+	// A recorded conflict with the decision of the seat holder authorizes
+	// the switch against the head it chose.
+	conflict := f.recordConflict(t)
+	authorized := f.requestTo("op:switch", f.base)
+	authorized.Selection.Route = switchRouteHead
+	authorized.ConflictRef = &conflict
+	plan, err := f.seat.PlanSwitch(t.Context(), authorized)
+	requireOK(t, err)
+	if plan.Route != switchSaveHeld {
+		t.Fatalf("the plan took the route %q, want %q", plan.Route, switchSaveHeld)
+	}
+	head, err = f.workspace.LineHead(t.Context(), f.line)
+	requireOK(t, err)
+	if head != f.base.NodeID {
+		t.Fatalf("the switch moved the shared head to %v, want %v", head, f.base.NodeID)
+	}
+}
+
+// recordConflict records a head conflict and the decision of the seat
+// holder, and returns the reference of the conflict.
+//
+// The decision chooses the node the switch names, so the conflict
+// authorizes that switch.
+func (f *switchFixture) recordConflict(t *testing.T) RecordRef {
+	t.Helper()
+	appendRecord(t, f.store, "op:switch-run", &RunEstablishedAsk{
+		Project: operationProject, Obligation: f.obligation,
+		StartRef:    holderRef(t, f.store, "op:switch-duty", "boundary_open"),
+		Witness:     "directRequest",
+		KernelRunID: "run-1",
+	}, &RunEstablishedOut{AtUTCns: 40})
+	observed := f.parentNode(t)
+	appendRecord(t, f.store, "op:switch-conflict", &HeadConflictAsk{
+		Project: operationProject, Obligation: f.obligation, ConflictID: "conflict-1",
+		Copy: f.state, OriginalV: f.base, ObservedHead: observed, ScanOp: "op:switch-scan",
+		RetainedImage: &NodeImage{Kind: "existing", NodeID: observed, Tree: f.tree},
+		Observation: &Observation{
+			BaseTree: f.tree, ResultTree: f.tree, ClassificationTree: f.tree,
+			Window: ScanWindow{Attempt: 1, StartUTCns: 41, EndUTCns: 42, ElapsedNS: 1},
+		},
+	}, &HeadConflictOut{AtUTCns: 42})
+	appendRecord(t, f.store, "op:switch-decision", &ConflictDecisionAsk{
+		Project: operationProject, Obligation: f.obligation, ConflictID: "conflict-1",
+		DecisionID: "decision-1", Copy: f.state, Choice: "returnOriginal",
+		TargetV: f.base, ObservedHead: observed,
+		Extension: ConflictDecisionExt{
+			Holder: f.owner, SelectionDigest: "digest-1",
+		},
+	}, &ConflictDecisionOut{AtUTCns: 43})
+	return holderRef(t, f.store, "op:switch-conflict", "head_conflict")
+}
+
 // TestRestoreRequiresDurableFullSource checks that the restore needs a
 // source that was saved durably. A plan without a source, a plan whose
 // source save never committed and a scan that never settled all refuse
