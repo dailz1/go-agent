@@ -184,22 +184,65 @@ func switchKindCases() []kindCase {
 			}, &RedirectConfirmedOut{AtUTCns: 58})
 		}},
 		{kind: "outbox_pause", op: "op:outbox-pause", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			// The pause names the head of the queue of the copy: the bind that
+			// queued the notice is appended here, at the generation the copy
+			// is at, and the pause follows it.
+			ref, notice := catalogNotice(t, f)
 			return wrap(&OutboxPauseAsk{
-				Project: operationProject, NotificationID: "note-1",
-				BindRef: holderRef(t, f.store, "op:bind", "bind"),
-				Thread:  f.thread(), CopyID: f.copyID, Generation: 1, AttemptNo: 1,
-				Reason: "offline", Error: ErrDetail{Code: "offline", Phase: "notify"},
+				Project: operationProject, NotificationID: notice.NotificationID,
+				BindRef: ref, Thread: notice.Thread, CopyID: notice.CopyID, Generation: notice.Generation,
+				AttemptNo: 1, Reason: PauseConfirmationFailed,
+				Error: ErrDetail{Code: PauseConfirmationFailed, Phase: "notify"},
 			}, &OutboxPauseOut{AtUTCns: 59})
 		}},
 		{kind: "outbox_ack", op: "op:outbox-ack", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			ref, notice := catalogNotice(t, f)
 			return wrap(&OutboxAckAsk{
-				Project: operationProject, NotificationID: "note-1",
-				BindRef: holderRef(t, f.store, "op:bind", "bind"),
-				Thread:  f.thread(), CopyID: f.copyID, Generation: 1, QueuedID: "queue-1",
+				Project: operationProject, NotificationID: notice.NotificationID,
+				BindRef: ref, Thread: notice.Thread, CopyID: notice.CopyID, Generation: notice.Generation,
+				QueuedID: "queue-1",
 				SessionRef: SessionRef{
-					Thread: f.thread(), Seq: 1, RecordID: "rec-1", Kind: "tool_call", Schema: 1, PayloadSHA256: "payload-1",
+					Thread: notice.Thread, Seq: 1, RecordID: "queue-1", Kind: "input_queued", Schema: 2, PayloadSHA256: "payload-1",
 				},
 			}, &OutboxAckOut{AtUTCns: 60})
 		}},
 	}
+}
+
+// catalogNotice appends the bind that queues the notice the outbox cases
+// of the catalog deliver, and returns the reference of the bind with the
+// notice. The bind adopts the generation the copy is at, because the
+// catalog binds the copy more than once; the notice names the generation
+// it finds. The second case finds the bind the first one appended.
+func catalogNotice(t *testing.T, f *operationFixture) (RecordRef, OutboxItem) {
+	t.Helper()
+	const op = "op:bind-notice"
+	if _, ok := f.store.idx.ext.records[recordKey(op, "bind")]; ok {
+		var ask BindAsk
+		requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+			return decodeCanonicalShape(idx.receipts[receiptKey{op, "bind"}].ask, &ask)
+		}))
+		return holderRef(t, f.store, op, "bind"), *ask.Effect.Outbox
+	}
+	shown, _, expectation := switchCatalogState(t, f)
+	generation := f.currentCopy(t).Generation
+	id := string(ChildOperationID(OperationID(op), "ui-notice", 0))
+	notice := OutboxItem{
+		NotificationID: id, OperationID: op, Thread: f.thread(), CopyID: f.copyID, Generation: generation,
+		OldLine: shown.LineID, NewLine: shown.LineID, TargetNode: shown.NodeID,
+		TemplateVersion: switchNoticeTemplate, IdempotencyKey: switchNoticeKey(operationProject, f.thread(), id),
+	}
+	text, err := renderSwitchNotice(operationProject, 1, &notice)
+	requireOK(t, err)
+	notice.ExactText = text
+	appendRecord(t, f.store, op, &BindAsk{
+		Project: operationProject,
+		Effect: BindEffect{
+			Reason: BindCauseAdopt, CopyID: f.copyID,
+			NewR:          Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
+			NewGeneration: generation, NewV: shown, Thread: f.thread(), ExpectedAfter: expectation,
+			Outbox: &notice,
+		},
+	}, &BindOut{AtUTCns: 58, Generation: generation})
+	return holderRef(t, f.store, op, "bind"), notice
 }
