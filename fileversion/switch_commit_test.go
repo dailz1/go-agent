@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // appliedSwitch plans and applies one switch of the fixture and returns the
@@ -30,13 +31,23 @@ func appliedSwitch(t *testing.T, f *switchFixture, op OperationID, route string,
 	apply := f.applyRequest(plan)
 	apply.Consent.Principal = principal
 	if principal == "model" {
+		// The consent of a model switch names the direct request its
+		// grant and its call answer; the commit binds exactly that tuple.
 		grant := apply.Grant
+		grant.Request = *modelGuard(plan)
 		apply.Consent.ModelGrant = &grant
-		apply.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "switch", ToolName: "switch"}
+		apply.Consent.Call = &ToolCall{
+			CallID: "call-1", RegistrationID: "switch", ToolName: "switch", Request: grant.Request,
+		}
 	}
 	outcome, err := f.seat.ApplySwitch(t.Context(), apply)
 	requireOK(t, err)
 	return plan, outcome, apply
+}
+
+// modelGuard is the direct request the model consent of the fixture names.
+func modelGuard(plan SwitchPlan) *RequestAttempt {
+	return &RequestAttempt{HostRunNo: 1, Thread: plan.Thread, Round: 3, Attempt: 2}
 }
 
 // commitRequest builds the request that commits an applied switch under a
@@ -331,7 +342,7 @@ func TestSharedSwitchServiceGuardAndHistoricalOutbox(t *testing.T) {
 			t.Fatalf("the model switch without a direct request returned %v, want ErrInvalid", err)
 		}
 		requireNoCommit(t, f)
-		guard := &RequestAttempt{HostRunNo: 1, Thread: plan.Thread, Round: 3, Attempt: 2}
+		guard := modelGuard(plan)
 		request.Guard = guard
 		result, err := f.seat.CommitSwitch(ctx, request)
 		requireOK(t, err)
@@ -405,7 +416,7 @@ func TestModelSwitchWritesNoOutbox(t *testing.T) {
 	f := newSwitchFixture(t)
 	plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, f.target, "model")
 	request := commitRequest(f, plan, outcome, apply)
-	request.Guard = &RequestAttempt{HostRunNo: 1, Thread: plan.Thread, Round: 0, Attempt: 1}
+	request.Guard = modelGuard(plan)
 	result, err := f.seat.CommitSwitch(ctx, request)
 	requireOK(t, err)
 	if result.Notice != nil {
@@ -462,7 +473,7 @@ func TestSwitchBumpsGenerationOnceEvenWithZeroWrites(t *testing.T) {
 		back := commitNode(t, f.store, "op:back", NodeRequest{
 			Line: first.Line, Parent: first.ID, Changes: []Change{blobChange("a.txt", "two", 0o644)},
 		})
-		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, VersionRef{LineID: back.Line, NodeID: back.ID}, "ui")
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHead, VersionRef{LineID: back.Line, NodeID: back.ID}, "ui")
 		if len(outcome.Writes) != 0 {
 			t.Fatalf("fixture: the restore wrote %d files, want none", len(outcome.Writes))
 		}
@@ -655,7 +666,9 @@ func TestSwitchCommitAppliesBindingGenerationAndLoadProofTogether(t *testing.T) 
 		NewLine: "with-c", Parent: f.node,
 		Changes: []Change{blobChange("c.txt", "fresh", 0o644)},
 	})
-	plan, err := f.seat.PlanSwitch(ctx, f.requestTo("op:switch", VersionRef{LineID: target.Line, NodeID: target.ID}))
+	targetRequest := f.requestTo("op:switch", VersionRef{LineID: target.Line, NodeID: target.ID})
+	targetRequest.Selection.Route = switchRouteHead
+	plan, err := f.seat.PlanSwitch(ctx, targetRequest)
 	requireOK(t, err)
 	adapter := &loadFakeProgram{program: program}
 	load := ManagedLoadRequest{
@@ -1053,4 +1066,545 @@ func TestSwitchCommitAtomic(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The tests below are the inputs of the layer-2 gate (report
+// layer2-gate-review-st_01a2752c.md), written as named tests: each was red
+// on f11ada0 and is green after the fix round.
+
+// captureRequestOver builds the Pre of a capture of a.txt over the binding
+// the fixture's copy shows after a switch.
+func captureRequestOver(f *switchFixture, plan SwitchPlan, generation uint64, base VersionRef) CaptureRequest {
+	state := CopyState{CopyID: "copy-1", RegistrationID: f.state.RegistrationID, Generation: generation}
+	rows := []PlanRow{{
+		Path: "a.txt", AllowedActions: []string{"replace"},
+		ExpectedF:   FileState{Type: fileTypeRegular, Blob: blobPtr(contentHash([]byte("one")).String()), Size: 3, Mode: 0o644},
+		MaxNewBytes: 1 << 20,
+	}}
+	seal := PlanSeal{PlanID: "plan-1", PartCount: 1, RowCount: 1, Digest: planPartDigest(rows)}
+	call := ToolCall{
+		Request:         RequestAttempt{HostRunNo: 1, Thread: plan.Thread, Round: 1, Attempt: 1},
+		DispatchOrdinal: 1, CallID: "call-1", RegistrationID: "reg-1",
+		ToolName: "edit", ArgsByteLength: 3, ArgsSHA256: "args-1",
+	}
+	grant := Grant{
+		GrantID: "grant-1", Request: call.Request, RegistrationID: "reg-1",
+		ArgsByteLength: 3, ArgsSHA256: "args-1", SourceC: state, SourceV: base,
+		PlanOrScopeDigest: seal.Digest, ExpiryUTCns: time.Now().Add(time.Hour).UnixNano(),
+	}
+	return CaptureRequest{
+		Seat: f.seat, Operation: "op:edit", Obligation: f.obligation, Copy: state, Call: call, Grant: grant,
+		Base: base, Targets: []string{"a.txt"}, Rows: rows, Plan: seal,
+		Limits: CaptureLimits{MaxPaths: 8, MaxWrites: 8, MaxFileBytes: 1 << 20},
+		Stop: StopEvidence{
+			Method: "cgroup", IssuerID: "host", InstanceID: "inst-1", ExecutionDomain: "domain-1",
+			ArmID: "arm-1", OperationID: "op:edit", Copy: state,
+		},
+		Window:    ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1},
+		HostRunNo: 1, Description: "edit", DescriptionBy: "model",
+	}
+}
+
+// TestCommitProofsEveryWriteFromTheLog checks that the writes of a switch
+// are proved from the log and not from the caller's claims: the rows the
+// caller hands over are the sealed rows of the preparation, the receipts
+// are the receipts of the materialization, one per row that changes the
+// site, and the frame digests exactly those receipts.
+//
+// Gate inputs: Gate41/missing (rows rewritten to ExpectedF = DesiredF under
+// the kept seal, no receipts claimed) and Gate41/dup (the first receipt
+// claimed twice).
+func TestCommitProofsEveryWriteFromTheLog(t *testing.T) {
+	ctx := t.Context()
+	newTwoPathSwitch := func(t *testing.T) *switchFixture {
+		f := newSwitchFixture(t)
+		// The site gains a file the target does not hold: the restore
+		// replaces a.txt and removes c.txt.
+		writeFile(t, f.root, "c.txt", "extra")
+		return f
+	}
+	applyTwo := func(t *testing.T, f *switchFixture) (SwitchPlan, SwitchApplyOutcome, SwitchApplyRequest) {
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, f.target, "ui")
+		if len(outcome.Writes) != 2 {
+			t.Fatalf("fixture: the restore holds %d receipts, want 2", len(outcome.Writes))
+		}
+		return plan, outcome, apply
+	}
+
+	t.Run("rows rewritten under the kept seal are not the sealed rows", func(t *testing.T) {
+		f := newTwoPathSwitch(t)
+		plan, outcome, apply := applyTwo(t, f)
+		request := commitRequest(f, plan, outcome, apply)
+		for i := range request.Plan.Rows {
+			if request.Plan.Rows[i].DesiredF != nil {
+				request.Plan.Rows[i].ExpectedF = *request.Plan.Rows[i].DesiredF
+			}
+			if request.Apply.Rows[i].DesiredF != nil {
+				request.Apply.Rows[i].ExpectedF = *request.Apply.Rows[i].DesiredF
+			}
+		}
+		request.Writes = nil
+		if _, err := f.seat.CommitSwitch(ctx, request); !errors.Is(err, ErrApprovalStale) {
+			t.Fatalf("the commit of rewritten rows returned %v, want ErrApprovalStale", err)
+		}
+		requireNoCommit(t, f)
+		if got := f.siteContent(t, "a.txt"); got != "one" {
+			t.Fatalf("the refused commit changed the site to %q", got)
+		}
+	})
+
+	t.Run("a receipt claimed twice proves nothing", func(t *testing.T) {
+		f := newTwoPathSwitch(t)
+		plan, outcome, apply := applyTwo(t, f)
+		request := commitRequest(f, plan, outcome, apply)
+		request.Writes = []WriteReceipt{outcome.Writes[0], outcome.Writes[0]}
+		if _, err := f.seat.CommitSwitch(ctx, request); !errors.Is(err, ErrSaveUnconfirmed) {
+			t.Fatalf("the commit of a duplicated receipt returned %v, want ErrSaveUnconfirmed", err)
+		}
+		requireNoCommit(t, f)
+	})
+
+	t.Run("a receipt of a row that changes nothing is refused", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, f.target, "ui")
+		if len(outcome.Writes) != 1 {
+			t.Fatalf("fixture: the restore holds %d receipts, want 1", len(outcome.Writes))
+		}
+		// A second write under the preparation's operation, for the row
+		// after the changing one: the log then holds a receipt where the
+		// sealed plan changes nothing.
+		read, err := f.workspace.ReadForUpdate(ctx, f.seat, UpdateRequest{Path: "a.txt", Copy: f.state})
+		requireOK(t, err)
+		_, err = f.workspace.Replace(ctx, f.seat, WriteRequest{
+			Operation: switchPrepareOp(plan.Operation), Ordinal: 2,
+			Row:  PlanRow{Path: "a.txt", AllowedActions: []string{writeActionReplace}},
+			Read: read.Credential, Grant: apply.Grant, Limits: f.limits, Data: []byte("one"),
+		})
+		requireOK(t, err)
+		request := commitRequest(f, plan, outcome, apply)
+		if _, err := f.seat.CommitSwitch(ctx, request); !errors.Is(err, ErrSaveUnconfirmed) {
+			t.Fatalf("the commit over a stray receipt returned %v, want ErrSaveUnconfirmed", err)
+		}
+		requireNoCommit(t, f)
+	})
+
+	t.Run("the fold refuses a frame that digests other receipts than the log holds", func(t *testing.T) {
+		f := newTwoPathSwitch(t)
+		plan, outcome, apply := applyTwo(t, f)
+		_, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply))
+		requireOK(t, err)
+		commits, _ := commitRecords(t, f)
+		original := commits["op:switch:commit"]
+		originalOut := committedOut(t, f, "op:switch:commit")
+		g := newTwoPathSwitch(t)
+		gPlan, gOutcome, _ := appliedSwitch(t, g, "op:switch", switchRouteHistory, g.target, "ui")
+		if gPlan.Seal.Digest != plan.Seal.Digest || len(gOutcome.Writes) != 2 {
+			t.Fatal("fixture: the second fixture prepared another switch")
+		}
+		tampered := original
+		retargetCommit(t, g, &tampered)
+		tampered.EndCheck.ReceiptSetDigest = switchReceiptSetDigest(gOutcome.Writes[:1])
+		if _, _, err := g.store.AppendOperation(ctx, "op:switch:commit", &tampered, &originalOut); !errors.Is(err, ErrCorruptLog) {
+			t.Fatalf("the frame digesting one of two receipts was accepted: %v", err)
+		}
+		requireNoCommit(t, g)
+	})
+}
+
+// TestCommitRefusesAFailedLoadReportAndAChangedDecision checks that the
+// load evidence is the report the lane verified and that the frame decides
+// what the preparation applied.
+//
+// Gate inputs: GateLoad (a redeemed load whose report was replaced by a
+// failed one under a recomputed content ID) and Gate41/notice (a real UI
+// frame replayed with another decision).
+func TestCommitRefusesAFailedLoadReportAndAChangedDecision(t *testing.T) {
+	ctx := t.Context()
+	t.Run("a replaced load report commits nothing", func(t *testing.T) {
+		f, plan, outcome, apply := loadProofSwitch(t)
+		evidence := *outcome.Load
+		receipt := *evidence.Receipt
+		receipt.Outcome = "failed"
+		blob, err := encodeCanonical(&receipt)
+		requireOK(t, err)
+		evidence.Blob = blob
+		evidence.Receipt = &receipt
+		evidence.Load.ReceiptOrStatusBlob = ContentID(blob)
+		request := commitRequest(f, plan, outcome, apply)
+		request.Load = &evidence
+		if _, err := f.seat.CommitSwitch(ctx, request); !errors.Is(err, ErrLoadUnconfirmed) {
+			t.Fatalf("the commit of a failed load report returned %v, want ErrLoadUnconfirmed", err)
+		}
+		requireNoCommit(t, f)
+		// The genuine report commits.
+		request.Load = outcome.Load
+		if _, err := f.seat.CommitSwitch(ctx, request); err != nil {
+			t.Fatalf("the commit of the genuine load report returned %v", err)
+		}
+	})
+
+	t.Run("a frame that names another decision than the preparation applied is refused", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, f.target, "ui")
+		_, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply))
+		requireOK(t, err)
+		commits, _ := commitRecords(t, f)
+		original := commits["op:switch:commit"]
+		originalOut := committedOut(t, f, "op:switch:commit")
+		g := newSwitchFixture(t)
+		appliedSwitch(t, g, "op:switch", switchRouteHistory, g.target, "ui")
+		tampered := original
+		retargetCommit(t, g, &tampered)
+		tampered.Bind.DecisionID = "decision-9"
+		if _, _, err := g.store.AppendOperation(ctx, "op:switch:commit", &tampered, &originalOut); !errors.Is(err, ErrCorruptLog) {
+			t.Fatalf("the frame deciding another decision was accepted: %v", err)
+		}
+		requireNoCommit(t, g)
+		// The service refuses a commit whose consent is not the applied
+		// one, decision included.
+		h := newSwitchFixture(t)
+		hPlan, hOutcome, hApply := appliedSwitch(t, h, "op:switch", switchRouteHistory, h.target, "ui")
+		other := commitRequest(h, hPlan, hOutcome, hApply)
+		other.Consent.DecisionID = "decision-9"
+		if _, err := h.seat.CommitSwitch(ctx, other); !errors.Is(err, ErrApprovalStale) {
+			t.Fatalf("the commit under another decision returned %v, want ErrApprovalStale", err)
+		}
+		requireNoCommit(t, h)
+	})
+}
+
+// loadProofSwitch plans, applies and proves the load of a switch whose copy
+// holds a resident program.
+func loadProofSwitch(t *testing.T) (*switchFixture, SwitchPlan, SwitchApplyOutcome, SwitchApplyRequest) {
+	t.Helper()
+	f := newSwitchFixture(t)
+	program := Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"}
+	appendRecord(t, f.store, "op:attach", &ProgramAttachAsk{
+		Project: operationProject, Obligation: f.obligation, Copy: f.state,
+		Program: program, State: programStateClean,
+		PairedNode: &f.base.NodeID, PairedTree: f.tree,
+	}, &ProgramAttachOut{AtUTCns: 11})
+	proof := StopProof{
+		Stop: StopEvidence{
+			Method: "cgroup", IssuerID: "host", InstanceID: "inst-1",
+			ExecutionDomain: "domain-1", ArmID: "arm-1",
+			Copy: f.state,
+		},
+		Disposition: "joined", SealID: "seal-1", LastWriteOrdinal: 1,
+	}
+	target := commitNode(t, f.store, "op:new", NodeRequest{
+		NewLine: "with-c", Parent: f.node,
+		Changes: []Change{blobChange("c.txt", "fresh", 0o644)},
+	})
+	targetRequest := f.requestTo("op:switch", VersionRef{LineID: target.Line, NodeID: target.ID})
+	targetRequest.Selection.Route = switchRouteHead
+	plan, err := f.seat.PlanSwitch(t.Context(), targetRequest)
+	requireOK(t, err)
+	load := ManagedLoadRequest{
+		Obligation: f.obligation, LoadOp: "op:load", ParentSwitchOp: "op:switch", AttemptOp: "op:attempt",
+		Owner: f.owner, Copy: f.state, SourceV: f.base, SourceHigh: 1, SourceSavedThrough: 1,
+		TargetC: f.state, TargetV: plan.Target, TargetProgram: program,
+		ExpectedTree: targetTree(t, f, target.ID), Plan: plan.Rows, Adapter: &loadFakeProgram{program: program},
+	}
+	apply := f.applyRequest(plan)
+	apply.Load = &load
+	apply.Proof = &proof
+	outcome, err := f.seat.ApplySwitch(t.Context(), apply)
+	requireOK(t, err)
+	if outcome.Load == nil {
+		t.Fatal("the application proved no load")
+	}
+	return f, plan, outcome, apply
+}
+
+// TestPreparedRestoreCommitsOnceAtTheNextGeneration checks that a prepared
+// restore is never adopted: whether or not it changes a file, it lands in
+// one switch_commit frame, grows the generation once, queues its notice and
+// releases the holders of its plan. Only an unprepared plan to the binding
+// the copy already shows is adopted.
+//
+// Gate inputs: Gate41/alias (a prepared restore with zero writes to the
+// copy's own node) and Gate41/actualRestore (a hand edit saved as P, then
+// the history route back to the copy's node, which restores one file).
+func TestPreparedRestoreCommitsOnceAtTheNextGeneration(t *testing.T) {
+	ctx := t.Context()
+	t.Run("a prepared restore with zero writes to the shown node is a frame", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHead, f.base, "ui")
+		if len(outcome.Writes) != 0 || !outcome.Prepared {
+			t.Fatalf("fixture: the restore holds %d receipts with prepared=%t, want none prepared", len(outcome.Writes), outcome.Prepared)
+		}
+		result, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply))
+		requireOK(t, err)
+		if result.Adopted || result.Generation != 2 || result.Commit.Step != "switch_commit" || result.Notice == nil {
+			t.Fatalf("the prepared restore returned %+v, want a switch_commit frame at generation 2 with a notice", result)
+		}
+		commits, binds := commitRecords(t, f)
+		if len(commits) != 1 || binds != 1 {
+			t.Fatalf("the prepared restore landed %d switch_commit records and %d bind records, want 1 and the one of the fixture", len(commits), binds)
+		}
+		if copy := copyOfLedger(t, f); copy.Generation != 2 || copy.Node != f.node {
+			t.Fatalf("the copy is at generation %d at %v, want 2 at %v", copy.Generation, copy.Node, f.node)
+		}
+	})
+
+	t.Run("a restore of the shown node after a hand edit is refused, never adopted", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		writeFile(t, f.root, "a.txt", "three")
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, f.base, "ui")
+		if len(outcome.Writes) != 1 {
+			t.Fatalf("fixture: the restore holds %d receipts, want 1", len(outcome.Writes))
+		}
+		result, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply))
+		if !errors.Is(err, ErrInvalid) || result.Adopted {
+			t.Fatalf("the history restore of the shown node returned %+v, %v; want ErrInvalid and no adoption", result, err)
+		}
+		// The shown node is the head of its line: a history checkout may
+		// not bind it, and a prepared restore is never adopted. The plan
+		// stays for a re-plan or a cancel.
+		if copy := copyOfLedger(t, f); copy.Generation != 1 || copy.Node != f.node {
+			t.Fatalf("the refused restore moved the copy to generation %d at %v", copy.Generation, copy.Node)
+		}
+		commits, _ := commitRecords(t, f)
+		if len(commits) != 0 {
+			t.Fatalf("the refused restore landed %d switch_commit records", len(commits))
+		}
+		ledger, err := f.workspace.ReadLedger(ctx)
+		requireOK(t, err)
+		var pending []string
+		for _, holder := range ledger.Pending {
+			pending = append(pending, holder.Kind)
+		}
+		if !slices.Contains(pending, "restore_prepared") || !slices.Contains(pending, "switch_request") {
+			t.Fatalf("the refused restore released its plan: pending %v", pending)
+		}
+	})
+}
+
+// TestHistoryCheckoutBindsNoHeadAndStaysReadOnly checks that the history
+// route never binds a head (a head is bound by the head route) and that the
+// node it binds stays read-only: the capture lane refuses a capture from it.
+//
+// Gate inputs: Gate41/historyHead and Gate41Extras/history (another line's
+// current head chosen explicitly as history, then a workspace capture and a
+// replace over it).
+func TestHistoryCheckoutBindsNoHeadAndStaysReadOnly(t *testing.T) {
+	ctx := t.Context()
+	t.Run("a head is not inspected by the history route", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		side := commitNode(t, f.store, "op:side", NodeRequest{
+			NewLine: "side", Parent: f.node, Changes: []Change{blobChange("b.txt", "b", 0o644)},
+		})
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, VersionRef{LineID: side.Line, NodeID: side.ID}, "ui")
+		if _, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("the history checkout of a head returned %v, want ErrInvalid", err)
+		}
+		requireNoCommit(t, f)
+	})
+
+	t.Run("a capture from a historical binding is refused", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, f.target, "ui")
+		result, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply))
+		requireOK(t, err)
+		if result.Attachment != switchAttachHistory {
+			t.Fatalf("the copy is attached as %q, want a fixed node", result.Attachment)
+		}
+		head, err := f.workspace.LineHead(ctx, f.line)
+		requireOK(t, err)
+		if head == result.Node {
+			t.Fatalf("the history route bound the head %v of the line", head)
+		}
+		binding := VersionRef{LineID: result.Line, NodeID: result.Node}
+		_, err = f.workspace.Prepare(ctx, captureRequestOver(f, plan, result.Generation, binding))
+		if !errors.Is(err, ErrStartConflict) {
+			t.Fatalf("the capture over the historical binding returned %v, want ErrStartConflict", err)
+		}
+	})
+}
+
+// TestCommitFinishesTheConflictAndReleasesItsPins checks that a switch that
+// answers a conflict finishes its decision and releases the conflict: the
+// head_conflict record and the decision record hold nothing after the
+// commit, and the pins of both heads are gone.
+//
+// Gate input: Gate41Last/decision (after adoptObserved the conflict map is
+// empty but the head_conflict holder stays pending with both pins).
+func TestCommitFinishesTheConflictAndReleasesItsPins(t *testing.T) {
+	ctx := t.Context()
+	f := newSwitchFixture(t)
+	// The managed tree changed, so the save of the source commits a held
+	// node instead of reusing the head the conflict is about.
+	writeFile(t, f.root, "a.txt", "three")
+	conflict, target := f.recordHeadConflict(t, "adoptObserved", f.owner)
+	request := f.requestTo("op:switch", target)
+	request.Selection.Route = switchRouteHead
+	request.ConflictRef = &conflict
+	plan, err := f.seat.PlanSwitch(ctx, request)
+	requireOK(t, err)
+	apply := f.applyRequest(plan)
+	outcome, err := f.seat.ApplySwitch(ctx, apply)
+	requireOK(t, err)
+	before, err := f.workspace.ReadLedger(ctx)
+	requireOK(t, err)
+	var held []string
+	for _, holder := range before.Pending {
+		if holder.Kind == "head_conflict" || holder.Kind == "conflict_decision" {
+			held = append(held, holder.Kind)
+		}
+	}
+	if len(held) != 2 {
+		t.Fatalf("fixture: the conflict holds %v before the commit, want its conflict and decision", held)
+	}
+	result, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply))
+	requireOK(t, err)
+	if result.Generation != 2 || result.Node != target.NodeID {
+		t.Fatalf("the commit returned %+v, want generation 2 at %v", result, target)
+	}
+	after, err := f.workspace.ReadLedger(ctx)
+	requireOK(t, err)
+	if len(after.Conflicts) != 0 {
+		t.Fatalf("the conflict is still open after the commit: %v", after.Conflicts)
+	}
+	requireSwitchHoldersReleased(t, after)
+	for _, holder := range after.Pending {
+		if holder.Kind == "head_conflict" || holder.Kind == "conflict_decision" {
+			t.Fatalf("the finished conflict still holds %s %q", holder.Kind, holder.Op)
+		}
+	}
+	requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
+		if pins := idx.ext.pins[f.node]; pins["op:switch-conflict"] {
+			t.Errorf("the conflict still pins the original head %v: %v", f.node, pins)
+		}
+		return nil
+	}))
+}
+
+// TestGuardBindsTheRoundAndAttemptOfTheGrant checks that the direct request
+// a model switch binds is the tuple its grant and its call name: a request
+// of another round or another attempt of the same run is refused by the
+// service and by the fold.
+//
+// Gate input: Gate41Extras/guard (grant and call at round 5 attempt 3, guard
+// at round 3 attempt 1 for the same run and thread, accepted at G2).
+func TestGuardBindsTheRoundAndAttemptOfTheGrant(t *testing.T) {
+	ctx := t.Context()
+	f := newSwitchFixture(t)
+	plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, f.target, "model")
+	request := commitRequest(f, plan, outcome, apply)
+	stale := *modelGuard(plan)
+	stale.Attempt = 1
+	request.Guard = &stale
+	if _, err := f.seat.CommitSwitch(ctx, request); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("the commit of a stale direct request returned %v, want ErrInvalid", err)
+	}
+	requireNoCommit(t, f)
+	request.Guard = modelGuard(plan)
+	if _, err := f.seat.CommitSwitch(ctx, request); err != nil {
+		t.Fatalf("the commit of the granted direct request returned %v", err)
+	}
+	// The fold refuses a frame whose direct request is not the granted one.
+	commits, _ := commitRecords(t, f)
+	original := commits["op:switch:commit"]
+	originalOut := committedOut(t, f, "op:switch:commit")
+	g := newSwitchFixture(t)
+	appliedSwitch(t, g, "op:switch", switchRouteHistory, g.target, "model")
+	tampered := original
+	retargetCommit(t, g, &tampered)
+	tampered.Bind.GuardQ = &stale
+	if _, _, err := g.store.AppendOperation(ctx, "op:switch:commit", &tampered, &originalOut); !errors.Is(err, ErrCorruptLog) {
+		t.Fatalf("the frame binding a stale direct request was accepted: %v", err)
+	}
+	requireNoCommit(t, g)
+}
+
+// TestNoticeFactsMatchThePreparationAndTheModelRetryReplaysThem checks that
+// the notice names the selected node and the proved count of the switch,
+// and that a retry of a model switch replays its fact line instead of
+// returning nothing.
+//
+// Gate inputs: Gate41/notice (a notice re-rendered after changing the target
+// to the old node or the count from 1 to 12) and Gate41/retry (the model
+// replay returned 0 bytes of text).
+func TestNoticeFactsMatchThePreparationAndTheModelRetryReplaysThem(t *testing.T) {
+	ctx := t.Context()
+	t.Run("a notice with another target or another count is refused", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, f.target, "ui")
+		_, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply))
+		requireOK(t, err)
+		commits, _ := commitRecords(t, f)
+		original := commits["op:switch:commit"]
+		originalOut := committedOut(t, f, "op:switch:commit")
+		for _, change := range []struct {
+			name   string
+			mutate func(*OutboxItem)
+		}{
+			{"target", func(item *OutboxItem) { item.TargetNode = f.node }},
+			{"count", func(item *OutboxItem) { item.ChangedCount = 12 }},
+		} {
+			g := newSwitchFixture(t)
+			appliedSwitch(t, g, "op:switch", switchRouteHistory, g.target, "ui")
+			tampered := original
+			retargetCommit(t, g, &tampered)
+			change.mutate(tampered.Bind.Outbox)
+			tampered.Bind.Outbox.ExactText, err = renderSwitchNotice(operationProject, 1, tampered.Bind.Outbox)
+			requireOK(t, err)
+			if _, _, err := g.store.AppendOperation(ctx, "op:switch:commit", &tampered, &originalOut); !errors.Is(err, ErrCorruptLog) {
+				t.Fatalf("the frame whose notice carries another %s was accepted: %v", change.name, err)
+			}
+			requireNoCommit(t, g)
+		}
+	})
+
+	t.Run("a retry of a model switch replays its fact line", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		plan, outcome, apply := appliedSwitch(t, f, "op:switch", switchRouteHistory, f.target, "model")
+		request := commitRequest(f, plan, outcome, apply)
+		request.Guard = modelGuard(plan)
+		result, err := f.seat.CommitSwitch(ctx, request)
+		requireOK(t, err)
+		if result.Text == "" || result.Notice != nil {
+			t.Fatalf("the model commit returned the text %q and the notice %v", result.Text, result.Notice)
+		}
+		again, err := f.seat.CommitSwitch(ctx, request)
+		requireOK(t, err)
+		if again.Text != result.Text || again.Generation != result.Generation || again.Notice != nil {
+			t.Fatalf("the retry returned the text %q (%d bytes) and generation %d, want the first text (%d bytes) at generation %d",
+				again.Text, len(again.Text), again.Generation, len(result.Text), result.Generation)
+		}
+		// The replayed facts survive a reopen as well.
+		reopened, err := Open(ctx, f.repo)
+		requireOK(t, err)
+		t.Cleanup(func() { _ = reopened.Close() })
+		var text string
+		requireOK(t, reopened.withReadIndex(ctx, func(idx *index) error {
+			// The facts are in the log: the sealed rows of the plan, the
+			// receipts under the preparation and the binding of the frame.
+			var part PlanPartAsk
+			if err := decodeCanonicalShape(idx.receipts[receiptKey{"op:switch:plan", "plan_part"}].ask, &part); err != nil {
+				return err
+			}
+			changed := 0
+			for i, row := range part.Rows {
+				if _, ok := receiptOf(idx, "op:switch:prepare", uint64(i+1)); ok && row.DesiredF != nil {
+					changed++
+				}
+			}
+			var frame SwitchCommitAsk
+			if err := decodeCanonicalShape(idx.receipts[receiptKey{"op:switch:commit", "switch_commit"}].ask, &frame); err != nil {
+				return err
+			}
+			facts := &OutboxItem{
+				OperationID: "op:switch", Thread: frame.Bind.Thread, CopyID: "copy-1",
+				Generation: frame.Bind.NewGeneration, OldLine: frame.Bind.OldV.LineID, NewLine: frame.Bind.NewV.LineID,
+				TargetNode: f.target.NodeID, ChangedCount: int64(changed), TemplateVersion: switchNoticeTemplate,
+			}
+			text, err = renderSwitchNotice(operationProject, idx.ext.copies["copy-1"].Code, facts)
+			return err
+		}))
+		if text != result.Text {
+			t.Fatalf("the facts read back from the reopened log render %q, want the committed text %q", text, result.Text)
+		}
+	})
 }

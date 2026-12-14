@@ -31,9 +31,11 @@ package fileversion
 // renders the same facts for its tool result and stores nothing.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -337,7 +339,9 @@ func checkSwitchCommitConsent(plan SwitchPlan, consent Consent) error {
 // Only a model switch comes from a reply in flight, so only a model switch
 // carries a direct request, and a model switch has to carry one: the
 // generation the frame commits is the one the guard of the round compares
-// against.
+// against. The request is the one the consent's grant and call name, tuple
+// for tuple: a direct request of another round or another attempt of the
+// same run is a stale reply.
 func checkSwitchCommitGuard(req SwitchCommitRequest) error {
 	model := req.Consent.Principal == switchPrincipalModel
 	if model && req.Guard == nil {
@@ -356,6 +360,25 @@ func checkSwitchCommitGuard(req SwitchCommitRequest) error {
 	}
 	if req.Guard.HostRunNo == 0 || req.Guard.Attempt == 0 {
 		return fmt.Errorf("fileversion: the direct request names no host run or no attempt: %w", ErrInvalid)
+	}
+	if req.Consent.ModelGrant == nil || req.Consent.Call == nil {
+		return fmt.Errorf("fileversion: the model consent carries no grant or no call: %w", ErrApprovalRequired)
+	}
+	return checkGuardTuple(*req.Guard, req.Consent.ModelGrant.Request, req.Consent.Call.Request)
+}
+
+// checkGuardTuple checks that a direct request is the one the grant and the
+// call of the consent name. A consent whose grant and call both name no
+// request pins nothing to compare: its switch is admitted on the run and
+// the thread of the request alone (the rollback lane's consents are shaped
+// that way today).
+func checkGuardTuple(guard, granted, called RequestAttempt) error {
+	if granted == called && granted == (RequestAttempt{}) {
+		return nil
+	}
+	if guard != granted || guard != called {
+		return fmt.Errorf("fileversion: the direct request (round %d, attempt %d) is not the one the grant (round %d, attempt %d) and the call (round %d, attempt %d) name: %w",
+			guard.Round, guard.Attempt, granted.Round, granted.Attempt, called.Round, called.Attempt, ErrInvalid)
 	}
 	return nil
 }
@@ -400,6 +423,8 @@ type switchCommitRecords struct {
 	saved    BoundarySavedAsk
 	prepared RestorePreparedAsk
 	reserved RestorePreparedOut
+	// rows are the sealed rows of the plan, as its part recorded them.
+	rows []PlanRow
 	// requestOp and preparedOp are the operations of the request and of
 	// the preparation.
 	requestOp  string
@@ -407,7 +432,8 @@ type switchCommitRecords struct {
 }
 
 // readSwitchCommitRecords reads the records of the switch a preparation
-// belongs to, under the project lock the caller holds.
+// belongs to, under the project lock the caller holds: the request, the
+// saved source, the sealed rows of the plan and the preparation.
 func (idx *index) readSwitchCommitRecords(preparedRef RecordRef) (*switchCommitRecords, error) {
 	info, err := idx.resolveRef(preparedRef)
 	if err != nil {
@@ -444,6 +470,26 @@ func (idx *index) readSwitchCommitRecords(preparedRef RecordRef) (*switchCommitR
 	if err := idx.receiptInto(requestInfo.Op, requestInfo.Step, &out.request, nil); err != nil {
 		return nil, err
 	}
+	// The rows the plan sealed are the rows of its part, and the seal of
+	// that part is the seal of the preparation.
+	planOp := switchPlanOp(OperationID(requestInfo.Op))
+	part, ok := idx.receipts[receiptKey{string(planOp), "plan_part"}]
+	if !ok {
+		return nil, fmt.Errorf("fileversion: the sealed rows of %q are not in the log: %w", requestInfo.Op, ErrNotFound)
+	}
+	var rows PlanPartAsk
+	if err := decodeCanonicalShape(part.ask, &rows); err != nil {
+		return nil, err
+	}
+	seal, err := SealPlanRows(string(planOp), rows.Rows)
+	if err != nil {
+		return nil, err
+	}
+	if seal != out.prepared.Seal {
+		return nil, fmt.Errorf("fileversion: the sealed rows of %q do not match the seal of its preparation: %w",
+			requestInfo.Op, ErrApprovalStale)
+	}
+	out.rows = rows.Rows
 	return out, nil
 }
 
@@ -494,8 +540,29 @@ func (w *Workspace) lookupSwitchCommit(idx *index, req SwitchCommitRequest) (*Sw
 		Attachment: ask.Bind.NewAttachment,
 		Notice:     ask.Bind.Outbox,
 	}
-	if ask.Bind.Outbox != nil {
+	switch {
+	case ask.Bind.Outbox != nil:
 		result.Text = ask.Bind.Outbox.ExactText
+	case ask.Bind.OldV != nil:
+		// A switch that stores no notice replays its facts from the
+		// records: the same renderer, the same numbers.
+		records, err := idx.readSwitchCommitRecords(ask.PreparedRef)
+		if err != nil {
+			return nil, err
+		}
+		proved, err := idx.provedSwitchWrites(records)
+		if err != nil {
+			return nil, err
+		}
+		facts := &OutboxItem{
+			OperationID: OperationID(records.requestOp), Thread: ask.Bind.Thread, CopyID: ask.Bind.CopyID,
+			Generation: out.Generation, OldLine: ask.Bind.OldV.LineID, NewLine: ask.Bind.NewV.LineID,
+			TargetNode: records.prepared.TargetV.NodeID, ChangedCount: int64(len(proved)),
+			TemplateVersion: switchNoticeTemplate,
+		}
+		if result.Text, err = renderSwitchNotice(idx.projectName(), idx.ext.copies[ask.Bind.CopyID].Code, facts); err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }
@@ -572,8 +639,17 @@ func (idx *index) routeSwitchReserved(prepared *RestorePreparedAsk, requestOp st
 		route.line, route.result, route.image = line.ID, target, image
 		return route, nil
 	case switchRouteHistory:
-		if _, ok := idx.lines[prepared.TargetV.LineID]; !ok {
+		line, ok := idx.lines[prepared.TargetV.LineID]
+		if !ok {
 			return switchRoute{}, fmt.Errorf("fileversion: the line %v does not exist: %w", prepared.TargetV.LineID, ErrNotFound)
+		}
+		// A history checkout binds a fixed node below the head, and the
+		// capture lane refuses to write from such a node. The head of a
+		// line is not a fixed node: binding it here would leave it
+		// writable under an attachment that promises read-only.
+		if line.Head == target {
+			return switchRoute{}, fmt.Errorf("fileversion: the node %v is the head of the line %v: a head is bound by the head route, not inspected: %w",
+				target, line.ID, ErrInvalid)
 		}
 		image, err := existing(target)
 		if err != nil {
@@ -698,9 +774,14 @@ func (w *Workspace) commitSwitch(idx *index, req SwitchCommitRequest, observatio
 	prepared := &records.prepared
 	if prepared.SourceC != plan.Copy || prepared.P != plan.Source || prepared.TargetV != plan.Target ||
 		prepared.OldG != plan.Generation || prepared.NewG != plan.Generation+1 || prepared.Seal != plan.Seal ||
-		records.saved.Obligation != plan.Obligation || records.requestOp != string(plan.Operation) ||
-		prepared.Consent.Principal != req.Consent.Principal || prepared.Consent.DecisionID != req.Consent.DecisionID {
+		records.saved.Obligation != plan.Obligation || records.requestOp != string(plan.Operation) {
 		return fmt.Errorf("fileversion: the preparation of %q disagrees with the plan: %w", plan.Operation, ErrApprovalStale)
+	}
+	// The consent is the one the application ran under, grant and call
+	// included: the commit decides nothing the preparation did not.
+	if err := sameCanonical(&prepared.Consent, &req.Consent, "consent"); err != nil {
+		return fmt.Errorf("fileversion: the consent of %q is not the consent of its preparation: %v: %w",
+			plan.Operation, err, ErrApprovalStale)
 	}
 	want, err := encodeCanonical(prepared.Selection)
 	if err != nil {
@@ -752,13 +833,16 @@ func (w *Workspace) commitSwitch(idx *index, req SwitchCommitRequest, observatio
 	}
 	var finish *DecisionFinish
 	if prepared.ConflictRef != nil {
-		if finish, _, err = idx.decisionFinishOf(prepared, records.saved.Obligation, req.Consent.DecisionID); err != nil {
+		if finish, _, _, err = idx.decisionFinishOf(prepared, records.saved.Obligation, req.Consent.DecisionID); err != nil {
 			return err
 		}
 	} else if req.Consent.Principal == switchPrincipalConflict {
 		return fmt.Errorf("fileversion: the preparation of %q answers no conflict: %w", plan.Operation, ErrInvalid)
 	}
-	if err := idx.checkSwitchCommitWrites(req); err != nil {
+	// The writes of the materialization are proved from the log: the sealed
+	// rows and their receipts, one per row that changes the site.
+	proved, err := idx.checkSwitchCommitWrites(req, records)
+	if err != nil {
 		return err
 	}
 	var loads []ProgramLoad
@@ -768,11 +852,10 @@ func (w *Workspace) commitSwitch(idx *index, req SwitchCommitRequest, observatio
 	if err := idx.checkSwitchGenerationDrained(copyState, loads); err != nil {
 		return err
 	}
-	// A copy that already shows the target adopts the current expectation
-	// through the ordinary bind: no frame of this lane, no growth.
-	if !route.newNode && route.line == copyState.Line && route.result == copyState.Node {
-		return w.adoptSwitch(idx, plan, route, req.Consent.DecisionID, result)
-	}
+	// A prepared restore is a deliberate restore: it lands in one frame of
+	// this lane and grows the generation once, whatever the target is. Only
+	// the expectation of a copy that already shows its target is adopted,
+	// and that path runs before anything is prepared.
 	if copyState.Generation == math.MaxUint64 {
 		return fmt.Errorf("fileversion: the generation of the copy %q cannot grow: %w", plan.Copy.CopyID, ErrInvalid)
 	}
@@ -827,7 +910,7 @@ func (w *Workspace) commitSwitch(idx *index, req SwitchCommitRequest, observatio
 	if len(loads) > 0 {
 		bind.ResidentAfter = programStateClean
 	}
-	changed := len(req.Writes)
+	changed := len(proved)
 	// A model switch stores no notice and gets the same facts for its
 	// tool result.
 	facts := &OutboxItem{
@@ -867,7 +950,7 @@ func (w *Workspace) commitSwitch(idx *index, req SwitchCommitRequest, observatio
 			ScopeHash:          plan.ScopeHash,
 			Seal:               plan.Seal,
 			ObservationTree:    observation,
-			ReceiptSetDigest:   switchReceiptSetDigest(req.Writes),
+			ReceiptSetDigest:   switchReceiptSetDigest(proved),
 			ControlSetDigest:   planPartDigest(plan.Rows),
 			Window:             plan.Window,
 			RootRegistrationID: copyState.Registration.RegistrationID,
@@ -959,38 +1042,39 @@ func (idx *index) attachmentOf(state *copyState) string {
 }
 
 // decisionFinishOf checks the completion of a decision against the conflict
-// the preparation answered. It returns the completion and the operation of
-// the decision record, whose pins give way with the conflict.
-func (idx *index) decisionFinishOf(prepared *RestorePreparedAsk, duty ObligationID, decisionID string) (*DecisionFinish, string, error) {
+// the preparation answered. It returns the completion and the operations of
+// the conflict record and of the decision record, whose pins give way with
+// the conflict.
+func (idx *index) decisionFinishOf(prepared *RestorePreparedAsk, duty ObligationID, decisionID string) (*DecisionFinish, string, string, error) {
 	ref, err := idx.resolveRef(*prepared.ConflictRef)
 	if err != nil {
-		return nil, "", fmt.Errorf("fileversion: the conflict of the switch does not resolve: %w", err)
+		return nil, "", "", fmt.Errorf("fileversion: the conflict of the switch does not resolve: %w", err)
 	}
 	if ref.Kind != "head_conflict" {
-		return nil, "", fmt.Errorf("fileversion: the conflict reference is a %s record: %w", ref.Kind, ErrInvalid)
+		return nil, "", "", fmt.Errorf("fileversion: the conflict reference is a %s record: %w", ref.Kind, ErrInvalid)
 	}
 	var conflict HeadConflictAsk
 	if err := idx.receiptInto(ref.Op, ref.Step, &conflict, nil); err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	state, ok := idx.ext.conflicts[conflict.ConflictID]
 	if !ok {
-		return nil, "", fmt.Errorf("fileversion: the conflict %q is not recorded: %w", conflict.ConflictID, ErrNotFound)
+		return nil, "", "", fmt.Errorf("fileversion: the conflict %q is not recorded: %w", conflict.ConflictID, ErrNotFound)
 	}
 	if state.Obligation != duty || conflict.Obligation != duty {
-		return nil, "", fmt.Errorf("fileversion: the conflict %q belongs to another duty than the switch: %w",
+		return nil, "", "", fmt.Errorf("fileversion: the conflict %q belongs to another duty than the switch: %w",
 			conflict.ConflictID, ErrInvalid)
 	}
 	if state.Decision == "" {
-		return nil, "", fmt.Errorf("fileversion: the conflict %q has no decision: %w", conflict.ConflictID, ErrPendingWork)
+		return nil, "", "", fmt.Errorf("fileversion: the conflict %q has no decision: %w", conflict.ConflictID, ErrPendingWork)
 	}
 	if state.Decision != decisionID {
-		return nil, "", fmt.Errorf("fileversion: the conflict %q holds the decision %q, the consent names %q: %w",
+		return nil, "", "", fmt.Errorf("fileversion: the conflict %q holds the decision %q, the consent names %q: %w",
 			conflict.ConflictID, state.Decision, decisionID, ErrApprovalStale)
 	}
 	_, seq, ok := findConflictDecision(idx, conflict.ConflictID, decisionID)
 	if !ok {
-		return nil, "", fmt.Errorf("fileversion: the decision %q of the conflict is not in the log: %w", decisionID, ErrNotFound)
+		return nil, "", "", fmt.Errorf("fileversion: the decision %q of the conflict is not in the log: %w", decisionID, ErrNotFound)
 	}
 	decisionOp := ""
 	for key, stored := range idx.receipts {
@@ -998,51 +1082,93 @@ func (idx *index) decisionFinishOf(prepared *RestorePreparedAsk, duty Obligation
 			decisionOp = key.op
 		}
 	}
-	return &DecisionFinish{Obligation: duty, ConflictID: conflict.ConflictID, DecisionID: decisionID}, decisionOp, nil
+	return &DecisionFinish{Obligation: duty, ConflictID: conflict.ConflictID, DecisionID: decisionID}, ref.Op, decisionOp, nil
 }
 
-// checkSwitchCommitWrites checks the receipts of the materialization.
+// provedSwitchWrites derives the writes of a switch from the log alone:
+// the rows the preparation sealed and the receipts of the materialization
+// under the preparation's operation.
 //
-// Every row that changes the site has exactly one verified write behind it,
-// and a row that changes nothing has none. The rows the application ran
-// are the rows of the plan.
-func (idx *index) checkSwitchCommitWrites(req SwitchCommitRequest) error {
-	want, err := encodeCanonical(req.Plan.Rows)
+// The rows are numbered the way the materialization numbers them: a row
+// that changes the site takes the next ordinal, and a row that changes
+// nothing takes none. Every changing row has exactly one verified receipt,
+// at its ordinal, for its path, its desired state and the old generation of
+// the copy; a row that changes nothing has none, and no write of the
+// materialization falls outside the changing rows. The caller's claims are
+// not read.
+func (idx *index) provedSwitchWrites(records *switchCommitRecords) ([]WriteReceipt, error) {
+	owner := switchPrepareOp(OperationID(records.requestOp))
+	proved := []WriteReceipt{}
+	changing := 0
+	for _, row := range records.rows {
+		if row.DesiredF == nil || sameFileState(row.ExpectedF, *row.DesiredF) {
+			continue
+		}
+		changing++
+		ordinal := uint64(changing)
+		ask, ok := receiptOf(idx, owner, ordinal)
+		if !ok {
+			return nil, fmt.Errorf("fileversion: the changing row %d (%q) of %q has no write receipt: %w",
+				ordinal, row.Path, records.requestOp, ErrSaveUnconfirmed)
+		}
+		if ask.Status != "verified" || ask.OwnerOp != owner || ask.Path != row.Path || ask.Ordinal != ordinal ||
+			ask.Copy.Generation != records.prepared.OldG || ask.NewF == nil ||
+			!sameFileState(*ask.NewF, *row.DesiredF) {
+			return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q is %q and does not prove the row: %w",
+				ask.Path, ordinal, records.requestOp, ask.Status, ErrSaveUnconfirmed)
+		}
+		proved = append(proved, receiptFromAsk(ask))
+	}
+	// No write of the materialization may fall outside the changing rows.
+	for _, stored := range idx.receipts {
+		if stored.kind != writePurposeReceipt {
+			continue
+		}
+		var receipt ActualWriteAsk
+		if err := decodeCanonicalShape(stored.ask, &receipt); err != nil {
+			return nil, err
+		}
+		if receipt.OwnerOp == owner && receipt.Ordinal > uint64(changing) {
+			return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q is outside the changing rows of the sealed plan: %w",
+				receipt.Path, receipt.Ordinal, records.requestOp, ErrSaveUnconfirmed)
+		}
+	}
+	return proved, nil
+}
+
+// checkSwitchCommitWrites checks that the plan and the application the
+// caller hands over are the sealed plan of the preparation, and that the
+// receipts it claims are the receipts the log holds. It returns the proved
+// receipts.
+func (idx *index) checkSwitchCommitWrites(req SwitchCommitRequest, records *switchCommitRecords) ([]WriteReceipt, error) {
+	sealed, err := encodeCanonical(records.rows)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	got, err := encodeCanonical(req.Apply.Rows)
+	for _, claimed := range [][]PlanRow{req.Plan.Rows, req.Apply.Rows} {
+		got, err := encodeCanonical(claimed)
+		if err != nil {
+			return nil, err
+		}
+		if string(sealed) != string(got) {
+			return nil, fmt.Errorf("fileversion: the rows of %q are not the sealed rows of its preparation: %w",
+				req.Plan.Operation, ErrApprovalStale)
+		}
+	}
+	proved, err := idx.provedSwitchWrites(records)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if string(want) != string(got) {
-		return fmt.Errorf("fileversion: the application ran other rows than the plan of %q: %w",
-			req.Plan.Operation, ErrApprovalStale)
+	if len(req.Writes) != len(proved) {
+		return nil, fmt.Errorf("fileversion: the materialization of %q proved %d writes and the caller claims %d: %w",
+			req.Plan.Operation, len(proved), len(req.Writes), ErrSaveUnconfirmed)
 	}
-	changes := 0
-	for _, row := range req.Plan.Rows {
-		if row.DesiredF != nil && !sameFileState(row.ExpectedF, *row.DesiredF) {
-			changes++
+	for i := range proved {
+		if err := sameCanonical(&proved[i], &req.Writes[i], "write receipt"); err != nil {
+			return nil, fmt.Errorf("fileversion: the write %d of %q: %v: %w", i+1, req.Plan.Operation, err, ErrSaveUnconfirmed)
 		}
 	}
-	if changes != len(req.Writes) {
-		return fmt.Errorf("fileversion: the plan of %q changes %d rows and the materialization holds %d receipts: %w",
-			req.Plan.Operation, changes, len(req.Writes), ErrSaveUnconfirmed)
-	}
-	for _, write := range req.Writes {
-		if !write.Verified() {
-			return fmt.Errorf("fileversion: the write %d of %q is %q: %w",
-				write.Ordinal, write.Operation, write.Status, ErrSaveUnconfirmed)
-		}
-		ref := RecordRef{
-			Op:   writeOpID(switchPrepareOp(req.Plan.Operation), writePurposeReceipt, write.Ordinal),
-			Step: writePurposeReceipt,
-		}
-		if err := idx.checkVerifiedWrite(ref); err != nil {
-			return err
-		}
-	}
-	return nil
+	return proved, nil
 }
 
 // checkSwitchGenerationDrained refuses a switch while a writer of the old
@@ -1094,7 +1220,68 @@ func (idx *index) checkSwitchCommitLoad(req SwitchCommitRequest, records *switch
 	if err := checkLoadAnswers(intent, intentOp, req.Load.Load, requirement, idx); err != nil {
 		return err
 	}
+	if err := checkLoadReport(req.Load); err != nil {
+		return err
+	}
 	*loads = []ProgramLoad{req.Load.Load}
+	return nil
+}
+
+// checkLoadReport verifies the report of a load against its evidence.
+//
+// The published bytes are the receipt of a completed load, or the live
+// status that proved an already open target. The report answers the
+// credential and the verified tree of the evidence, and the structures the
+// caller holds are those bytes: a self-consistent content ID over other
+// bytes, a failed load or the status of another attempt prove nothing.
+func checkLoadReport(evidence *LoadEvidence) error {
+	load := evidence.Load
+	switch load.Method {
+	case programLoadLoaded:
+		receipt, err := decodeLoadReceipt(evidence.Blob)
+		if err != nil {
+			return fmt.Errorf("fileversion: the load report does not decode as a receipt: %w", ErrLoadUnconfirmed)
+		}
+		checked, err := checkLoadReceipt(receipt, load.Credential, load.VerifiedTree)
+		if err != nil {
+			return fmt.Errorf("fileversion: the load report: %w", err)
+		}
+		if evidence.Receipt == nil {
+			return fmt.Errorf("fileversion: the load evidence holds no receipt: %w", ErrLoadUnconfirmed)
+		}
+		if err := sameCanonical(evidence.Receipt, &checked, "receipt"); err != nil {
+			return fmt.Errorf("fileversion: %v: %w", err, ErrLoadUnconfirmed)
+		}
+		if load.InstanceStateRevision != receipt.InstanceStateRevision {
+			return fmt.Errorf("fileversion: the load names the instance state revision %d, its receipt %d: %w",
+				load.InstanceStateRevision, receipt.InstanceStateRevision, ErrLoadUnconfirmed)
+		}
+	case programLoadAlreadyOpen:
+		credential := load.Credential
+		var status ProgramStatus
+		if err := decodeCanonicalShape(evidence.Blob, &status); err != nil {
+			return fmt.Errorf("fileversion: the load report does not decode as a live status: %w", ErrLoadUnconfirmed)
+		}
+		query := ProgramQuery{
+			InstanceID: credential.Program.InstanceID, EngineeringProjectID: credential.Program.EngineeringProjectID,
+			AttemptOp: credential.OperationID, CredentialID: credential.CredentialID,
+		}
+		if err := CheckProgramStatus(status, query); err != nil {
+			return fmt.Errorf("fileversion: the load report: %w: %w", err, ErrLoadUnconfirmed)
+		}
+		if status.OperationID != credential.OperationID || status.OpenedHash != load.VerifiedTree ||
+			status.HasUnsavedChanges || status.InstanceStateRevision != load.InstanceStateRevision {
+			return fmt.Errorf("fileversion: the live status does not prove the target of the load: %w", ErrLoadUnconfirmed)
+		}
+		if evidence.Status == nil {
+			return fmt.Errorf("fileversion: the load evidence holds no live status: %w", ErrLoadUnconfirmed)
+		}
+		if err := sameCanonical(evidence.Status, &status, "status"); err != nil {
+			return fmt.Errorf("fileversion: %v: %w", err, ErrLoadUnconfirmed)
+		}
+	default:
+		return fmt.Errorf("fileversion: the load names the method %q: %w", load.Method, ErrInvalid)
+	}
 	return nil
 }
 
@@ -1141,6 +1328,12 @@ func checkLoadAnswers(intent *LoadIntentAsk, intentOp string, load ProgramLoad, 
 	if intent.ExpectedTree != load.VerifiedTree {
 		return fmt.Errorf("fileversion: the load holds the tree %q, the intent names %q: %w",
 			load.VerifiedTree, intent.ExpectedTree, ErrLoadUnconfirmed)
+	}
+	// The fields the load adds to the credential are pinned by its intent.
+	if load.Credential.TargetNode == nil || *load.Credential.TargetNode != intent.TargetV.NodeID ||
+		load.Credential.ExpectedHash != intent.ExpectedTree {
+		return fmt.Errorf("fileversion: the credential of the load names another target or another tree than its intent: %w",
+			ErrProgramIdentityMismatch)
 	}
 	if !validRecordHash(load.ReceiptOrStatusBlob) {
 		return fmt.Errorf("fileversion: the load report %q is not a content ID: %w", load.ReceiptOrStatusBlob, ErrInvalid)
@@ -1430,13 +1623,20 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 	if ask.Bind.DutyEffect.OldSaveOp == nil || *ask.Bind.DutyEffect.OldSaveOp != records.saved.SaveOp {
 		return recordRefs{}, nil, fmt.Errorf("the duty does not name the save operation it owed")
 	}
-	decisionOp := ""
+	// The decision is the one the preparation applied, decision for
+	// decision; a switch that answers a conflict finishes exactly that
+	// decision, and its conflict closes with it.
+	if ask.Bind.DecisionID != prepared.Consent.DecisionID {
+		return recordRefs{}, nil, fmt.Errorf("the commit names the decision %q, the preparation applied %q",
+			ask.Bind.DecisionID, prepared.Consent.DecisionID)
+	}
+	conflictOp, decisionOp := "", ""
 	if prepared.ConflictRef != nil {
 		if ask.Bind.DecisionFinish == nil {
 			return recordRefs{}, nil, fmt.Errorf("the switch answers a conflict and finishes no decision")
 		}
 		var finish *DecisionFinish
-		if finish, decisionOp, err = idx.decisionFinishOf(prepared, records.saved.Obligation, ask.Bind.DecisionFinish.DecisionID); err != nil {
+		if finish, conflictOp, decisionOp, err = idx.decisionFinishOf(prepared, records.saved.Obligation, ask.Bind.DecisionFinish.DecisionID); err != nil {
 			return recordRefs{}, nil, err
 		}
 		if *finish != *ask.Bind.DecisionFinish {
@@ -1448,18 +1648,35 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 	if err := idx.checkCommitLoads(ask, prepared); err != nil {
 		return recordRefs{}, nil, err
 	}
+	// The writes of the materialization are proved from the log, and the
+	// end check digests exactly those receipts.
+	proved, err := idx.provedSwitchWrites(records)
+	if err != nil {
+		return recordRefs{}, nil, err
+	}
+	if ask.EndCheck.ReceiptSetDigest != switchReceiptSetDigest(proved) {
+		return recordRefs{}, nil, fmt.Errorf("the end check digests other receipts than the log holds for the preparation")
+	}
 	// Only the owner of a UI switch is told; only a model switch carries a
-	// direct request.
+	// direct request, and it is the one the consent's grant and call name.
 	if (ask.Bind.Outbox != nil) != (prepared.Consent.Principal == switchPrincipalUI) {
 		return recordRefs{}, nil, fmt.Errorf("only a UI switch queues a notice")
 	}
 	if (ask.Bind.GuardQ != nil) != (prepared.Consent.Principal == switchPrincipalModel) {
 		return recordRefs{}, nil, fmt.Errorf("only a model switch binds a direct request")
 	}
-	if ask.Bind.GuardQ != nil && (ask.Bind.GuardQ.Thread != ask.Bind.Thread || ask.Bind.GuardQ.HostRunNo != duty.RunNo) {
-		return recordRefs{}, nil, fmt.Errorf("the direct request belongs to another thread or another run than the duty")
+	if ask.Bind.GuardQ != nil {
+		if ask.Bind.GuardQ.Thread != ask.Bind.Thread || ask.Bind.GuardQ.HostRunNo != duty.RunNo {
+			return recordRefs{}, nil, fmt.Errorf("the direct request belongs to another thread or another run than the duty")
+		}
+		if prepared.Consent.ModelGrant == nil || prepared.Consent.Call == nil {
+			return recordRefs{}, nil, fmt.Errorf("the model preparation carries no grant or no call")
+		}
+		if err := checkGuardTuple(*ask.Bind.GuardQ, prepared.Consent.ModelGrant.Request, prepared.Consent.Call.Request); err != nil {
+			return recordRefs{}, nil, err
+		}
 	}
-	if err := idx.checkCommitOutbox(ask, out, records.requestOp, copyState); err != nil {
+	if err := idx.checkCommitOutbox(ask, out, records, copyState, proved); err != nil {
 		return recordRefs{}, nil, err
 	}
 	var origin *NodeID
@@ -1478,7 +1695,7 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 		})
 	}
 	revoke := idx.copyCredentialIDs(copyState)
-	released := idx.switchReleaseOps(records, decisionOp, ask.Bind.ProgramLoads)
+	released := idx.switchReleaseOps(records, []string{conflictOp, decisionOp}, ask.Bind.ProgramLoads)
 	tree, err := parseHash(ask.VisibleI.Tree)
 	if err != nil {
 		return recordRefs{}, nil, err
@@ -1564,8 +1781,9 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 // the preparation, the request, the decision it finished, the load intent
 // with the start that redeemed it, the stop proof of the writers and the
 // write intents of the materialization, whose receipts are durable.
-func (idx *index) switchReleaseOps(records *switchCommitRecords, decisionOp string, loads []ProgramLoad) []string {
-	released := []string{records.preparedOp, records.requestOp, decisionOp, records.preparedOp + ":stopped"}
+func (idx *index) switchReleaseOps(records *switchCommitRecords, decisionOps []string, loads []ProgramLoad) []string {
+	released := []string{records.preparedOp, records.requestOp, records.preparedOp + ":stopped"}
+	released = append(released, decisionOps...)
 	for _, load := range loads {
 		released = append(released, load.IntentRef.Op, load.IntentRef.Op+":start")
 	}
@@ -1583,6 +1801,34 @@ func (idx *index) switchReleaseOps(records *switchCommitRecords, decisionOp stri
 		released = append(released, writeOpID(receipt.OwnerOp, writePurposeIntent, receipt.Ordinal))
 	}
 	return released
+}
+
+// decodeLoadReceipt reads the canonical bytes of a load receipt. The
+// receipt embeds its program receipt, and the canonical encoder writes the
+// embedded value under its own name, so the bytes are read through the
+// shape they were written in and read back only when they encode to the
+// same bytes again.
+func decodeLoadReceipt(data []byte) (LoadReceipt, error) {
+	var shaped struct {
+		HasUnsavedChanges bool
+		OpenedHash        string
+		OperationState    string
+		ProgramReceipt    ProgramReceipt
+	}
+	if err := json.Unmarshal(data, &shaped); err != nil {
+		return LoadReceipt{}, err
+	}
+	receipt := LoadReceipt{
+		ProgramReceipt:    shaped.ProgramReceipt,
+		OpenedHash:        shaped.OpenedHash,
+		HasUnsavedChanges: shaped.HasUnsavedChanges,
+		OperationState:    shaped.OperationState,
+	}
+	want, err := encodeCanonical(&receipt)
+	if err != nil || !bytes.Equal(data, want) {
+		return LoadReceipt{}, fmt.Errorf("fileversion: the load report is not the canonical bytes of a receipt: %w", ErrLoadUnconfirmed)
+	}
+	return receipt, nil
 }
 
 // sameCanonical reports whether two values encode to the same canonical
@@ -1652,16 +1898,26 @@ func (idx *index) loadTargetOf(load ProgramLoad) NodeID {
 }
 
 // checkCommitOutbox checks the notice of a frame against the binding it is
-// stored in.
-func (idx *index) checkCommitOutbox(ask *SwitchCommitAsk, out *SwitchCommitOut, requestOp string, copyState *copyState) error {
+// stored in and against the facts the records hold: the selected node is
+// the target of the preparation and the count is the number of writes the
+// log proves.
+func (idx *index) checkCommitOutbox(ask *SwitchCommitAsk, out *SwitchCommitOut, records *switchCommitRecords,
+	copyState *copyState, proved []WriteReceipt) error {
 	item := ask.Bind.Outbox
 	if item == nil {
 		return nil
 	}
-	if item.OperationID != OperationID(requestOp) || item.Thread != ask.Bind.Thread || item.CopyID != ask.Bind.CopyID ||
+	if item.OperationID != OperationID(records.requestOp) || item.Thread != ask.Bind.Thread || item.CopyID != ask.Bind.CopyID ||
 		item.Generation != out.Generation || ask.Bind.OldV == nil || item.OldLine != ask.Bind.OldV.LineID ||
 		item.NewLine != ask.Bind.NewV.LineID || item.TargetNode == 0 {
 		return fmt.Errorf("the notice does not name the binding it is stored in")
+	}
+	if item.TargetNode != records.prepared.TargetV.NodeID {
+		return fmt.Errorf("the notice names the target %v, the preparation selected %v",
+			item.TargetNode, records.prepared.TargetV.NodeID)
+	}
+	if item.ChangedCount != int64(len(proved)) {
+		return fmt.Errorf("the notice counts %d changed items, the log proves %d writes", item.ChangedCount, len(proved))
 	}
 	if item.NotificationID != string(ChildOperationID(item.OperationID, "ui-notice", 0)) {
 		return fmt.Errorf("the notice ID is not the one of its operation")

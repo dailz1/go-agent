@@ -83,8 +83,17 @@ func TestCompositeAppliedCarriesProgramTransfers(t *testing.T) {
 // notice whose pin outlives the frame.
 func TestCompositeSwitchCommitInstallsBindingAndOutbox(t *testing.T) {
 	f := newOperationFixture(t)
-	f.switchRequest(t, "op:switch", f.second.ID)
+	f.switchRequest(t, "op:switch", f.first.ID)
 	window := ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1}
+	// The plan of the switch is sealed in its part; the preparation names
+	// that seal, and the commit proves the writes of the plan from it.
+	rows := f.planRows()
+	seal, err := SealPlanRows(string(switchPlanOp("op:switch")), rows)
+	requireOK(t, err)
+	appendRecord(t, f.store, "op:switch:plan", &PlanPartAsk{
+		Project: operationProject, OwnerOp: "op:switch", PlanID: string(switchPlanOp("op:switch")),
+		Index: 0, Rows: rows,
+	}, &PlanPartOut{AtUTCns: 5, Digest: planPartDigest(rows), RowCount: uint64(len(rows))})
 	appendRecord(t, f.store, "op:switch:source", &BoundarySavedAsk{
 		Project: operationProject, Obligation: f.obligation, Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
 		Copy: f.copyState(), SaveOp: "op:save", Route: "sourceHead",
@@ -93,7 +102,9 @@ func TestCompositeSwitchCommitInstallsBindingAndOutbox(t *testing.T) {
 		Image:      &NodeImage{Kind: "existing", NodeID: f.second.ID, Tree: f.treeSecond},
 		RequestRef: refPtr(holderRef(t, f.store, "op:switch", "switch_request")),
 	}, &BoundarySavedOut{AtUTCns: 6, Node: f.second.ID, Line: f.second.Line})
-	seal := PlanSeal{PlanID: "plan-1", PartCount: 1, RowCount: 1, Digest: "digest-1"}
+	// The switch inspects the node below the head: the copy moves to a
+	// node it did not show, and the head of the line stays.
+	target := VersionRef{LineID: f.second.Line, NodeID: f.first.ID}
 	appendRecord(t, f.store, "op:restore", &RestorePreparedAsk{
 		Project:        operationProject,
 		SourceRef:      holderRef(t, f.store, "op:switch:source", "boundary_saved"),
@@ -101,8 +112,8 @@ func TestCompositeSwitchCommitInstallsBindingAndOutbox(t *testing.T) {
 		OldG:           1,
 		NewG:           2,
 		P:              f.second.ID,
-		TargetV:        VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
-		Selection:      Selection{Action: "whole", TargetV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID}, Route: "lineHead"},
+		TargetV:        target,
+		Selection:      Selection{Action: "whole", TargetV: target, Route: switchRouteHistory},
 		SourceScope:    Scope{RuleVersion: 1},
 		TargetScope:    Scope{RuleVersion: 1},
 		Seal:           seal,
@@ -111,7 +122,7 @@ func TestCompositeSwitchCommitInstallsBindingAndOutbox(t *testing.T) {
 			Principal: "ui", DecisionID: "decision-1", ActorT: f.thread(),
 			SourceR: Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
 			SourceC: f.copyState(), SourceV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
-			SourceTree: f.treeSecond, TargetV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+			SourceTree: f.treeSecond, TargetV: target,
 			SelectionDigest: "digest-1", ScopeHash: "scope-1", SealDigest: "digest-1", ExpiresUTCns: 1000,
 		},
 		ReservationIDs: []string{"res-2"},
@@ -119,14 +130,14 @@ func TestCompositeSwitchCommitInstallsBindingAndOutbox(t *testing.T) {
 	notice := &OutboxItem{
 		NotificationID: string(ChildOperationID("op:switch", "ui-notice", 0)), OperationID: "op:switch", Thread: f.thread(),
 		CopyID: f.copyID, Generation: 2, OldLine: f.second.Line, NewLine: f.second.Line,
-		TargetNode: f.second.ID, ChangedCount: 1, TemplateVersion: 1,
+		TargetNode: f.first.ID, ChangedCount: 0, TemplateVersion: 1,
 	}
 	notice.IdempotencyKey = switchNoticeKey(operationProject, f.thread(), notice.NotificationID)
 	text, err := renderSwitchNotice(operationProject, 1, notice)
 	requireOK(t, err)
 	notice.ExactText = text
 	registration := Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"}
-	version := VersionRef{LineID: f.second.Line, NodeID: f.second.ID}
+	shown := VersionRef{LineID: f.second.Line, NodeID: f.second.ID}
 	oldGeneration, saveOp := uint64(1), OperationID("op:save")
 	appendRecord(t, f.store, "op:switch-commit", &SwitchCommitAsk{
 		Project:     operationProject,
@@ -134,23 +145,23 @@ func TestCompositeSwitchCommitInstallsBindingAndOutbox(t *testing.T) {
 		EndCheck: EndCheck{
 			Direction: "forward", ScopeHash: "scope-1",
 			Seal:             seal,
-			ObservationTree:  f.treeSecond,
-			ReceiptSetDigest: "receipts-1", ControlSetDigest: "controls-1",
+			ObservationTree:  f.treeFirst,
+			ReceiptSetDigest: switchReceiptSetDigest(nil), ControlSetDigest: "controls-1",
 			Window:             window,
 			RootRegistrationID: "reg-1",
 		},
-		ResultNode: f.second.ID,
-		VisibleI:   NodeImage{Kind: "existing", NodeID: f.second.ID, Tree: f.treeSecond, Role: "restoreResult"},
-		LineEffect: LineEffect{Kind: "requireHead", Line: f.second.Line, Head: f.second.ID},
+		ResultNode: f.first.ID,
+		VisibleI:   NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst, Role: "restoreResult"},
+		LineEffect: LineEffect{Kind: switchLineUnchanged},
 		Bind: BindPlus{
 			Reason: "switch", CopyID: f.copyID,
 			OldR: &registration, NewR: registration,
 			OldGeneration: &oldGeneration, NewGeneration: 2,
-			OldV: &version, NewV: version,
+			OldV: &shown, NewV: target,
 			Thread:         f.thread(),
 			ExpectedBefore: &Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 1, AnchorNode: f.second.ID},
-			ExpectedAfter:  Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 2, AnchorNode: f.second.ID},
-			DecisionID:     "decision-1", OldAttachment: "lineHead", NewAttachment: "lineHead",
+			ExpectedAfter:  Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 2, AnchorNode: f.first.ID},
+			DecisionID:     "decision-1", OldAttachment: "lineHead", NewAttachment: "history",
 			DutyEffect: &DutyEffect{
 				Obligation: f.obligation,
 				OldC:       CopyState{CopyID: f.copyID, RegistrationID: "reg-1", Generation: 1},
@@ -159,15 +170,18 @@ func TestCompositeSwitchCommitInstallsBindingAndOutbox(t *testing.T) {
 			},
 			Outbox: notice,
 		},
-	}, &SwitchCommitOut{AtUTCns: 22, Generation: 2, Node: f.second.ID, Line: f.second.Line})
+	}, &SwitchCommitOut{AtUTCns: 22, Generation: 2, Node: f.first.ID, Line: f.second.Line})
 
 	reopened := reopen(t, f)
 	requireOK(t, reopened.withReadIndex(t.Context(), func(idx *index) error {
 		copyState := idx.ext.copies[f.copyID]
-		if copyState.Generation != 2 || copyState.Node != f.second.ID {
-			t.Fatalf("the copy is at generation %d and node %v", copyState.Generation, copyState.Node)
+		if copyState.Generation != 2 || copyState.Node != f.first.ID {
+			t.Fatalf("the copy is at generation %d and node %v, want 2 at %v", copyState.Generation, copyState.Node, f.first.ID)
 		}
-		holders := idx.ext.pins[f.second.ID]
+		if head := idx.lines[f.second.Line].Head; head != f.second.ID {
+			t.Fatalf("the history switch moved the head of the line to %v", head)
+		}
+		holders := idx.ext.pins[f.first.ID]
 		if !holders[outboxHolderKey(notice.NotificationID)] {
 			t.Fatalf("the notification holds no pin, the pins are %v", holders)
 		}

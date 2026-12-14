@@ -22,6 +22,16 @@ func switchCatalogState(t *testing.T, f *operationFixture) (VersionRef, VersionR
 	return shown, head, expectation
 }
 
+// switchCatalogSeal is the seal of the plan part of the switch of the
+// catalog chain: the rows of the fixture, sealed under the plan of the
+// switch operation.
+func switchCatalogSeal(t *testing.T, f *operationFixture) PlanSeal {
+	t.Helper()
+	seal, err := SealPlanRows(string(switchPlanOp("op:switch")), f.planRows())
+	requireOK(t, err)
+	return seal
+}
+
 // switchKindCases returns the cases of the switch side of the catalog.
 func switchKindCases() []kindCase {
 	return []kindCase{
@@ -38,6 +48,12 @@ func switchKindCases() []kindCase {
 			// The preparation names the boundary save of the source, and
 			// the save names the request it answers.
 			shown, head, _ := switchCatalogState(t, f)
+			// The plan of the switch is sealed in its part before the
+			// preparation names the seal.
+			appendRecord(t, f.store, "op:switch:plan", &PlanPartAsk{
+				Project: operationProject, OwnerOp: "op:switch", PlanID: string(switchPlanOp("op:switch")),
+				Index: 0, Rows: f.planRows(),
+			}, &PlanPartOut{AtUTCns: 41, Digest: planPartDigest(f.planRows()), RowCount: uint64(len(f.planRows()))})
 			window := ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1}
 			appendRecord(t, f.store, "op:switch:source", &BoundarySavedAsk{
 				Project: operationProject, Obligation: f.obligation, Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
@@ -56,7 +72,7 @@ func switchKindCases() []kindCase {
 					Action: "whole", TargetV: head, Route: "lineHead",
 				},
 				SourceScope: Scope{RuleVersion: 1}, TargetScope: Scope{RuleVersion: 1},
-				Seal:           f.planSeal(),
+				Seal:           switchCatalogSeal(t, f),
 				SiteBeforeTree: f.treeSecond,
 				Consent: Consent{
 					Principal: "model", DecisionID: "decision-1", ActorT: f.thread(),
@@ -66,6 +82,8 @@ func switchKindCases() []kindCase {
 					SourceTree:      f.treeSecond,
 					TargetV:         VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
 					SelectionDigest: "digest-1", ScopeHash: "scope-1", SealDigest: "digest-1", ExpiresUTCns: 1000,
+					ModelGrant: &Grant{GrantID: "grant-1", Request: RequestAttempt{HostRunNo: 1, Thread: f.thread(), Round: 0, Attempt: 1}},
+					Call:       &ToolCall{Request: RequestAttempt{HostRunNo: 1, Thread: f.thread(), Round: 0, Attempt: 1}},
 				},
 				ReservationIDs: []string{"res-2"},
 			}, &RestorePreparedOut{AtUTCns: 43, PrivateNode: f.first.ID, SpareLine: 902, NewLine: 903})
@@ -118,9 +136,9 @@ func switchKindCases() []kindCase {
 				PreparedRef: holderRef(t, f.store, "op:restore", "restore_prepared"),
 				EndCheck: EndCheck{
 					Direction: "forward", ScopeHash: "scope-1",
-					Seal:             f.planSeal(),
+					Seal:             switchCatalogSeal(t, f),
 					ObservationTree:  f.treeSecond,
-					ReceiptSetDigest: "receipts-1", ControlSetDigest: "controls-1",
+					ReceiptSetDigest: switchReceiptSetDigest(nil), ControlSetDigest: "controls-1",
 					Window:             ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1},
 					RootRegistrationID: "reg-1",
 				},
