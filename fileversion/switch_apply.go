@@ -1,0 +1,955 @@
+package fileversion
+
+// The application of a switch: the whole-plan preflight and the
+// materialization.
+//
+// The preflight verifies the target, builds the exact rows of the plan and
+// checks every one of them before the first live write. The check is all
+// or nothing: a row that cannot be checked stops the whole plan, and a
+// plan that was refused wrote nothing.
+//
+// The materialization runs the rows through the write service, one after
+// the other. The service compares the live bytes with the committed old
+// state at the mutation point, installs the new bytes with a no-replace
+// create and verifies the installation through the descriptor it used. A
+// row that meets a third state stops the completion: the earlier writes
+// stay real, the binding stays where it is and the pending plan holds
+// the recovery.
+//
+// This lane never commits the binding and never grows the generation: the
+// commit lane owns the line, the generation and the notice.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path"
+	"slices"
+	"strings"
+)
+
+// SwitchApplyRequest is the request to apply a planned switch.
+type SwitchApplyRequest struct {
+	// Seat is the seat the switch runs under.
+	Seat *Seat
+
+	// Plan is the plan the switch was prepared from.
+	Plan SwitchPlan
+
+	// Grant authorizes the writes of the materialization.
+	Grant Grant
+
+	// Consent is the approval the switch carries. It has to name the
+	// exact plan and the exact source.
+	Consent Consent
+
+	// Capacity holds the reservations of the switch. Without it the
+	// switch reserves nothing and the preflight refuses.
+	Capacity *CapacityManager
+
+	// Load is the resident program the switch loads after the
+	// materialization. It is nil when the copy has no resident program.
+	Load *ManagedLoadRequest
+
+	// Proof is the stop proof of the writers of the resident program.
+	// The apply makes it durable before it arms the load.
+	Proof *StopProof
+
+	// Limits are the bounds of the writes of the materialization.
+	Limits CaptureLimits
+}
+
+// SwitchApplyOutcome is what the application of a switch produced.
+type SwitchApplyOutcome struct {
+	// Prepared reports that the preparation committed.
+	Prepared bool
+
+	// PreparedRef is the reference of the restore_prepared record.
+	PreparedRef RecordRef
+
+	// Rows are the rows of the plan, in order.
+	Rows []PlanRow
+
+	// Writes are the receipts of the verified writes, in order.
+	Writes []WriteReceipt
+
+	// Load is the evidence of the program load, when the copy has a
+	// resident program.
+	Load *LoadEvidence
+
+	// Generation is the generation the copy keeps. This lane never
+	// commits the binding.
+	Generation uint64
+}
+
+// switchRow is one row of the plan of a switch: the path it acts on, the
+// action it takes and the state it expects on the site.
+type switchRow struct {
+	// path is the relative path the row acts on.
+	path string
+
+	// action is what the row does. An empty action is a checked
+	// no-write: the site already holds the target.
+	action string
+
+	// row is the approved row itself.
+	row PlanRow
+
+	// data are the bytes the row installs.
+	data []byte
+
+	// mode are the permission bits the row installs.
+	mode uint32
+}
+
+// ApplySwitch applies a planned switch.
+//
+// The approval is checked first: the consent and the grant have to name
+// the exact plan and the exact source the plan holds.
+//
+// The target is verified first as well: every directory object of the
+// manifest is read through the tree reader and every file object is read
+// back, so a damaged target stops the switch before it writes anything.
+//
+// The rows of the plan are the rows the front end approved. Every row is
+// checked before the first live write. The bytes, the inodes and the
+// recovery space are reserved before the first write as well.
+//
+// The rows are then materialized through the write service, the final
+// state of the selected paths is checked, and the resident program of the
+// copy is loaded. The binding is not committed here.
+func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchApplyOutcome, error) {
+	w := s.workspace
+	if w == nil {
+		return SwitchApplyOutcome{}, fmt.Errorf("fileversion: the seat holds no workspace: %w", ErrInvalid)
+	}
+	if req.Seat == nil || s.copyID != req.Plan.Copy.CopyID {
+		return SwitchApplyOutcome{}, fmt.Errorf("fileversion: the seat holds another copy: %w", ErrInvalid)
+	}
+	if req.Plan.Source == 0 || req.Plan.Target.NodeID == 0 {
+		return SwitchApplyOutcome{}, fmt.Errorf("fileversion: the plan names no source or no target: %w", ErrInvalid)
+	}
+	if len(req.Plan.Rows) == 0 {
+		return SwitchApplyOutcome{}, fmt.Errorf("fileversion: the plan names no rows: %w", ErrInvalid)
+	}
+	if req.Grant.GrantID == "" {
+		return SwitchApplyOutcome{}, fmt.Errorf("fileversion: the switch has no grant: %w", ErrApprovalRequired)
+	}
+	if err := checkSwitchApproval(req); err != nil {
+		return SwitchApplyOutcome{}, err
+	}
+	if _, err := w.verifySwitchTarget(ctx, req.Plan.Target.NodeID); err != nil {
+		return SwitchApplyOutcome{}, err
+	}
+	rows, err := w.switchRowsFromPlan(ctx, req.Plan)
+	if err != nil {
+		return SwitchApplyOutcome{}, err
+	}
+	if err := w.preflightSwitch(ctx, req, rows); err != nil {
+		return SwitchApplyOutcome{}, err
+	}
+	reservations, err := w.reserveSwitchCapacity(ctx, req, rows)
+	if err != nil {
+		return SwitchApplyOutcome{}, err
+	}
+	prepared, err := w.commitRestorePrepared(ctx, req, rows, reservations)
+	if err != nil {
+		return SwitchApplyOutcome{}, err
+	}
+	outcome := SwitchApplyOutcome{
+		Prepared:    true,
+		PreparedRef: prepared,
+		Generation:  req.Plan.Generation,
+	}
+	for _, row := range rows {
+		outcome.Rows = append(outcome.Rows, row.row)
+	}
+	writes, err := w.materializeSwitch(ctx, req, rows)
+	outcome.Writes = writes
+	if err != nil {
+		return outcome, err
+	}
+	if err := w.checkSwitchResult(ctx, req, rows); err != nil {
+		return outcome, err
+	}
+	if req.Load != nil {
+		load := *req.Load
+		load.RestoreRef = prepared
+		load.Writes = writeReceiptRefs(switchPrepareOp(req.Plan.Operation), writes)
+		if req.Proof != nil {
+			proof, err := w.commitSwitchStop(ctx, req, *req.Proof)
+			if err != nil {
+				return outcome, err
+			}
+			load.Proof = proof
+		}
+		evidence, err := s.LoadProgram(ctx, load)
+		if err != nil {
+			return outcome, err
+		}
+		outcome.Load = &evidence
+	}
+	return outcome, nil
+}
+
+// verifySwitchTarget reads the target of a switch back.
+//
+// The manifest walk reads every directory object of the target through
+// the tree reader, which verifies the hash of each one. Every file object
+// is read back the same way.
+func (w *Workspace) verifySwitchTarget(ctx context.Context, target NodeID) ([]ManifestEntry, error) {
+	entries, err := w.store.Manifest(ctx, target)
+	if err != nil {
+		return nil, fmt.Errorf("fileversion: read the target of the switch: %w", err)
+	}
+	for _, entry := range entries {
+		if _, err := w.captureBlob(entry.Hash.String()); err != nil {
+			return nil, fmt.Errorf("fileversion: the target object %s of %q is not verified: %w",
+				entry.Hash, entry.Path, err)
+		}
+	}
+	return entries, nil
+}
+
+// switchPreview builds the rows of a plan and seals them.
+//
+// The rows are the plan the front end shows: one per path the switch
+// acts on, with the state the site holds and the state the target holds.
+// The seal covers the rows, and the approval names the seal.
+func (w *Workspace) switchPreview(ctx context.Context, seat *Seat, plan SwitchPlan) ([]PlanRow, PlanSeal, error) {
+	target, err := w.verifySwitchTarget(ctx, plan.Target.NodeID)
+	if err != nil {
+		return nil, PlanSeal{}, err
+	}
+	rows, err := w.buildSwitchRows(ctx, seat, plan, target)
+	if err != nil {
+		return nil, PlanSeal{}, err
+	}
+	planRows := make([]PlanRow, 0, len(rows))
+	for _, row := range rows {
+		planRows = append(planRows, row.row)
+	}
+	seal, err := SealPlanRows(string(switchPlanOp(plan.Operation)), planRows)
+	if err != nil {
+		return nil, PlanSeal{}, err
+	}
+	return planRows, seal, nil
+}
+
+// checkSwitchApproval checks that the approval names the exact plan and
+// the exact source.
+//
+// The consent names the saved source, the target, the scope, the
+// selection and the seal of the rows. The grant names the seal of the
+// plan. A plan that changed after the approval does not match it, and a
+// plan whose source is not the saved source is not the plan at all.
+func checkSwitchApproval(req SwitchApplyRequest) error {
+	consent := req.Consent
+	if consent.Principal == "" {
+		return fmt.Errorf("fileversion: the switch has no consent: %w", ErrApprovalRequired)
+	}
+	if consent.SourceC.CopyID != req.Plan.Copy.CopyID {
+		return fmt.Errorf("fileversion: the consent belongs to the copy %q, the plan names %q: %w",
+			consent.SourceC.CopyID, req.Plan.Copy.CopyID, ErrApprovalRequired)
+	}
+	if consent.SourceV.NodeID != req.Plan.Source {
+		return fmt.Errorf("fileversion: the consent names the source %v, the plan saved %v: %w",
+			consent.SourceV.NodeID, req.Plan.Source, ErrApprovalStale)
+	}
+	if consent.TargetV != req.Plan.Target {
+		return fmt.Errorf("fileversion: the consent names the target %v, the plan names %v: %w",
+			consent.TargetV, req.Plan.Target, ErrApprovalStale)
+	}
+	if consent.ScopeHash != req.Plan.ScopeHash {
+		return fmt.Errorf("fileversion: the consent names the scope %q, the plan names %q: %w",
+			consent.ScopeHash, req.Plan.ScopeHash, ErrApprovalStale)
+	}
+	digest, err := switchSelectionDigest(req.Plan.Selection)
+	if err != nil {
+		return err
+	}
+	if consent.SelectionDigest != digest {
+		return fmt.Errorf("fileversion: the consent names the selection %q, the plan names %q: %w",
+			consent.SelectionDigest, digest, ErrApprovalStale)
+	}
+	if consent.SealDigest != req.Plan.Seal.Digest {
+		return fmt.Errorf("fileversion: the consent names the plan %q, the plan seals %q: %w",
+			consent.SealDigest, req.Plan.Seal.Digest, ErrApprovalStale)
+	}
+	if req.Grant.PlanOrScopeDigest != req.Plan.Seal.Digest {
+		return fmt.Errorf("fileversion: the grant names the plan %q, the plan seals %q: %w",
+			req.Grant.PlanOrScopeDigest, req.Plan.Seal.Digest, ErrApprovalStale)
+	}
+	return nil
+}
+
+// switchSelectionDigest digests the selection of a plan.
+//
+// The digest covers the action, the route, the target, the path and the
+// name of the requested line, so an approval of one selection does not
+// answer for another.
+func switchSelectionDigest(selection Selection) (string, error) {
+	payload, err := encodeCanonical(selection)
+	if err != nil {
+		return "", fmt.Errorf("fileversion: encode the selection of the switch: %w", err)
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// buildSwitchRows builds the rows of the plan of a switch.
+//
+// The rows cover the paths the saved source and the target know. A path
+// the target holds is restored, a path only the source holds is removed,
+// and a path neither of them holds is left alone: a file that leaves the
+// known scope is not a deletion instruction.
+func (w *Workspace) buildSwitchRows(ctx context.Context, seat *Seat, plan SwitchPlan,
+	target []ManifestEntry) ([]switchRow, error) {
+	source, err := w.store.Manifest(ctx, plan.Source)
+	if err != nil {
+		return nil, fmt.Errorf("fileversion: read the source of the switch: %w", err)
+	}
+	desired := map[string]Entry{}
+	for _, entry := range target {
+		desired[entry.Path] = entry.Entry
+	}
+	known := map[string]bool{}
+	for _, entry := range source {
+		known[entry.Path] = true
+	}
+	for name := range desired {
+		known[name] = true
+	}
+	paths := make([]string, 0, len(known))
+	for name := range known {
+		paths = append(paths, name)
+	}
+	slices.Sort(paths)
+	paths = switchSelectionPaths(plan.Selection, paths)
+	var rows []switchRow
+	for _, name := range paths {
+		row, ok, err := w.switchRowFor(ctx, seat, plan, name, desired)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		rows = append(rows, row)
+	}
+	ancestors, err := w.switchAncestorRows(ctx, plan, rows)
+	if err != nil {
+		return nil, err
+	}
+	return append(ancestors, rows...), nil
+}
+
+// switchRowsFromPlan turns the approved rows of a plan into the rows the
+// write service gets.
+//
+// The action of a row is the one action its approval names, and the bytes
+// of a row come from the object store of the target, never from the site.
+func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan) ([]switchRow, error) {
+	rows := make([]switchRow, 0, len(plan.Rows))
+	for _, approved := range plan.Rows {
+		if len(approved.AllowedActions) != 1 {
+			return nil, fmt.Errorf("fileversion: the row of %q names %d actions: %w",
+				approved.Path, len(approved.AllowedActions), ErrInvalid)
+		}
+		row := switchRow{path: approved.Path, action: approved.AllowedActions[0], row: approved}
+		if approved.DesiredF != nil && sameFileState(approved.ExpectedF, *approved.DesiredF) {
+			// The site already holds the content of the target: the row is
+			// checked, it is not written.
+			row.action = ""
+		}
+		switch row.action {
+		case writeActionCreate, writeActionReplace:
+			if approved.DesiredF == nil || approved.DesiredF.Blob == nil {
+				return nil, fmt.Errorf("fileversion: the row of %q names no content: %w",
+					approved.Path, ErrInvalid)
+			}
+			data, err := w.captureBlob(*approved.DesiredF.Blob)
+			if err != nil {
+				return nil, fmt.Errorf("fileversion: read the target object of %q: %w", approved.Path, err)
+			}
+			row.data = data
+			row.mode = approved.DesiredF.Mode
+		case "":
+			// The site already holds the content of the target: the row is
+			// checked, it is not written.
+		case writeActionDelete, writeActionEnsureParent:
+		default:
+			return nil, fmt.Errorf("fileversion: the row of %q takes the action %q: %w",
+				approved.Path, row.action, ErrInvalid)
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+// switchSelectionPaths narrows the paths of the plan to the selection.
+//
+// A single file is one path, a directory is the paths under it, and a
+// whole tree is every path.
+func switchSelectionPaths(selection Selection, paths []string) []string {
+	switch selection.Action {
+	case switchActionSingleFile:
+		return []string{selection.Path}
+	case switchActionDirectory:
+		prefix := strings.TrimSuffix(selection.Path, "/") + "/"
+		var out []string
+		for _, name := range paths {
+			if strings.HasPrefix(name, prefix) {
+				out = append(out, name)
+			}
+		}
+		return out
+	default:
+		return paths
+	}
+}
+
+// switchRowFor builds the row of one path.
+//
+// The row names the state the site holds and the state the target holds.
+// A path the site does not hold is created, a path it holds is replaced
+// and a path the target does not hold is removed. A path the site
+// already holds in the shape of the target is a checked no-write.
+func (w *Workspace) switchRowFor(ctx context.Context, seat *Seat, plan SwitchPlan, name string,
+	desired map[string]Entry) (switchRow, bool, error) {
+	read, err := w.ReadForUpdate(ctx, seat, UpdateRequest{Path: name, Copy: plan.Copy})
+	if err != nil {
+		return switchRow{}, false, err
+	}
+	want, held := desired[name]
+	if !held {
+		if read.Absent {
+			return switchRow{}, false, nil
+		}
+		absent := FileState{Type: fileTypeAbsent}
+		row := PlanRow{
+			Path:           name,
+			AllowedActions: []string{writeActionDelete},
+			ExpectedF:      read.Credential.State,
+			DesiredF:       &absent,
+			ReadID:         read.Credential.ReadID,
+		}
+		return switchRow{path: name, action: writeActionDelete, row: row}, true, nil
+	}
+	blob := want.Hash.String()
+	state := FileState{Type: fileTypeRegular, Blob: &blob, Size: want.Size, Mode: want.Mode}
+	if !read.Absent && sameFileState(read.Credential.State, state) {
+		// The site already holds the content of the target: the row is
+		// checked after the restore, it is not written.
+		row := PlanRow{
+			Path:           name,
+			AllowedActions: []string{writeActionReplace},
+			ExpectedF:      read.Credential.State,
+			DesiredF:       &state,
+			ReadID:         read.Credential.ReadID,
+		}
+		return switchRow{path: name, row: row}, true, nil
+	}
+	data, err := w.captureBlob(blob)
+	if err != nil {
+		return switchRow{}, false, fmt.Errorf("fileversion: read the target object of %q: %w", name, err)
+	}
+	action := writeActionReplace
+	if read.Absent {
+		action = writeActionCreate
+	}
+	row := PlanRow{
+		Path:           name,
+		AllowedActions: []string{action},
+		ExpectedF:      read.Credential.State,
+		DesiredF:       &state,
+		MaxNewBytes:    int64(len(data)),
+		ReadID:         read.Credential.ReadID,
+	}
+	return switchRow{path: name, action: action, row: row, data: data, mode: want.Mode}, true, nil
+}
+
+// switchAncestorRows builds the rows of the missing ancestors.
+//
+// A path whose parent does not exist needs the parent first, and the
+// write service creates exactly one approved component per call. The
+// ancestors are created from the top down, so every one of them has a
+// parent by the time it is created.
+func (w *Workspace) switchAncestorRows(ctx context.Context, plan SwitchPlan,
+	rows []switchRow) ([]switchRow, error) {
+	root, err := openWriteDir(w.path)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	var ancestors []switchRow
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if row.action == writeActionDelete {
+			continue
+		}
+		parent := path.Dir(row.path)
+		if parent == "." || parent == "/" {
+			continue
+		}
+		var missing []string
+		for current := parent; current != "." && current != "/"; current = path.Dir(current) {
+			info, err := root.Lstat(current)
+			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					return nil, fmt.Errorf("fileversion: the ancestor %q of %q may not be stat'ed: %w",
+						current, row.path, err)
+				}
+				missing = append(missing, current)
+				continue
+			}
+			if !info.IsDir() {
+				return nil, fmt.Errorf("fileversion: the ancestor %q of %q is not a directory: %w",
+					current, row.path, ErrUnsupportedPathType)
+			}
+			break
+		}
+		slices.Reverse(missing)
+		for _, name := range missing {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			absent := FileState{Type: fileTypeAbsent}
+			directory := FileState{Type: fileTypeDirectory, Mode: 0o755}
+			ancestors = append(ancestors, switchRow{
+				path:   name,
+				action: writeActionEnsureParent,
+				mode:   0o755,
+				row: PlanRow{
+					Path:              name,
+					AllowedActions:    []string{writeActionEnsureParent},
+					ExpectedF:         absent,
+					DesiredF:          &directory,
+					AllowedNewParents: []string{name},
+					ReadID:            readIDOf(UpdateRequest{Path: name, Copy: plan.Copy}, absent),
+				},
+			})
+		}
+	}
+	return ancestors, nil
+}
+
+// preflightSwitch checks every row of the plan of a switch.
+//
+// The check is all or nothing: the first row that cannot be checked stops
+// the whole plan, and a refused plan wrote nothing.
+//
+// A site path that is a link, a special file or a directory where the
+// target holds a file is refused. A site file that is not in the library
+// is an original nobody verified: the switch may not overwrite it and it
+// may not call it absent either. A site file that is larger than the
+// bound of the scope is refused as well.
+func (w *Workspace) preflightSwitch(ctx context.Context, req SwitchApplyRequest, rows []switchRow) error {
+	root, err := openWriteDir(w.path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	limit := req.Plan.Scope.Rules.MaxFileBytes
+	for _, row := range rows {
+		if row.action == writeActionEnsureParent {
+			// The ancestor has to be missing: the write service creates
+			// exactly one approved component.
+			_, err := root.Lstat(row.path)
+			switch {
+			case err == nil:
+				return fmt.Errorf("fileversion: the ancestor %q exists: %w", row.path, ErrWriteConflict)
+			case errors.Is(err, fs.ErrNotExist):
+				continue
+			default:
+				return fmt.Errorf("fileversion: the ancestor %q may not be stat'ed: %w", row.path, err)
+			}
+		}
+		if req.Plan.Scope.Excluded(row.path) {
+			return fmt.Errorf("fileversion: the path %q is outside the scope of the switch: %w",
+				row.path, ErrUnsupportedPathType)
+		}
+		read, err := w.ReadForUpdate(ctx, req.Seat, UpdateRequest{Path: row.path, Copy: req.Plan.Copy})
+		if err != nil {
+			return err
+		}
+		if read.Credential.State.Type == fileTypeRegular && read.Credential.State.Blob == nil {
+			return fmt.Errorf("fileversion: the file %q is not in the library: %w",
+				row.path, ErrUnreadablePreimage)
+		}
+		if limit > 0 && read.Credential.State.Size > uint64(limit) {
+			return fmt.Errorf("fileversion: the path %q is %d bytes, past the bound %d: %w",
+				row.path, read.Credential.State.Size, limit, ErrOutputLimit)
+		}
+		if !sameFileState(read.Credential.State, row.row.ExpectedF) {
+			return fmt.Errorf("fileversion: the path %q changed under the plan: %w",
+				row.path, ErrStaleRead)
+		}
+	}
+	return nil
+}
+
+// reserveSwitchCapacity reserves the space the materialization needs.
+//
+// The bytes the new content takes, the inodes it needs and the recovery
+// space that protects the old content are allocated before the first
+// write. A sample of the free space is not a reservation.
+func (w *Workspace) reserveSwitchCapacity(ctx context.Context, req SwitchApplyRequest,
+	rows []switchRow) ([]string, error) {
+	if req.Capacity == nil {
+		return nil, fmt.Errorf("fileversion: the switch reserves no capacity: %w", ErrReserveUnavailable)
+	}
+	var need int64
+	var inodes uint64
+	for _, row := range rows {
+		if row.action == writeActionDelete {
+			continue
+		}
+		need += int64(len(row.data))
+		inodes++
+	}
+	allocations := make([]Allocation, 0, 2)
+	for _, class := range []string{"workspace", "recovery"} {
+		arena, ok := req.Capacity.plan.arenaOf(class)
+		if !ok {
+			return nil, fmt.Errorf("fileversion: the %s class has no arena: %w", class, ErrUnsupported)
+		}
+		allocations = append(allocations, Allocation{
+			ReservationID:   switchReservationID(req.Plan.Operation, class),
+			FsID:            arena.FsID,
+			Class:           class,
+			ArenaID:         arena.ArenaID,
+			AllocatedBytes:  need,
+			AllocatedInodes: inodes,
+		})
+	}
+	ask := ReserveAsk{
+		Project:     w.project,
+		OwnerOp:     req.Plan.Operation,
+		Copy:        req.Plan.Copy,
+		Limits:      req.Limits,
+		Allocations: allocations,
+	}
+	out, err := req.Capacity.Reserve(ctx, w.store, string(req.Plan.Operation)+":reserve", ask)
+	if err != nil {
+		return nil, err
+	}
+	return out.ReservationIDs, nil
+}
+
+// commitSwitchStop makes the stop proof of the writers durable.
+//
+// The proof is written under its own operation and names the preparation
+// as its owner: the preparation is the operation whose writers stopped.
+func (w *Workspace) commitSwitchStop(ctx context.Context, req SwitchApplyRequest, proof StopProof) (RecordRef, error) {
+	// The proof names the operation whose writers stopped. The operation
+	// of the switch is the preparation, so an evidence that names no
+	// operation at all belongs to it.
+	if proof.Stop.OperationID == "" {
+		proof.Stop.OperationID = switchPrepareOp(req.Plan.Operation)
+	}
+	ask := &StoppedAsk{
+		Project: w.project,
+		OwnerOp: switchPrepareOp(req.Plan.Operation),
+		Copy:    req.Plan.Copy,
+		Proof:   proof,
+	}
+	out := &StoppedOut{AtUTCns: timeNow().UnixNano()}
+	op := switchPrepareOp(req.Plan.Operation) + ":stopped"
+	var ref RecordRef
+	err := w.withProject(ctx, func(idx *index) error {
+		if _, err := w.appendSwitchRecord(op, ask, out, nil); err != nil {
+			return err
+		}
+		ref = RecordRef{Seq: w.store.idx.seq, Op: string(op), Step: "stopped"}
+		return nil
+	})
+	if err != nil {
+		return RecordRef{}, err
+	}
+	return ref, nil
+}
+
+// switchPlanOp names the operation of the plan parts of a switch.
+//
+// The parts of a plan carry no authority, so they live under an operation
+// of their own: the operation of the switch holds the request alone.
+func switchPlanOp(op OperationID) OperationID { return op + ":plan" }
+
+// switchPrepareOp names the operation of the preparation of a switch.
+//
+// The preparation and the writes of the materialization share it: the
+// write service finds the preparation through the operation of the write.
+func switchPrepareOp(op OperationID) OperationID { return op + ":prepare" }
+
+// switchReservationID names the reservation of one class of a switch.
+//
+// A reservation ID is a file name: it holds the letters, the digits, the
+// dot, the dash and the underscore only.
+func switchReservationID(op OperationID, class string) string {
+	name := strings.ReplaceAll(string(op), ":", "-") + "-" + class
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	return name
+}
+
+// commitRestorePrepared seals the plan of a switch and commits its
+// preparation.
+//
+// The preparation verifies the predicates of the preflight, the seal of
+// the plan and the state of the copy. It pins the saved source, the
+// target and the actual old site objects, and it reserves the line
+// numbers the commit lane needs.
+func (w *Workspace) commitRestorePrepared(ctx context.Context, req SwitchApplyRequest,
+	rows []switchRow, reservations []string) (RecordRef, error) {
+	planRows := make([]PlanRow, 0, len(rows))
+	for _, row := range rows {
+		planRows = append(planRows, row.row)
+	}
+	planID := string(req.Plan.Operation) + ":plan"
+	seal, err := SealPlanRows(planID, planRows)
+	if err != nil {
+		return RecordRef{}, err
+	}
+	siteTree, staged, err := w.switchSiteTree(rows)
+	if err != nil {
+		return RecordRef{}, err
+	}
+	sourceRef, err := w.switchSourceRef(ctx, req.Plan)
+	if err != nil {
+		return RecordRef{}, err
+	}
+	targetRoot, err := w.nodeRoot(ctx, req.Plan.Target.NodeID)
+	if err != nil {
+		return RecordRef{}, fmt.Errorf("fileversion: read the tree of the target: %w", err)
+	}
+	result := NodeImage{Kind: "existing", NodeID: req.Plan.Target.NodeID, Tree: targetRoot.String()}
+	var requirement *ProgramRequirement
+	if req.Load != nil {
+		requirement = &ProgramRequirement{
+			OperationID: req.Load.LoadOp,
+			Target:      req.Load.TargetProgram.EngineeringProjectID,
+			Hash:        req.Load.ExpectedTree,
+		}
+	}
+	var prepared RecordRef
+	err = w.withProject(ctx, func(idx *index) error {
+		partAsk := &PlanPartAsk{
+			Project: w.project,
+			OwnerOp: req.Plan.Operation,
+			PlanID:  planID,
+			Index:   0,
+			Rows:    planRows,
+		}
+		partOut := &PlanPartOut{
+			AtUTCns:  timeNow().UnixNano(),
+			Digest:   planPartDigest(planRows),
+			RowCount: uint64(len(planRows)),
+		}
+		if _, err := w.appendSwitchRecord(switchPlanOp(req.Plan.Operation), partAsk, partOut, nil); err != nil {
+			return err
+		}
+		ask := &RestorePreparedAsk{
+			Project:            w.project,
+			SourceRef:          sourceRef,
+			SourceC:            req.Plan.Copy,
+			OldG:               req.Plan.Generation,
+			NewG:               req.Plan.Generation + 1,
+			P:                  req.Plan.Source,
+			TargetV:            req.Plan.Target,
+			Selection:          req.Plan.Selection,
+			SourceScope:        req.Plan.Scope.Rules,
+			TargetScope:        req.Plan.Scope.Rules,
+			Seal:               seal,
+			SiteBeforeTree:     siteTree,
+			ResultI:            &result,
+			Consent:            req.Consent,
+			ReservationIDs:     reservations,
+			ProgramRequirement: requirement,
+		}
+		out := &RestorePreparedOut{
+			AtUTCns:   timeNow().UnixNano(),
+			SpareLine: idx.nextLine,
+			NewLine:   idx.nextLine + 1,
+		}
+		if _, err := w.appendSwitchRecord(switchPrepareOp(req.Plan.Operation), ask, out, staged); err != nil {
+			return err
+		}
+		prepared = RecordRef{Seq: w.store.idx.seq, Op: string(switchPrepareOp(req.Plan.Operation)), Step: "restore_prepared"}
+		return nil
+	})
+	if err != nil {
+		w.store.discardStaged(staged)
+		return RecordRef{}, err
+	}
+	return prepared, nil
+}
+
+// switchSiteTree builds the tree of the old site objects.
+//
+// The tree holds the bytes the site really holds, not the bytes a paired
+// export holds: a program export does not protect the bytes on the disk.
+func (w *Workspace) switchSiteTree(rows []switchRow) (string, map[Hash]stagedObject, error) {
+	changes := make([]Change, 0, len(rows))
+	for _, row := range rows {
+		if row.action == "" {
+			// The site already holds the content of the target: the row
+			// destroys nothing, so its bytes need no recovery reference.
+			continue
+		}
+		if row.row.ExpectedF.Type != fileTypeRegular || row.row.ExpectedF.Blob == nil {
+			continue
+		}
+		hash, err := parseHash(*row.row.ExpectedF.Blob)
+		if err != nil {
+			return "", nil, err
+		}
+		data, err := w.captureBlob(*row.row.ExpectedF.Blob)
+		if err != nil {
+			return "", nil, fmt.Errorf("fileversion: read the old site object of %q: %w", row.path, err)
+		}
+		changes = append(changes, Change{
+			Path: row.path,
+			Src:  Source{Data: data},
+			Hash: hash,
+			Mode: row.row.ExpectedF.Mode,
+		})
+	}
+	staged, root, err := w.store.nodeStage(NodeRequest{Changes: changes}, nodeState{parentRoot: emptyTreeHash})
+	if err != nil {
+		return "", nil, fmt.Errorf("fileversion: stage the old site tree: %w", err)
+	}
+	return root.String(), staged, nil
+}
+
+// switchSourceRef returns the reference of the boundary save of the
+// source of a switch.
+func (w *Workspace) switchSourceRef(ctx context.Context, plan SwitchPlan) (RecordRef, error) {
+	var ref RecordRef
+	err := w.store.withReadIndex(ctx, func(idx *index) error {
+		info, ok := idx.ext.records[recordKey(string(plan.Operation)+":source", "boundary_saved")]
+		if !ok {
+			return fmt.Errorf("fileversion: the switch %q has no source save: %w", plan.Operation, ErrNotFound)
+		}
+		ref = RecordRef{Seq: info.Seq, Op: string(plan.Operation) + ":source", Step: "boundary_saved"}
+		return nil
+	})
+	return ref, err
+}
+
+// materializeSwitch runs the rows of a switch through the write service.
+//
+// The rows run one after the other. A row whose site changed under the
+// plan is refused before it is written, and a write that the service
+// refuses stops the materialization: the earlier writes stay real and
+// the completion does not happen.
+func (w *Workspace) materializeSwitch(ctx context.Context, req SwitchApplyRequest,
+	rows []switchRow) ([]WriteReceipt, error) {
+	var receipts []WriteReceipt
+	for i, row := range rows {
+		ordinal := uint64(i + 1)
+		if row.action == "" {
+			continue
+		}
+		read, err := w.switchRead(ctx, req, row)
+		if err != nil {
+			return receipts, err
+		}
+		request := WriteRequest{
+			Operation: switchPrepareOp(req.Plan.Operation),
+			Ordinal:   ordinal,
+			Row:       row.row,
+			Read:      read,
+			Grant:     req.Grant,
+			Limits:    req.Limits,
+			Data:      row.data,
+			Mode:      row.mode,
+		}
+		var receipt WriteReceipt
+		switch row.action {
+		case writeActionCreate:
+			receipt, err = w.Create(ctx, req.Seat, request)
+		case writeActionReplace:
+			receipt, err = w.Replace(ctx, req.Seat, request)
+		case writeActionDelete:
+			receipt, err = w.Delete(ctx, req.Seat, request)
+		case writeActionEnsureParent:
+			receipt, err = w.EnsureParent(ctx, req.Seat, request)
+		default:
+			err = fmt.Errorf("fileversion: the row of %q takes no action: %w", row.path, ErrInvalid)
+		}
+		if receipt.Operation != "" {
+			receipts = append(receipts, receipt)
+		}
+		if err != nil {
+			return receipts, err
+		}
+	}
+	return receipts, nil
+}
+
+// switchRead reads the credential of one row.
+//
+// A row that creates a missing ancestor has no file to read: the
+// credential stands for the witnessed absence of the path. Every other
+// row is read again and the state has to be the state the plan sealed.
+func (w *Workspace) switchRead(ctx context.Context, req SwitchApplyRequest, row switchRow) (ReadCredential, error) {
+	if row.action == writeActionEnsureParent {
+		state := FileState{Type: fileTypeAbsent}
+		return ReadCredential{
+			ReadID:    readIDOf(UpdateRequest{Path: row.path, Copy: req.Plan.Copy}, state),
+			HostRunNo: req.Plan.Copy.Generation,
+			Copy:      req.Plan.Copy,
+			Path:      row.path,
+			State:     state,
+		}, nil
+	}
+	read, err := w.ReadForUpdate(ctx, req.Seat, UpdateRequest{Path: row.path, Copy: req.Plan.Copy})
+	if err != nil {
+		return ReadCredential{}, err
+	}
+	if !sameFileState(read.Credential.State, row.row.ExpectedF) {
+		return ReadCredential{}, fmt.Errorf("fileversion: the path %q changed under the plan: %w",
+			row.path, ErrStaleRead)
+	}
+	return read.Credential, nil
+}
+
+// checkSwitchResult checks the final state of the selected paths.
+//
+// The check covers the paths that changed and the paths that did not: a
+// target entry that was already there has to be there as well, and a path
+// the restore removed has to be gone. A path that holds a third state
+// stops the completion.
+func (w *Workspace) checkSwitchResult(ctx context.Context, req SwitchApplyRequest, rows []switchRow) error {
+	for _, row := range rows {
+		if row.action == writeActionEnsureParent || row.row.DesiredF == nil {
+			continue
+		}
+		read, err := w.ReadForUpdate(ctx, req.Seat, UpdateRequest{Path: row.path, Copy: req.Plan.Copy})
+		if err != nil {
+			return fmt.Errorf("fileversion: the path %q may not be read after the switch: %w", row.path, err)
+		}
+		if !sameFileState(read.Credential.State, *row.row.DesiredF) {
+			return fmt.Errorf("fileversion: the path %q holds a third state: %w", row.path, ErrWriteConflict)
+		}
+	}
+	return nil
+}
+
+// writeReceiptRefs names the durable receipts of the writes of a switch.
+func writeReceiptRefs(op OperationID, writes []WriteReceipt) []RecordRef {
+	refs := make([]RecordRef, 0, len(writes))
+	for _, write := range writes {
+		refs = append(refs, RecordRef{
+			Op:   writeOpID(op, writePurposeReceipt, write.Ordinal),
+			Step: writePurposeReceipt,
+		})
+	}
+	return refs
+}

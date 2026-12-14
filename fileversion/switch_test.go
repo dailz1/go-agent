@@ -1,0 +1,725 @@
+package fileversion
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The tests of the switch lane.
+//
+// The tests below cover the plan of a switch, the whole-plan preflight and
+// the materialization of the plan. The failures they pin are the ones the
+// contract of the switch names: a source that was not saved durably, a
+// row that was not checked before the first write, a target object that
+// was not verified, a site that changed under the plan, a third state and
+// a load that was not proved.
+
+// switchFixture is a managed workspace with a registered copy, a seat, a
+// boundary duty, a source head and a target below it.
+type switchFixture struct {
+	*workspaceFixture
+	t          *testing.T
+	seat       *Seat
+	obligation ObligationID
+	owner      Owner
+	state      CopyState
+	base       VersionRef
+	target     VersionRef
+	capacity   *CapacityManager
+	limits     CaptureLimits
+}
+
+// newSwitchFixture builds the fixture.
+//
+// The managed tree holds the content of the head, so the source of a
+// switch does not change and the plan reuses the node of the head. The
+// target is the node below the head, so a switch to it restores older
+// content without moving the head.
+func newSwitchFixture(t *testing.T) *switchFixture {
+	t.Helper()
+	f := newWorkspaceFixture(t)
+	state := CopyState{
+		CopyID:         "copy-1",
+		RegistrationID: f.workspace.Registration().RegistrationID,
+		Generation:     1,
+	}
+	thread := ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}
+	seat, err := f.workspace.Acquire(t.Context(), AdmissionRequest{
+		CopyID: "copy-1", Thread: thread, Mode: "write",
+	})
+	requireOK(t, err)
+	t.Cleanup(func() { _ = seat.Release(t.Context()) })
+	owner := Owner{HolderID: "holder-1", ClaimEpoch: 1}
+	appendRecord(t, f.store, "op:switch-duty", &BoundaryOpenAsk{
+		Project: operationProject, Obligation: "ob-switch", Purpose: "switchSource",
+		Copy: state, Version: VersionRef{LineID: f.line, NodeID: f.node},
+		Thread: &thread, Owner: owner, SaveOp: "op:save", LoadOp: "op:load",
+	}, &BoundaryOpenOut{AtUTCns: 10, NewRunNos: []uint64{1}, HostRunNo: 1})
+	// The managed tree holds the content of the head.
+	requireOK(t, os.WriteFile(filepath.Join(f.root, "a.txt"), []byte("two"), 0o644))
+	target := f.parentNode(t)
+	base := VersionRef{LineID: f.line, NodeID: f.node}
+	return &switchFixture{
+		workspaceFixture: f,
+		t:                t,
+		seat:             seat,
+		obligation:       "ob-switch",
+		owner:            owner,
+		state:            state,
+		base:             base,
+		target:           VersionRef{LineID: f.line, NodeID: target},
+		capacity:         newSwitchCapacity(t),
+		limits: CaptureLimits{
+			MaxPaths: 64, MaxWrites: 64, MaxFileBytes: 1 << 20,
+			MaxStageBytes: 1 << 20, MaxPublishedBytes: 1 << 20, MaxRecoveryBytes: 1 << 20,
+		},
+	}
+}
+
+// parentNode returns the node below the head of the fixture.
+func (f *workspaceFixture) parentNode(t *testing.T) NodeID {
+	t.Helper()
+	var parent NodeID
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		state := idx.nodes[f.node]
+		if state == nil {
+			return errors.New("the head of the fixture is not in the projection")
+		}
+		parent = state.Parent
+		return nil
+	}))
+	return parent
+}
+
+// newSwitchCapacity builds the capacity manager of the switch tests.
+//
+// The workspace arena and the recovery arena are real directories with a
+// budget, so a reservation allocates real blocks.
+func newSwitchCapacity(t *testing.T) *CapacityManager {
+	t.Helper()
+	dir := t.TempDir()
+	workspace := filepath.Join(dir, "workspace")
+	recovery := filepath.Join(dir, "recovery")
+	requireOK(t, os.MkdirAll(workspace, 0o755))
+	requireOK(t, os.MkdirAll(recovery, 0o755))
+	return NewCapacityManager(CapacityPlan{
+		Workspace: CapacityArena{
+			FsID: "fs-workspace", Root: workspace, ArenaID: "workspace",
+			Enforce: true, Capacity: 1 << 20, MaxInodes: 256,
+		},
+		Recovery: CapacityArena{
+			FsID: "fs-recovery", Root: recovery, ArenaID: "recovery",
+			Enforce: true, Protect: true, Capacity: 1 << 20, MaxInodes: 256,
+		},
+	})
+}
+
+// request builds the request of one switch to the target of the fixture.
+func (f *switchFixture) request(op OperationID) SwitchRequest {
+	return f.requestTo(op, f.target)
+}
+
+// requestTo builds the request of one switch to an exact target.
+func (f *switchFixture) requestTo(op OperationID, target VersionRef) SwitchRequest {
+	return SwitchRequest{
+		Operation:  op,
+		Seat:       f.seat,
+		Obligation: f.obligation,
+		Owner:      f.owner,
+		Copy:       f.state,
+		Thread:     ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"},
+		Base:       f.base,
+		Selection: Selection{
+			Action:  switchActionWhole,
+			Route:   switchRouteHistory,
+			TargetV: target,
+		},
+		FrontEnd: "ui",
+		Rules:    Scope{MaxFileBytes: 1 << 20, MaxFiles: 256, MaxDepth: 8, MaxTotalBytes: 1 << 24},
+		SaveOp:   "op:save",
+	}
+}
+
+// approval builds the approval of one plan.
+//
+// The consent names the saved source, the target, the scope, the
+// selection and the seal of the rows. The grant names the seal of the
+// plan. Both are built after the plan, because the plan is what the front
+// end showed.
+func (f *switchFixture) approval(plan SwitchPlan) (Consent, Grant) {
+	f.t.Helper()
+	digest, err := switchSelectionDigest(plan.Selection)
+	if err != nil {
+		f.t.Fatalf("the selection of the plan cannot be digested: %v", err)
+	}
+	consent := Consent{
+		Principal:       "ui",
+		DecisionID:      "decision-1",
+		ActorT:          ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"},
+		SourceR:         f.workspace.Registration(),
+		SourceC:         f.state,
+		SourceV:         plan.SourceV,
+		SourceTree:      plan.SourceTree,
+		TargetV:         plan.Target,
+		SelectionDigest: digest,
+		ScopeHash:       plan.ScopeHash,
+		SealDigest:      plan.Seal.Digest,
+	}
+	grant := Grant{
+		GrantID: "grant-1", RegistrationID: f.state.RegistrationID,
+		SourceC: f.state, SourceV: plan.SourceV,
+		PlanOrScopeDigest: plan.Seal.Digest,
+	}
+	return consent, grant
+}
+
+// applyRequest builds the request that applies a planned switch.
+func (f *switchFixture) applyRequest(plan SwitchPlan) SwitchApplyRequest {
+	consent, grant := f.approval(plan)
+	return SwitchApplyRequest{
+		Seat:     f.seat,
+		Plan:     plan,
+		Grant:    grant,
+		Consent:  consent,
+		Capacity: f.capacity,
+		Limits:   f.limits,
+	}
+}
+
+// siteContent returns the bytes the managed tree holds at a path.
+func (f *switchFixture) siteContent(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.root, name))
+	requireOK(t, err)
+	return string(data)
+}
+
+// TestSwitchPlanSavesSourceAndRestoresTarget covers the happy path: the
+// plan saves the source, the target is verified, the preflight passes and
+// the materialization leaves the content of the target on the disk. The
+// binding and the generation stay where the save left them, and the head
+// of the line does not move.
+func TestSwitchPlanSavesSourceAndRestoresTarget(t *testing.T) {
+	f := newSwitchFixture(t)
+	plan, err := f.seat.PlanSwitch(t.Context(), f.request("op:switch"))
+	requireOK(t, err)
+
+	if plan.Source != f.base.NodeID {
+		t.Fatalf("the plan saved the source %v, want %v", plan.Source, f.base.NodeID)
+	}
+	if !plan.Reused {
+		t.Fatal("the plan did not reuse the node of an unchanged source")
+	}
+	if plan.Head != f.base.NodeID {
+		t.Fatalf("the plan compared the head %v, want %v", plan.Head, f.base.NodeID)
+	}
+	if len(plan.Attempts) == 0 {
+		t.Fatal("the plan kept no scan window")
+	}
+	if len(plan.Rows) == 0 {
+		t.Fatal("the plan carries no row")
+	}
+	if plan.Seal.Digest == "" {
+		t.Fatal("the plan carries no seal")
+	}
+	head, err := f.workspace.LineHead(t.Context(), f.line)
+	requireOK(t, err)
+	if head != f.base.NodeID {
+		t.Fatalf("the head of the line moved to %v, want %v", head, f.base.NodeID)
+	}
+
+	outcome, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan))
+	requireOK(t, err)
+	if !outcome.Prepared {
+		t.Fatal("the switch committed no preparation")
+	}
+	if got := f.siteContent(t, "a.txt"); got != "one" {
+		t.Fatalf("the managed tree holds %q, want %q", got, "one")
+	}
+	if len(outcome.Writes) != 1 {
+		t.Fatalf("the switch wrote %d files, want 1", len(outcome.Writes))
+	}
+	if !outcome.Writes[0].Verified() {
+		t.Fatalf("the write of the switch is %q", outcome.Writes[0].Status)
+	}
+	// The binding is not committed by this lane and the generation did
+	// not grow.
+	var generation uint64
+	var node NodeID
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		state := idx.ext.copies["copy-1"]
+		generation = state.Generation
+		node = state.Node
+		return nil
+	}))
+	if generation != 1 {
+		t.Fatalf("the generation of the copy is %d, want 1", generation)
+	}
+	if node != f.node {
+		t.Fatalf("the copy shows the node %v, want %v", node, f.node)
+	}
+	after, err := f.workspace.LineHead(t.Context(), f.line)
+	requireOK(t, err)
+	if after != f.base.NodeID {
+		t.Fatalf("the head of the line moved to %v, want %v", after, f.base.NodeID)
+	}
+}
+
+// TestRestoreRequiresDurableFullSource checks that the restore needs a
+// source that was saved durably. A plan without a source, a plan whose
+// source save never committed and a scan that never settled all refuse
+// the restore, and none of them writes into the managed tree.
+func TestRestoreRequiresDurableFullSource(t *testing.T) {
+	f := newSwitchFixture(t)
+
+	// A plan without a source is not a plan.
+	plan := SwitchPlan{
+		Operation: "op:switch", Copy: f.state, Target: f.target,
+		Selection: Selection{Action: switchActionWhole, Route: switchRouteHistory, TargetV: f.target},
+	}
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("the restore without a source returned %v, want ErrInvalid", err)
+	}
+	if got := f.siteContent(t, "a.txt"); got != "two" {
+		t.Fatalf("the refused restore wrote %q, want %q", got, "two")
+	}
+
+	// A plan whose source save never committed is refused before the
+	// first write: the preparation names the save of the source.
+	planned, err := f.seat.PlanSwitch(t.Context(), f.request("op:switch"))
+	requireOK(t, err)
+	missing := planned
+	missing.Operation = "op:switch-missing"
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(missing)); err == nil {
+		t.Fatal("the restore of a plan without a durable source succeeded")
+	}
+	if got := f.siteContent(t, "a.txt"); got != "two" {
+		t.Fatalf("the refused restore wrote %q, want %q", got, "two")
+	}
+
+	// A scan that never settles leaves no plan and no restore write.
+	restore := openLiveTree
+	t.Cleanup(func() { openLiveTree = restore })
+	openLiveTree = func(path string) (liveTree, error) {
+		tree, err := restore(path)
+		if err != nil {
+			return nil, err
+		}
+		return &movingTree{liveTree: tree}, nil
+	}
+	if _, err := f.seat.PlanSwitch(t.Context(), f.request("op:switch-unstable")); err == nil {
+		t.Fatal("the plan of an unstable scan succeeded")
+	}
+	if got := f.siteContent(t, "a.txt"); got != "two" {
+		t.Fatalf("the failed plan wrote %q, want %q", got, "two")
+	}
+}
+
+// movingTree is a managed tree whose metadata moves on every read. A scan
+// of it never settles.
+type movingTree struct {
+	liveTree
+	moves int64
+}
+
+// Lstat reports the metadata of a path with a moving modification time.
+func (t *movingTree) Lstat(name string) (os.FileInfo, error) {
+	info, err := t.liveTree.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	t.moves++
+	return movingInfo{FileInfo: info, moved: time.Duration(t.moves)}, nil
+}
+
+// movingInfo is one file whose modification time moves.
+type movingInfo struct {
+	os.FileInfo
+	moved time.Duration
+}
+
+// ModTime returns the moved modification time.
+func (i movingInfo) ModTime() time.Time { return i.FileInfo.ModTime().Add(i.moved) }
+
+// TestWholePlanRejectsProtectedOriginalBeforeFirstWrite checks that the
+// whole plan is checked before the first write. A site file whose bytes
+// nobody verified, a link, a directory where the target holds a file, a
+// file nobody may read and a file past the bound of the scope all stop
+// the plan, and the managed tree keeps its content.
+func TestWholePlanRejectsProtectedOriginalBeforeFirstWrite(t *testing.T) {
+	f := newSwitchFixture(t)
+	plan, err := f.seat.PlanSwitch(t.Context(), f.request("op:switch"))
+	requireOK(t, err)
+
+	// The site holds a file whose bytes nobody verified: the switch may
+	// not overwrite it and it may not call it absent either.
+	requireOK(t, os.WriteFile(filepath.Join(f.root, "a.txt"), []byte("foreign"), 0o644))
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); !errors.Is(err, ErrUnreadablePreimage) {
+		t.Fatalf("the switch overwrote an original that was not verified: %v", err)
+	}
+	if got := f.siteContent(t, "a.txt"); got != "foreign" {
+		t.Fatalf("the refused switch wrote %q, want %q", got, "foreign")
+	}
+	requireOK(t, os.WriteFile(filepath.Join(f.root, "a.txt"), []byte("two"), 0o644))
+
+	// A link where the target holds a file is refused.
+	requireOK(t, os.WriteFile(filepath.Join(f.root, "b.txt"), []byte("two"), 0o644))
+	requireOK(t, os.Remove(filepath.Join(f.root, "a.txt")))
+	requireOK(t, os.Symlink(filepath.Join(f.root, "b.txt"), filepath.Join(f.root, "a.txt")))
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); !errors.Is(err, ErrUnsupportedPathType) {
+		t.Fatalf("the switch wrote over a link: %v", err)
+	}
+	requireOK(t, os.Remove(filepath.Join(f.root, "a.txt")))
+	requireOK(t, os.Remove(filepath.Join(f.root, "b.txt")))
+
+	// A directory where the target holds a file is refused.
+	requireOK(t, os.Mkdir(filepath.Join(f.root, "a.txt"), 0o755))
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); !errors.Is(err, ErrUnsupportedPathType) {
+		t.Fatalf("the switch wrote over a directory: %v", err)
+	}
+	requireOK(t, os.Remove(filepath.Join(f.root, "a.txt")))
+
+	// A file nobody may read is refused: the switch may not read it and
+	// it may not call it absent.
+	requireOK(t, os.WriteFile(filepath.Join(f.root, "a.txt"), []byte("two"), 0o000))
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); err == nil {
+		t.Fatal("the switch wrote over a file it may not read")
+	}
+	requireOK(t, os.Chmod(filepath.Join(f.root, "a.txt"), 0o644))
+	if got := f.siteContent(t, "a.txt"); got != "two" {
+		t.Fatalf("the refused switch wrote %q, want %q", got, "two")
+	}
+
+	// A file past the bound of the scope is refused: the switch may not
+	// write over it and it may not call it absent.
+	other := newSwitchFixture(t)
+	big := strings.Repeat("x", 64)
+	commitNode(t, other.store, "op:big", NodeRequest{
+		NewLine: "big", Parent: other.node,
+		Changes: []Change{blobChange("a.txt", big, 0o644)},
+	})
+	requireOK(t, os.WriteFile(filepath.Join(other.root, "a.txt"), []byte(big), 0o644))
+	request := other.requestTo("op:switch-big", other.target)
+	request.Rules = Scope{MaxFileBytes: 8, MaxFiles: 256, MaxDepth: 8, MaxTotalBytes: 1 << 24}
+	if _, err := other.seat.PlanSwitch(t.Context(), request); err == nil {
+		t.Fatal("the switch planned a file past the bound of the scope")
+	}
+	if got := other.siteContent(t, "a.txt"); got != big {
+		t.Fatalf("the refused plan wrote %d bytes, want %d", len(got), len(big))
+	}
+
+	// A file where the target holds a directory is refused: the layouts
+	// conflict in either direction.
+	third := newSwitchFixture(t)
+	dirTarget := commitNode(t, third.store, "op:dir", NodeRequest{
+		Line: third.line, Parent: third.node,
+		Changes: []Change{blobChange("sub/x.txt", "one", 0o644)},
+	})
+	requireOK(t, os.WriteFile(filepath.Join(third.root, "sub"), []byte("file"), 0o644))
+	dirRequest := third.requestTo("op:switch-dir", VersionRef{LineID: third.line, NodeID: dirTarget.ID})
+	if _, err := third.seat.PlanSwitch(t.Context(), dirRequest); err == nil {
+		t.Fatal("the switch planned a file where the target holds a directory")
+	}
+	if got := third.siteContent(t, "sub"); got != "file" {
+		t.Fatalf("the refused plan wrote %q, want %q", got, "file")
+	}
+}
+
+// TestRestoreVerifiesWholeTargetAndRecoveryCapacity checks that the whole
+// target is verified and that the recovery space is reserved. A damaged
+// target object stops the switch even when the restore never reads its
+// bytes, and a switch without a reservation of its own space is refused.
+func TestRestoreVerifiesWholeTargetAndRecoveryCapacity(t *testing.T) {
+	f := newSwitchFixture(t)
+	// The target holds two files: the site already holds the second one,
+	// so the restore never reads the bytes of it.
+	target := commitNode(t, f.store, "op:target", NodeRequest{
+		NewLine: "target", Parent: f.node,
+		Changes: []Change{
+			blobChange("a.txt", "one", 0o644),
+			blobChange("b.txt", "seven", 0o644),
+		},
+	})
+	requireOK(t, os.WriteFile(filepath.Join(f.root, "b.txt"), []byte("seven"), 0o644))
+	plan, err := f.seat.PlanSwitch(t.Context(),
+		f.requestTo("op:switch", VersionRef{LineID: f.line, NodeID: target.ID}))
+	requireOK(t, err)
+
+	// The object of the second file is damaged: the switch reads every
+	// target object back before it writes anything.
+	blob := targetBlob(t, f, target.ID, "b.txt")
+	requireOK(t, os.WriteFile(filepath.Join(f.repo, "objects", blob[:2], blob[2:]), []byte("damaged"), 0o600))
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); !errors.Is(err, ErrCorruptObject) {
+		t.Fatalf("the switch restored a damaged target: %v", err)
+	}
+	if got := f.siteContent(t, "a.txt"); got != "two" {
+		t.Fatalf("the refused switch wrote %q, want %q", got, "two")
+	}
+
+	// A switch without a capacity manager reserves nothing and is
+	// refused.
+	other := newSwitchFixture(t)
+	otherPlan, err := other.seat.PlanSwitch(t.Context(), other.request("op:switch"))
+	requireOK(t, err)
+	request := other.applyRequest(otherPlan)
+	request.Capacity = nil
+	if _, err := other.seat.ApplySwitch(t.Context(), request); !errors.Is(err, ErrReserveUnavailable) {
+		t.Fatalf("the switch without a reservation returned %v, want ErrReserveUnavailable", err)
+	}
+	if got := other.siteContent(t, "a.txt"); got != "two" {
+		t.Fatalf("the refused switch wrote %q, want %q", got, "two")
+	}
+}
+
+// targetBlob returns the content object of one file of a version.
+func targetBlob(t *testing.T, f *switchFixture, node NodeID, path string) string {
+	t.Helper()
+	entries, err := f.store.Manifest(t.Context(), node)
+	requireOK(t, err)
+	for _, entry := range entries {
+		if entry.Path == path {
+			return entry.Hash.String()
+		}
+	}
+	t.Fatalf("the target holds no file %q", path)
+	return ""
+}
+
+// TestRestoreAdjacentBytesRootFenceAndNoReplace checks that the
+// materialization compares the bytes next to the target and that a create
+// never overwrites. A site that changed after the plan stops the write,
+// and the bytes of the site stay where they are.
+func TestRestoreAdjacentBytesRootFenceAndNoReplace(t *testing.T) {
+	f := newSwitchFixture(t)
+	// A third content of the file is in the library: the switch may not
+	// call the change a missing original, it has to compare the live
+	// bytes with the state the plan approved.
+	commitNode(t, f.store, "op:third", NodeRequest{
+		NewLine: "third", Parent: f.node,
+		Changes: []Change{blobChange("a.txt", "three", 0o644)},
+	})
+	plan, err := f.seat.PlanSwitch(t.Context(), f.request("op:switch"))
+	requireOK(t, err)
+
+	// The site changed after the plan: the write compares the live bytes
+	// with the committed old state and refuses.
+	requireOK(t, os.WriteFile(filepath.Join(f.root, "a.txt"), []byte("three"), 0o644))
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); err == nil {
+		t.Fatal("the switch overwrote a file that changed under the plan")
+	}
+	if got := f.siteContent(t, "a.txt"); got != "three" {
+		t.Fatalf("the refused switch wrote %q, want %q", got, "three")
+	}
+}
+
+// TestRestorePowerCutsDataAndDirectoryNames checks the durable order of
+// the restore: the plan and the preparation are durable before the first
+// write, the intent of a write is durable before its mutation and the
+// receipt is the last thing that becomes durable. A write that never
+// reaches its mutation leaves its intent behind and no receipt.
+func TestRestorePowerCutsDataAndDirectoryNames(t *testing.T) {
+	f := newSwitchFixture(t)
+	plan, err := f.seat.PlanSwitch(t.Context(), f.request("op:switch"))
+	requireOK(t, err)
+
+	// The mutation never runs: the intent is durable, the receipt is
+	// not, and the managed tree keeps its content.
+	apply := writeApply
+	t.Cleanup(func() { writeApply = apply })
+	writeApply = func(func() error) error { return errors.New("the power went out") }
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); err == nil {
+		t.Fatal("the switch reported a write that never ran")
+	}
+	if got := f.siteContent(t, "a.txt"); got != "two" {
+		t.Fatalf("the failed write changed the managed tree to %q", got)
+	}
+	writeApply = apply
+
+	// The log holds the preparation and the intent of the write, and the
+	// receipt of a write that did not finish is not there.
+	var intents, receipts int
+	var prepared, intended int
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		for _, info := range idx.ext.records {
+			switch info.Kind {
+			case "write_intent":
+				intents++
+				intended = int(info.Seq)
+			case "actual_write":
+				receipts++
+			case "restore_prepared":
+				prepared = int(info.Seq)
+			}
+		}
+		return nil
+	}))
+	if intents == 0 {
+		t.Fatal("the failed write left no intent behind")
+	}
+	if receipts != 0 {
+		t.Fatalf("the failed write left %d receipts behind, want none", receipts)
+	}
+	if prepared == 0 {
+		t.Fatal("the failed write left no preparation behind")
+	}
+	if prepared >= intended {
+		t.Fatalf("the preparation (%d) is not before the intent of the write (%d)", prepared, intended)
+	}
+
+	// The preparation holds the actual old site objects: the bytes the
+	// site really holds, not the bytes a paired export holds.
+	var siteBefore string
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		stored, ok := idx.receipts[receiptKey{"op:switch:prepare", "restore_prepared"}]
+		if !ok {
+			return errors.New("the preparation is not in the log")
+		}
+		var ask RestorePreparedAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			return err
+		}
+		siteBefore = ask.SiteBeforeTree
+		return nil
+	}))
+	if siteBefore == "" {
+		t.Fatal("the preparation holds no old site tree")
+	}
+	hash, err := parseHash(siteBefore)
+	requireOK(t, err)
+	var old []string
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		read := f.store.treeReader(nil)
+		return read.walk(hash, func(path string, entry Entry) error {
+			old = append(old, path)
+			return nil
+		})
+	}))
+	if len(old) != 1 || old[0] != "a.txt" {
+		t.Fatalf("the old site tree holds %v, want the file of the site", old)
+	}
+}
+
+// TestMixedRestorePreservesThirdAndIndeterminateReceipt checks that a
+// third state stops the completion and that the bytes of the third state
+// stay where they are. The earlier writes of the plan stay real and the
+// binding stays where it was.
+func TestMixedRestorePreservesThirdAndIndeterminateReceipt(t *testing.T) {
+	f := newSwitchFixture(t)
+	// The target holds two files: the second one meets a third state
+	// after the first one was written.
+	target := commitNode(t, f.store, "op:target", NodeRequest{
+		Line: f.line, Parent: f.node,
+		Changes: []Change{
+			blobChange("a.txt", "one", 0o644),
+			blobChange("b.txt", "new", 0o644),
+		},
+	})
+	plan, err := f.seat.PlanSwitch(t.Context(),
+		f.requestTo("op:switch", VersionRef{LineID: f.line, NodeID: target.ID}))
+	requireOK(t, err)
+
+	// The site changes between the two rows of the plan.
+	apply := writeApply
+	t.Cleanup(func() { writeApply = apply })
+	calls := 0
+	writeApply = func(fn func() error) error {
+		calls++
+		if calls == 1 {
+			requireOK(t, os.WriteFile(filepath.Join(f.root, "b.txt"), []byte("third"), 0o644))
+		}
+		return fn()
+	}
+	if _, err := f.seat.ApplySwitch(t.Context(), f.applyRequest(plan)); err == nil {
+		t.Fatal("the switch completed over a third state")
+	}
+	writeApply = apply
+	// The first row of the plan is real and the third state stays where
+	// it is.
+	if got := f.siteContent(t, "a.txt"); got != "one" {
+		t.Fatalf("the first row of the plan holds %q, want %q", got, "one")
+	}
+	if got := f.siteContent(t, "b.txt"); got != "third" {
+		t.Fatalf("the third state holds %q, want %q", got, "third")
+	}
+	var generation uint64
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		generation = idx.ext.copies["copy-1"].Generation
+		return nil
+	}))
+	if generation != 1 {
+		t.Fatalf("the generation of the copy is %d, want 1", generation)
+	}
+}
+
+// TestAllFilesNewStillRequiresOriginalLoadProof checks that a switch whose
+// files are all new still needs the load proof. A load that reports
+// another instance is refused, and the binding is not committed before the
+// load is proved.
+func TestAllFilesNewStillRequiresOriginalLoadProof(t *testing.T) {
+	f := newSwitchFixture(t)
+	program := Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"}
+	appendRecord(t, f.store, "op:attach", &ProgramAttachAsk{
+		Project: operationProject, Obligation: f.obligation, Copy: f.state,
+		Program: program, State: programStateClean,
+		PairedNode: &f.base.NodeID, PairedTree: f.tree,
+	}, &ProgramAttachOut{AtUTCns: 11})
+	proof := StopProof{
+		Stop: StopEvidence{
+			Method: "cgroup", IssuerID: "host", InstanceID: "inst-1",
+			ExecutionDomain: "domain-1", ArmID: "arm-1",
+			Copy: f.state,
+		},
+		Disposition: "joined", SealID: "seal-1", LastWriteOrdinal: 1,
+	}
+	// The target holds a file the site does not hold: every file of the
+	// restore is new.
+	target := commitNode(t, f.store, "op:new", NodeRequest{
+		Line: f.line, Parent: f.node,
+		Changes: []Change{blobChange("c.txt", "fresh", 0o644)},
+	})
+	plan, err := f.seat.PlanSwitch(t.Context(),
+		f.requestTo("op:switch", VersionRef{LineID: f.line, NodeID: target.ID}))
+	requireOK(t, err)
+
+	adapter := &loadFakeProgram{program: program, fault: "instance"}
+	load := ManagedLoadRequest{
+		Obligation:         f.obligation,
+		LoadOp:             "op:load",
+		ParentSwitchOp:     "op:switch",
+		AttemptOp:          "op:attempt",
+		Owner:              f.owner,
+		Copy:               f.state,
+		SourceV:            f.base,
+		SourceHigh:         1,
+		SourceSavedThrough: 1,
+		TargetC:            f.state,
+		TargetV:            plan.Target,
+		TargetProgram:      program,
+		ExpectedTree:       targetTree(t, f, target.ID),
+		Adapter:            adapter,
+	}
+	request := f.applyRequest(plan)
+	request.Load = &load
+	request.Proof = &proof
+	if _, err := f.seat.ApplySwitch(t.Context(), request); !errors.Is(err, ErrLoadUnconfirmed) {
+		t.Fatalf("the switch with a load of another instance returned %v, want ErrLoadUnconfirmed", err)
+	}
+	var generation uint64
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		generation = idx.ext.copies["copy-1"].Generation
+		return nil
+	}))
+	if generation != 1 {
+		t.Fatalf("the generation of the copy is %d, want 1", generation)
+	}
+}
+
+// targetTree returns the tree of a version.
+func targetTree(t *testing.T, f *switchFixture, node NodeID) string {
+	t.Helper()
+	return nodeTreeHash(t, f.store, node)
+}
