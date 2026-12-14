@@ -478,6 +478,12 @@ func (idx *index) appliedForkChain(r record, ask *AppliedAsk, out *AppliedOut) (
 	if ask.SpareLine == nil || *ask.SpareLine != pending.SpareLine {
 		return chain, fmt.Errorf("the spare line of the record is not the reserved one")
 	}
+	// The branch is published on the reserved line. A record that names
+	// another line would move the head of the line that won the race.
+	if out.Line != pending.SpareLine {
+		return chain, fmt.Errorf("the record publishes the branch on the line %v, not the reserved %v",
+			out.Line, pending.SpareLine)
+	}
 	if ask.Head != pending.Head {
 		return chain, fmt.Errorf("the head %v is not the head the capture prepared from %v",
 			ask.Head, pending.Head)

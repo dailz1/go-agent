@@ -378,6 +378,57 @@ func TestBackupForkMovesSameInstanceAndNumbering(t *testing.T) {
 	})
 }
 
+// TestBackupForkRefusesTheWinnerLine checks that a backup record publishes
+// the branch on the reserved spare line.
+//
+// A record that names the line that won the race is refused, the winner
+// keeps its head and the copy stays where it was. The same record on the
+// reserved line applies and leaves the winner alone.
+func TestBackupForkRefusesTheWinnerLine(t *testing.T) {
+	t.Run("a record on the line that won is refused", func(t *testing.T) {
+		f := newForkFixture(t)
+		f.programChain(t, "op:attach", "op:dirty", "op:save", "export")
+		f.pendingBranch(t, "op:backup")
+		ask, out := f.appliedFork([]Transfer{f.forkTransfer()})
+		out.Line = f.second.Line
+		if _, _, err := f.store.AppendOperation(t.Context(), "op:applied", ask, out); err == nil {
+			t.Fatal("the record published the branch on the line that won")
+		}
+		requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+			if head := idx.lines[f.second.Line].Head; head != f.second.ID {
+				t.Fatalf("the head of the line that won is %v, want %v", head, f.second.ID)
+			}
+			state := idx.ext.copies[f.copyID]
+			if state.Generation != 1 || state.Line != f.second.Line || state.Node != f.second.ID {
+				t.Fatalf("the copy is at generation %d on the line %v at the node %v",
+					state.Generation, state.Line, state.Node)
+			}
+			return nil
+		}))
+	})
+	t.Run("a record on the reserved line applies", func(t *testing.T) {
+		f := newForkFixture(t)
+		f.programChain(t, "op:attach", "op:dirty", "op:save", "export")
+		f.pendingBranch(t, "op:backup")
+		ask, out := f.appliedFork([]Transfer{f.forkTransfer()})
+		appendRecord(t, f.store, "op:applied", ask, out)
+		requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+			if head := idx.lines[f.spare.Line].Head; head != f.k.ID {
+				t.Fatalf("the head of the branch is %v, want the pinned after-image %v", head, f.k.ID)
+			}
+			state := idx.ext.copies[f.copyID]
+			if state.Generation != 2 || state.Line != f.spare.Line || state.Node != f.k.ID {
+				t.Fatalf("the copy is at generation %d on the line %v at the node %v",
+					state.Generation, state.Line, state.Node)
+			}
+			if head := idx.lines[f.second.Line].Head; head != f.second.ID {
+				t.Fatalf("the head of the line that won is %v, want %v", head, f.second.ID)
+			}
+			return nil
+		}))
+	})
+}
+
 // TestSourceFinishedDirectoryPendingAllowsHandoff checks the record that
 // breaks the cycle of a cancelled run that chose a new directory.
 //
