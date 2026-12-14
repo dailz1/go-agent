@@ -86,8 +86,8 @@ func TestProgramCredentialBindsItsAttempt(t *testing.T) {
 		t.Fatal("a load credential without an expected hash was accepted")
 	}
 	// The same credential is never issued twice.
-	appendRecord(t, f.store, "op:save", saveIntentAsk(f, base), &SaveIntentOut{AtUTCns: 15})
-	reused := saveIntentAsk(f, base)
+	appendRecord(t, f.store, "op:save", saveIntentAsk(t, f, base), &SaveIntentOut{AtUTCns: 15})
+	reused := saveIntentAsk(t, f, base)
 	reused.AttemptOp = "op:attempt-2"
 	reused.Credential.OperationID = "op:attempt-2"
 	err := appendFailure(t, f.store, "op:save-again", reused, &SaveIntentOut{AtUTCns: 16})
@@ -106,7 +106,9 @@ func withCredential(cred ProgramCredential, change func(*ProgramCredential)) Pro
 }
 
 // saveIntentAsk returns the ask of a save intent of the program lane.
-func saveIntentAsk(f *operationFixture, cred ProgramCredential) *SaveIntentAsk {
+func saveIntentAsk(t *testing.T, f *operationFixture, cred ProgramCredential) *SaveIntentAsk {
+	t.Helper()
+	f.reserveStage(t, "res-1")
 	return &SaveIntentAsk{
 		Project: operationProject, Obligation: f.obligation,
 		SaveOp: "op:save", AttemptOp: "op:attempt",
@@ -116,6 +118,9 @@ func saveIntentAsk(f *operationFixture, cred ProgramCredential) *SaveIntentAsk {
 		SavedThrough: 1, High: 2,
 		Credential: cred,
 		Mode:       "export",
-		Stage:      ProgramStage{StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out", FsID: "fs-1", HandleType: "dir"},
+		Stage: ProgramStage{
+			StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out",
+			FsID: "fs-1", HandleType: "dir", ReservationID: "res-1",
+		},
 	}
 }

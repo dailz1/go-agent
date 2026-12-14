@@ -97,7 +97,7 @@ func TestDirtyBeforeMutationAndExactPairedClear(t *testing.T) {
 		HostRunNo: 1, OperationID: "op:attempt", Program: programInstance,
 		DirtyVersion: 3, ExportDirID: "stage-1",
 	}
-	ask := saveIntentAsk(f, credential)
+	ask := saveIntentAsk(t, f, credential)
 	ask.High = 3
 	appendRecord(t, f.store, "op:save", ask, &SaveIntentOut{AtUTCns: 13})
 	state = programDirty(t, f.store, "prog-1")

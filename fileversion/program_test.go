@@ -178,7 +178,7 @@ func TestProgramIdentityNonReused(t *testing.T) {
 		t.Fatal("the instance identity was reused for another engineering project")
 	}
 	// A credential of an instance that is not attached names no attempt.
-	ask := saveIntentAsk(f, ProgramCredential{
+	ask := saveIntentAsk(t, f, ProgramCredential{
 		CredentialID: "cred-9", Project: operationProject, Copy: f.copyState(),
 		HostRunNo: 1, OperationID: "op:attempt",
 		Program:      Program{InstanceID: "prog-9", EngineeringProjectID: "eng-9"},

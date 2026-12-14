@@ -96,6 +96,7 @@ func (f *operationFixture) redirectFreeze(t *testing.T, op string, node NodeID) 
 // qualified in-place replacement.
 func (f *operationFixture) programChain(t *testing.T, attachOp, dirtyOp, saveOp, mode string) {
 	t.Helper()
+	f.reserveStage(t, "res-1")
 	appendRecord(t, f.store, "op:boundary", &BoundaryOpenAsk{
 		Project: operationProject, Obligation: programObligation,
 		ParentO: &f.obligation, Purpose: "manualSave", Copy: f.copyState(),
@@ -124,8 +125,11 @@ func (f *operationFixture) programChain(t *testing.T, attachOp, dirtyOp, saveOp,
 			OperationID: "op:attempt", Program: Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 			DirtyVersion: 2, ExportDirID: "stage-1",
 		},
-		Mode:  mode,
-		Stage: ProgramStage{StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out", FsID: "fs-1", HandleType: "dir"},
+		Mode: mode,
+		Stage: ProgramStage{
+			StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out",
+			FsID: "fs-1", HandleType: "dir", ReservationID: "res-1",
+		},
 	}
 	if mode == "inPlace" {
 		ask.PlanSeal = &inPlaceSeal

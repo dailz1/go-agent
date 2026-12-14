@@ -31,6 +31,30 @@ func (f *operationFixture) openObligation(t *testing.T) {
 	appendRecord(t, f.store, "op:obligation", ask, out)
 }
 
+// reserveStage gives the fixture the capacity reservation of a private
+// area.
+//
+// The save intents of the program lane name the reservation of their
+// private area, and a stage that names none is no private area.
+func (f *operationFixture) reserveStage(t *testing.T, id string) {
+	t.Helper()
+	found := false
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		_, found = idx.ext.reservations[id]
+		return nil
+	}))
+	if found {
+		return
+	}
+	appendRecord(t, f.store, "op:reserve:"+id, &ReserveAsk{
+		Project: operationProject, OwnerOp: "op:obligation",
+		Allocations: []Allocation{{
+			ReservationID: id, FsID: "fs-1", Class: "stage",
+			ArenaID: "arena-1", AllocatedBytes: 4096, AllocatedInodes: 8,
+		}},
+	}, &ReserveOut{AtUTCns: 9, ReservationIDs: []string{id}})
+}
+
 // prepare appends the preparation that admits one tool call. It pins the
 // head, the pre-image and the observation of the fixture.
 func (f *operationFixture) prepare(t *testing.T, op string) {

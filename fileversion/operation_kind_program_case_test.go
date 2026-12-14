@@ -49,8 +49,11 @@ func programKindCases() []kindCase {
 					Program:      Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
 					DirtyVersion: 2, ExportDirID: "stage-1",
 				},
-				Mode:     "inPlace",
-				Stage:    ProgramStage{StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out", FsID: "fs-1", HandleType: "dir"},
+				Mode: "inPlace",
+				Stage: ProgramStage{
+					StageID: "stage-1", ParentRegistration: "reg-1", RelativeEntry: "out",
+					FsID: "fs-1", HandleType: "dir", ReservationID: "res-1",
+				},
 				PlanSeal: &seal,
 			}, &SaveIntentOut{AtUTCns: 33})
 		}},

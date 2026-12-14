@@ -166,6 +166,7 @@ func (p *fakeProgram) replace(ctx context.Context, req SaveRequest) (SaveReceipt
 		ActualEngineeringProjectID: p.program.EngineeringProjectID,
 		ActualDirtyVersion:         req.Credential.DirtyVersion,
 		Outcome:                    "complete",
+		FilesTree:                  p.reportedTree,
 	}, nil
 }
 
@@ -344,9 +345,43 @@ func (f *programSaveFixture) exportRequestNamed(t *testing.T, adapter ProgramAda
 		Adapter:    adapter,
 		Mode:       programSaveExport,
 		ExportDir:  dir,
-		Stage:      f.stage,
+		Stage:      f.reserveStage(t, attemptOp),
 		Proof:      f.stopProof,
 	}
+}
+
+// reserveStage allocates the private area of one attempt.
+//
+// The private area of a save is a capacity reservation: it is exclusive,
+// it is bounded and it names the filesystem the area lives on. Every
+// attempt gets an area of its own, so two attempts never share one.
+func (f *programSaveFixture) reserveStage(t *testing.T, attemptOp string) ProgramStage {
+	t.Helper()
+	id := "res-" + attemptOp
+	if !f.hasReservation(t, id) {
+		appendRecord(t, f.store, "op:reserve:"+attemptOp, &ReserveAsk{
+			Project: operationProject, OwnerOp: "op:ob-save",
+			Allocations: []Allocation{{
+				ReservationID: id, FsID: f.stage.FsID, Class: "stage", ArenaID: "arena-1",
+				AllocatedBytes: 1 << 20, AllocatedInodes: 64,
+			}},
+		}, &ReserveOut{AtUTCns: 9, ReservationIDs: []string{id}})
+	}
+	stage := f.stage
+	stage.StageID = "stage-" + attemptOp
+	stage.ReservationID = id
+	return stage
+}
+
+// hasReservation reports whether the ledger holds a reservation.
+func (f *programSaveFixture) hasReservation(t *testing.T, id string) bool {
+	t.Helper()
+	found := false
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		_, found = idx.ext.reservations[id]
+		return nil
+	}))
+	return found
 }
 
 // inPlaceRequest builds the request of a qualified in-place replacement.
@@ -370,7 +405,7 @@ func (f *programSaveFixture) inPlaceRequestNamed(t *testing.T, adapter ProgramAd
 		Copy:       f.state,
 		Adapter:    adapter,
 		Mode:       programSaveInPlace,
-		Stage:      f.stage,
+		Stage:      f.reserveStage(t, attemptOp),
 		Plan:       rows,
 		PlanSeal:   &seal,
 		Grant: Grant{
@@ -617,7 +652,7 @@ func TestProgramAttemptSealedAgainstDelayedStart(t *testing.T) {
 	credential := ProgramCredential{
 		CredentialID: "cred-1", Project: operationProject, Copy: f.state,
 		HostRunNo: f.runNo, OperationID: request.AttemptOp, Program: f.program,
-		DirtyVersion: 2, ExportDirID: f.stage.StageID,
+		DirtyVersion: 2, ExportDirID: request.Stage.StageID,
 	}
 	// The intent of the attempt is committed, and the credential is
 	// redeemed at the launch gate.

@@ -185,6 +185,12 @@ func (w *Workspace) Savepoint(ctx context.Context, req Savepoint) (SavepointOutc
 		if err := checkSavepoint(idx, req); err != nil {
 			return err
 		}
+		// The receipts of the frame name the trees of the programs the
+		// round paired, and a tree that is not a published object is no
+		// tree at all: such a receipt clears no dirty version.
+		if err := w.checkProgramTreesPublished(req.Program); err != nil {
+			return err
+		}
 		result := &ObligationFinishOut{
 			AtUTCns:    timeNow().UnixNano(),
 			Node:       req.Node,

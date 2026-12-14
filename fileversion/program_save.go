@@ -357,6 +357,11 @@ func (s *Seat) saveProgramExport(ctx context.Context, req ManagedSaveRequest, cr
 	if err := w.checkPrivateStage(req.ExportDir); err != nil {
 		return ProgramExport{}, err
 	}
+	// The reservation of the private area is the bound of the export.
+	limits, err := w.stageLimits(ctx, req.Stage)
+	if err != nil {
+		return ProgramExport{}, err
+	}
 	receipt, err := req.Adapter.Save(ctx, SaveRequest{
 		Credential: credential,
 		Mode:       programSaveExport,
@@ -369,7 +374,7 @@ func (s *Seat) saveProgramExport(ctx context.Context, req ManagedSaveRequest, cr
 	if err != nil {
 		return ProgramExport{}, err
 	}
-	files, objects, err := exportObjects(req.ExportDir)
+	files, objects, err := exportObjects(req.ExportDir, limits)
 	if err != nil {
 		return ProgramExport{}, err
 	}
@@ -410,6 +415,7 @@ func (s *Seat) saveProgramInPlace(ctx context.Context, req ManagedSaveRequest, c
 		return ProgramExport{}, err
 	}
 	var writes []WriteReceipt
+	var written []programExportFile
 	replace := func(ctx context.Context, path string, data []byte, mode uint32) (WriteReceipt, error) {
 		ordinal, row, pre, ok := preparedPath(prepared, path)
 		if !ok {
@@ -435,7 +441,16 @@ func (s *Seat) saveProgramInPlace(ctx context.Context, req ManagedSaveRequest, c
 		if receipt.Operation != "" {
 			writes = append(writes, receipt)
 		}
-		return receipt, err
+		if err != nil {
+			return receipt, err
+		}
+		// The file is the state the write service installed.
+		file, ok := programWrittenFile(receipt, path, data)
+		if !ok {
+			return receipt, fmt.Errorf("fileversion: the write of %q installed no file: %w", path, ErrSaveUnconfirmed)
+		}
+		written = append(written, file)
+		return receipt, nil
 	}
 	receipt, err := req.Adapter.Save(ctx, SaveRequest{
 		Credential: credential,
@@ -465,7 +480,24 @@ func (s *Seat) saveProgramInPlace(ctx context.Context, req ManagedSaveRequest, c
 			Step: writePurposeReceipt,
 		})
 	}
-	return w.commitVerifiedSave(ctx, req, credential, verified, nil, nil, refs, writes)
+	// The program tree is the tree of the bytes this side wrote: the
+	// program does not name it. A program that reports a tree may report
+	// it, and a report that does not match the bytes is refused.
+	files := programWrittenFiles(written)
+	objects, err := programTreeObjects(programFileList(files))
+	if err != nil {
+		return ProgramExport{}, err
+	}
+	tree := objects[0].Hash.String()
+	if verified.FilesTree != "" && verified.FilesTree != tree {
+		return ProgramExport{}, fmt.Errorf("fileversion: the in-place save wrote the tree %q, the receipt names %q: %w",
+			tree, verified.FilesTree, ErrSaveUnconfirmed)
+	}
+	if verified.ActualHash != "" && verified.ActualHash != tree {
+		return ProgramExport{}, fmt.Errorf("fileversion: the in-place save wrote the tree %q, the receipt claims the hash %q: %w",
+			tree, verified.ActualHash, ErrSaveUnconfirmed)
+	}
+	return w.commitVerifiedSave(ctx, req, credential, verified, files, objects, refs, writes)
 }
 
 // prepareInPlace captures the pre-image of every approved path.
@@ -627,8 +659,8 @@ func withinPath(dir, path string) bool {
 // objects they form. A link, a special file, a path outside the directory
 // and a file that is not there are all refused: the export is either
 // complete or it is not an export.
-func exportObjects(dir string) ([]programExportFile, []programTreeObject, error) {
-	files, err := exportFiles(dir)
+func exportObjects(dir string, limits programStageLimits) ([]programExportFile, []programTreeObject, error) {
+	files, err := exportFiles(dir, limits)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -657,17 +689,103 @@ func programFileList(files []programExportFile) []ProgramFile {
 	return list
 }
 
+// programStageLimits are the bounds of the private area of a save.
+//
+// The bounds come from the reservation that holds the area: the export
+// holds no more bytes and no more files than the reservation carries.
+type programStageLimits struct {
+	// Bytes is the capacity of the reservation in bytes.
+	Bytes int64
+
+	// Files is the number of files the reservation holds.
+	Files uint64
+}
+
+// stageLimits returns the bounds of the private area of a save.
+//
+// The reservation of the area is the bound of the export: the area holds
+// no more bytes and no more files than the reservation carries.
+func (w *Workspace) stageLimits(ctx context.Context, stage ProgramStage) (programStageLimits, error) {
+	var limits programStageLimits
+	err := w.withProject(ctx, func(idx *index) error {
+		state, ok := idx.ext.reservations[stage.ReservationID]
+		if !ok {
+			return fmt.Errorf("fileversion: the private save names the reservation %q, which does not exist: %w",
+				stage.ReservationID, ErrInvalid)
+		}
+		limits = programStageLimits{Bytes: state.Bytes, Files: state.Inodes}
+		return nil
+	})
+	if err != nil {
+		return programStageLimits{}, err
+	}
+	return limits, nil
+}
+
+// programWrittenFile returns the file entry of one verified write.
+//
+// The entry is the state the write service installed: its size, its
+// permission bits and the content object of its bytes.
+func programWrittenFile(receipt WriteReceipt, path string, data []byte) (programExportFile, bool) {
+	if receipt.New == nil || receipt.New.Type != fileTypeRegular || receipt.New.Blob == nil {
+		return programExportFile{}, false
+	}
+	return programExportFile{
+		File: ProgramFile{
+			Path:      path,
+			Size:      receipt.New.Size,
+			Mode:      receipt.New.Mode,
+			ContentID: *receipt.New.Blob,
+		},
+		Data: data,
+	}, true
+}
+
+// programWrittenFiles returns the file list of the verified writes, in
+// path order.
+func programWrittenFiles(written []programExportFile) []programExportFile {
+	files := slices.Clone(written)
+	slices.SortFunc(files, func(a, b programExportFile) int {
+		return strings.Compare(a.File.Path, b.File.Path)
+	})
+	return files
+}
+
+// checkProgramTreesPublished refuses program receipts whose tree is not a
+// published object.
+//
+// The paired commit clears the dirty versions the receipts cover, so a
+// receipt that names a tree nobody published clears nothing.
+func (w *Workspace) checkProgramTreesPublished(receipts []ProgramReceipt) error {
+	for _, receipt := range receipts {
+		if receipt.ActualHash == "" {
+			continue
+		}
+		hash, err := parseHash(receipt.ActualHash)
+		if err != nil {
+			return fmt.Errorf("fileversion: the program receipt of %q names the tree %q: %w",
+				receipt.Credential.CredentialID, receipt.ActualHash, ErrInvalid)
+		}
+		if _, err := w.store.fs.Stat(w.store.objectPath(hash)); err != nil {
+			return fmt.Errorf("fileversion: the tree %q of the program receipt is not published: %w",
+				receipt.ActualHash, ErrSaveUnconfirmed)
+		}
+	}
+	return nil
+}
+
 // exportFiles lists the regular files of a private export.
 //
 // The paths are the normalized relative paths of the files, and every
 // entry is read: the export is compared with the receipt byte for byte,
 // not by its own report.
-func exportFiles(dir string) ([]programExportFile, error) {
+func exportFiles(dir string, limits programStageLimits) ([]programExportFile, error) {
 	root, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, fmt.Errorf("fileversion: the private export has no path: %w", ErrInvalid)
 	}
 	var files []programExportFile
+	var total int64
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("fileversion: the private export may not be read: %w", err)
@@ -702,6 +820,11 @@ func exportFiles(dir string) ([]programExportFile, error) {
 			return fmt.Errorf("fileversion: the private export holds %q, which may not be read: %w",
 				name, ErrUnsupportedPathType)
 		}
+		total += int64(len(data))
+		if limits.Bytes > 0 && total > limits.Bytes {
+			return fmt.Errorf("fileversion: the private export holds %d bytes, more than the %d its reservation holds: %w",
+				total, limits.Bytes, ErrSaveUnconfirmed)
+		}
 		files = append(files, programExportFile{
 			File: ProgramFile{
 				Path:      name,
@@ -711,6 +834,10 @@ func exportFiles(dir string) ([]programExportFile, error) {
 			},
 			Data: data,
 		})
+		if limits.Files > 0 && uint64(len(files)) > limits.Files {
+			return fmt.Errorf("fileversion: the private export holds %d files, more than the %d its reservation holds: %w",
+				len(files), limits.Files, ErrSaveUnconfirmed)
+		}
 		return nil
 	})
 	if err != nil {
@@ -833,6 +960,21 @@ func (w *Workspace) commitVerifiedSave(ctx context.Context, req ManagedSaveReque
 			if _, err := w.stageProgramObject(staged, treeKind, object.Raw); err != nil {
 				return err
 			}
+		}
+		// The tree the verified save names is the tree this save
+		// publishes: the program does not name it.
+		if len(objects) > 0 {
+			tree := objects[0].Hash.String()
+			if receipt.FilesTree != "" && receipt.FilesTree != tree {
+				return fmt.Errorf("fileversion: the save holds the tree %q, the receipt names %q: %w",
+					tree, receipt.FilesTree, ErrSaveUnconfirmed)
+			}
+			if receipt.ActualHash != "" && receipt.ActualHash != tree {
+				return fmt.Errorf("fileversion: the save holds the tree %q, the receipt claims the hash %q: %w",
+					tree, receipt.ActualHash, ErrSaveUnconfirmed)
+			}
+			receipt.FilesTree = tree
+			receipt.ActualHash = tree
 		}
 		blob, err := encodeCanonical(&receipt)
 		if err != nil {

@@ -242,8 +242,12 @@ func (w *Workspace) ProgramAttempt(ctx context.Context, obligation ObligationID,
 		}
 		receiptBlob = attempt.receiptBlob
 		out.State = programAttemptVerified
-		// The paired commit closes the duty: the attempt is paired and
-		// its old receipt is the answer.
+		// The paired commit that carries the receipt pairs the attempt,
+		// and its old receipt is the answer.
+		if attempt.paired {
+			out.State = programAttemptPaired
+		}
+		// The duty that closed pairs the attempts it owns.
 		if duty, ok := idx.ext.obligations[string(attempt.obligation)]; ok && duty.Finished {
 			out.State = programAttemptPaired
 		}
@@ -293,6 +297,10 @@ type programAttemptState struct {
 
 	// verified is the operation that verified the save.
 	verified string
+
+	// paired reports that the verified save was committed in a paired
+	// savepoint.
+	paired bool
 
 	// receiptBlob is the content object of the receipt of the verified
 	// save.
@@ -354,6 +362,23 @@ func (idx *index) attemptOf(credentialID string) (programAttemptState, bool) {
 			found.receiptBlob = ask.ReceiptBlob
 			found.obligation = ask.Obligation
 			seen = true
+		case "obligation_finish":
+			// The paired commit closes the duty of the run, and the
+			// program of that run is saved under the boundary duty: the
+			// attempt is paired when the paired commit carries its
+			// receipt.
+			var ask ObligationFinishAsk
+			if err := decodeCanonicalShape(r.ask, &ask); err != nil {
+				continue
+			}
+			for _, receipt := range ask.ProgramReceipts {
+				if receipt.Credential.CredentialID != credentialID {
+					continue
+				}
+				found.paired = true
+				seen = true
+				break
+			}
 		}
 	}
 	return found, seen
