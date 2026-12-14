@@ -49,6 +49,9 @@ type loadFakeProgram struct {
 	// onLoad runs inside the load, before the receipt is built.
 	onLoad func()
 
+	// onStatus runs inside the status query, before the answer is built.
+	onStatus func()
+
 	// entered is closed when the load reaches the pause point.
 	entered chan struct{}
 
@@ -65,6 +68,9 @@ type loadFakeProgram struct {
 
 // Status answers the live state of the instance.
 func (p *loadFakeProgram) Status(_ context.Context, query ProgramQuery) (ProgramStatus, error) {
+	if p.onStatus != nil {
+		p.onStatus()
+	}
 	instance := p.instanceID
 	if instance == "" {
 		instance = p.program.InstanceID
@@ -571,6 +577,43 @@ func TestLoadRefusesAnUnbelievableReceipt(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLoadSkipRefusedWhileTheInstanceHoldsDirt holds that the load is not
+// skipped while the ledger holds an unresolved dirty version of the target
+// instance.
+//
+// The dirty version is admitted while the live status is asked: the window
+// between the load intent and the skip decision. The status otherwise
+// proves the target, and the ledger contradicts it.
+func TestLoadSkipRefusedWhileTheInstanceHoldsDirt(t *testing.T) {
+	f := newLoadProgramFixture(t)
+	adapter := &loadFakeProgram{program: f.program, loaded: f.tree}
+	adapter.onStatus = func() {
+		version, err := f.seat.MarkDirty(t.Context(), DirtyRequest{
+			Obligation: f.boundary, Program: f.program, CausingOp: "op:cause", Copy: f.state,
+		})
+		requireOK(t, err)
+		if version.Version != 2 {
+			t.Errorf("the program carries the version %d, want 2", version.Version)
+		}
+	}
+	evidence, err := f.seat.LoadProgram(t.Context(), f.loadRequest(t, adapter))
+	if err == nil {
+		t.Fatalf("the load answered %q while the ledger holds unresolved dirt", evidence.Load.Method)
+	}
+	requireError(t, err, ErrLoadUnconfirmed)
+	if adapter.loads.Load() != 0 {
+		t.Fatalf("the program was asked to load %d times, want 0", adapter.loads.Load())
+	}
+	// The dirt of the instance survived the refusal.
+	dirty := f.programDirty(t)
+	if dirty.High != 2 || len(dirty.Outstanding) != 1 {
+		t.Fatalf("the dirty state of the program is %d with %d outstanding versions, want 2 with one",
+			dirty.High, len(dirty.Outstanding))
+	}
+	// The load stays pending and the binding stays at the source.
+	f.assertLoadPending(t)
 }
 
 // TestNoMixedForkOrLoad holds that a load moves nothing: the after-image,

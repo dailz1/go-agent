@@ -314,7 +314,7 @@ func (w *Workspace) beginProgramLoad(ctx context.Context, req ManagedLoadRequest
 				req.SourceV.NodeID, ErrNotFound)
 		}
 		// The instance that receives the target must hold no dirt either.
-		if err := checkProgramDirt(target, target.High, target.SavedThrough); err != nil {
+		if err := checkProgramNoDirt(target); err != nil {
 			return err
 		}
 		// The writers must be stopped before the program is asked to load.
@@ -386,6 +386,17 @@ func checkProgramDirt(program *programState, high, savedThrough uint64) error {
 			program.InstanceID, program.SavedThrough, program.High, savedThrough, high,
 			ErrDirtyVersionChanged)
 	}
+	return checkProgramNoDirt(program)
+}
+
+// checkProgramNoDirt refuses a program that holds unresolved dirt.
+//
+// A version that no save reached is a version the load would discard: the
+// load replaces what the program holds. The check is read at the moment of
+// the decision, not at the moment of the intent: the live status is asked
+// outside the project lock, so a dirty version may be admitted while it is
+// asked.
+func checkProgramNoDirt(program *programState) error {
 	if program.High != program.SavedThrough || len(program.Outstanding) > 0 {
 		return fmt.Errorf("the program %q holds %d unresolved dirty versions: %w",
 			program.InstanceID, len(program.Outstanding), ErrLoadUnconfirmed)
@@ -567,6 +578,27 @@ func (w *Workspace) proveLoadTarget(ctx context.Context, req ManagedLoadRequest,
 		return false, status, fmt.Errorf("fileversion: the program reported the state %q: %w",
 			status.State, err)
 	}
+	// The ledger is read again after the status: the status is asked
+	// outside the project lock, so a dirty version or a writer may have
+	// appeared in the meantime.
+	//
+	// The instance must hold no unresolved dirt at the moment of the
+	// decision: the load replaces what the instance holds, and a version
+	// that no save reached would be discarded. The ledger is the truth
+	// here, not the status of the program.
+	var pending string
+	err = w.withProject(ctx, func(idx *index) error {
+		pending, _ = idx.pendingProgramWriter(req.TargetProgram.InstanceID)
+		program, ok := idx.ext.programs[req.TargetProgram.InstanceID]
+		if !ok {
+			return fmt.Errorf("fileversion: the program instance %q is not attached: %w",
+				req.TargetProgram.InstanceID, ErrNotFound)
+		}
+		return checkProgramNoDirt(program)
+	})
+	if err != nil {
+		return false, status, err
+	}
 	if status.OperationID != req.AttemptOp {
 		return false, status, nil
 	}
@@ -584,14 +616,6 @@ func (w *Workspace) proveLoadTarget(ctx context.Context, req ManagedLoadRequest,
 	}
 	// The ledger must hold no pending writer of the instance: a writer
 	// that is still running would change what the program holds.
-	var pending string
-	err = w.withProject(ctx, func(idx *index) error {
-		pending, _ = idx.pendingProgramWriter(req.TargetProgram.InstanceID)
-		return nil
-	})
-	if err != nil {
-		return false, status, err
-	}
 	if pending != "" {
 		return false, status, nil
 	}
