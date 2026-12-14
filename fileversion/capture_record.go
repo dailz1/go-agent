@@ -9,13 +9,14 @@ import "fmt"
 // captureRecordPlanners maps the kinds of the capture lane to their
 // validation.
 var captureRecordPlanners = map[string]operationPlanner{
-	"obligation_open":   planOperation((*index).planObligationOpen),
-	"obligation_claim":  planOperation((*index).planObligationClaim),
-	"scan_result":       planOperation((*index).planScanResult),
-	"head_conflict":     planOperation((*index).planHeadConflict),
-	"conflict_decision": planOperation((*index).planConflictDecision),
-	"prepared":          planOperation((*index).planPrepared),
-	"write_plan":        planOperation((*index).planWritePlan),
+	"obligation_open":                   planOperation((*index).planObligationOpen),
+	"obligation_claim":                  planOperation((*index).planObligationClaim),
+	"scan_result":                       planOperation((*index).planScanResult),
+	"head_conflict":                     planOperation((*index).planHeadConflict),
+	"conflict_decision":                 planOperation((*index).planConflictDecision),
+	"source_finished_directory_pending": planOperation((*index).planSourceFinishedDirectoryPending),
+	"prepared":                          planOperation((*index).planPrepared),
+	"write_plan":                        planOperation((*index).planWritePlan),
 }
 
 // planObligationOpen opens a managed obligation on a registered copy. The

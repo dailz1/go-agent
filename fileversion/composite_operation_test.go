@@ -48,9 +48,14 @@ func TestCompositeAppliedCarriesProgramTransfers(t *testing.T) {
 		},
 		Transfers: []Transfer{{
 			Program:              Program{InstanceID: "prog-1", EngineeringProjectID: "eng-1"},
-			DirtyVersion:         2,
-			OldSaveOp:            opPtr("op:save"),
-			NewSaveOp:            opPtr("op:save-2"),
+			OldC:                 f.copyState(),
+			NewC:                 CopyState{CopyID: f.copyID, RegistrationID: "reg-1", Generation: 2},
+			Obligation:           f.obligation,
+			OldSavedThrough:      1,
+			High:                 2,
+			OutstandingVersions:  []uint64{2},
+			OldSaveOps:           []OperationID{"op:save"},
+			NewSaveOps:           []OperationID{"op:save-2"},
 			RevokedCredentialIDs: []string{"cred-1"},
 		}},
 	}, &AppliedOut{AtUTCns: 21, NewNodes: []NodeID{f.second.ID + 1, f.second.ID + 2}, Node: f.second.ID + 2, Line: f.second.Line, Generation: 1})
@@ -61,7 +66,8 @@ func TestCompositeAppliedCarriesProgramTransfers(t *testing.T) {
 		if copyState.Generation != 1 || copyState.Node != f.second.ID+2 {
 			t.Fatalf("the copy is at generation %d and node %v", copyState.Generation, copyState.Node)
 		}
-		if len(idx.ext.transfers) != 1 || idx.ext.transfers[0].DirtyVersion != 2 {
+		if len(idx.ext.transfers) != 1 || len(idx.ext.transfers[0].OutstandingVersions) != 1 ||
+			idx.ext.transfers[0].OutstandingVersions[0] != 2 {
 			t.Fatalf("the folded transfers are %v", idx.ext.transfers)
 		}
 		return nil

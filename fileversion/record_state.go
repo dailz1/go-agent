@@ -55,6 +55,7 @@ type obligationState struct {
 	Established bool
 	Exited      bool
 	Finished    bool
+	SourceDone  bool
 	RunNo       uint64
 	Dirty       map[uint64]bool
 }

@@ -24,7 +24,10 @@ import (
 func (w *Workspace) installPending(ctx context.Context, req CapturePostRequest, install captureInstall,
 	base, pre, twrite, fseen map[string]FileState, window ScanWindow) (CaptureResult, error) {
 	handle := req.Handle
-	parent, line, newLine := handle.Head, handle.Line, captureSpareLineName(handle.Operation)
+	// The chain of the pending branch is a private fork: its first node
+	// opens the reserved line and the rest hangs on it. The shared line
+	// keeps the head it has, and the chain never commits on it.
+	parent, line, newLine := handle.Head, LineID(0), captureSpareLineName(handle.Operation)
 	preNode, toolNode, visibleNode := parent, parent, parent
 	if install.PreTree != handle.BaseTree {
 		changes, err := w.captureDelta(base, pre, false)

@@ -181,6 +181,13 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 		}
 		chain = built
 	}
+	if ask.Route == "backup" {
+		built, err := idx.appliedForkChain(r, ask, out)
+		if err != nil {
+			return recordRefs{}, nil, err
+		}
+		chain = built
+	}
 	if out.Node != 0 && !idx.alive(out.Node) && !chain.installs(out.Node) {
 		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", out.Node)
 	}
@@ -193,6 +200,18 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 			if out.Generation != want {
 				return recordRefs{}, nil, fmt.Errorf("the generation %d does not follow %d", out.Generation, want)
 			}
+		}
+	}
+	if ask.Route == "backup" {
+		if ask.BindingEffect == nil {
+			return recordRefs{}, nil, fmt.Errorf("the backup route names no binding")
+		}
+		copyState, ok := idx.ext.copies[ask.BindingEffect.CopyID]
+		if !ok {
+			return recordRefs{}, nil, fmt.Errorf("the copy %q is not registered", ask.BindingEffect.CopyID)
+		}
+		if err := checkForkTransfers(idx, ask, copyState, out.Generation); err != nil {
+			return recordRefs{}, nil, err
 		}
 	}
 	refs := recordRefs{
@@ -210,7 +229,7 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 			idx.nodes[node.id] = node.state
 		}
 		idx.nextNode += NodeID(len(chain.nodes))
-		if len(chain.nodes) > 0 {
+		if chain.head != 0 {
 			line := idx.lines[chain.line]
 			line.Head = chain.head
 			idx.lines[chain.line] = line
@@ -224,6 +243,9 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 				copyState.Line = out.Line
 				copyState.Node = out.Node
 			}
+		}
+		if ask.Route == "backup" {
+			applyForkTransfers(idx, ask, out)
 		}
 		idx.ext.transfers = append(idx.ext.transfers, ask.Transfers...)
 		idx.releaseHolders("applied")

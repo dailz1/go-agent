@@ -110,6 +110,23 @@ func captureKindCases() []kindCase {
 				},
 			}, &ConflictDecisionOut{AtUTCns: 18})
 		}},
+		{kind: "source_finished_directory_pending", op: "op:source-finished", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			appendRecord(t, f.store, "op:conflict-decision-dir", &ConflictDecisionAsk{
+				Project: operationProject, Obligation: f.obligation, ConflictID: "conflict-1",
+				DecisionID: "decision-2", Copy: f.copyState(), Choice: "newDirectory",
+				TargetV:      VersionRef{LineID: f.first.Line, NodeID: f.first.ID},
+				ObservedHead: f.first.ID,
+				Extension: ConflictDecisionExt{
+					Holder: Owner{HolderID: "holder-1", ClaimEpoch: 2}, SelectionDigest: "digest-2",
+				},
+			}, &ConflictDecisionOut{AtUTCns: 18})
+			return wrap(&SourceFinishedAsk{
+				Project: operationProject, Obligation: f.obligation, Copy: f.copyState(),
+				Owner:       Owner{HolderID: "holder-1", ClaimEpoch: 2},
+				SourceV:     VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+				DecisionRef: holderRef(t, f.store, "op:conflict-decision-dir", "conflict_decision"),
+			}, &SourceFinishedOut{AtUTCns: 19})
+		}},
 		{kind: "prepared", op: "op:prepare", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			ask := f.preparedAskWith(f.first.ID, f.treeFirst)
 			// The pre-image is a tree the applied record installs later.

@@ -64,6 +64,19 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 			return recordRefs{}, nil, fmt.Errorf("version %d is not dirty", version)
 		}
 	}
+	// A receipt of an older generation belongs to a duty that already
+	// moved: it never commits and it never clears a dirty version.
+	for _, receipt := range ask.ProgramReceipts {
+		if receipt.Credential.Copy.CopyID != obligation.Copy.CopyID {
+			return recordRefs{}, nil, fmt.Errorf("the program receipt of %q belongs to another copy",
+				receipt.Credential.CredentialID)
+		}
+		if receipt.Credential.Copy.Generation != obligation.Copy.Generation {
+			return recordRefs{}, nil, fmt.Errorf("the program receipt of %q names the generation %d, not %d",
+				receipt.Credential.CredentialID, receipt.Credential.Copy.Generation,
+				obligation.Copy.Generation)
+		}
+	}
 	if out.Node != 0 && !idx.alive(out.Node) {
 		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", out.Node)
 	}

@@ -71,10 +71,43 @@ func (idx *index) planDirHandoff(r record, ask *DirHandoffAsk, _ *DirHandoffOut)
 	if intent.Kind != "dir_intent" {
 		return recordRefs{}, nil, fmt.Errorf("the handoff owner is a %s record", intent.Kind)
 	}
+	if err := idx.checkSourceFinished(intent); err != nil {
+		return recordRefs{}, nil, err
+	}
 	return recordRefs{}, func() {
 		idx.ext.dirs[intent.Op] = &stageState{Stage: "handoff"}
 		idx.addHolder(r.Op, "dir_handoff", r.Seq, recordRefs{}, "the handoff holds no reference")
 	}, nil
+}
+
+// checkSourceFinished refuses a handoff whose source is not finished.
+//
+// A source that met a start conflict and chose a new directory waits for the
+// record that says its files are finished: the decision waits for the
+// directory and the directory waits for the source. The record breaks the
+// cycle, and the logical freeze of the duty stays until the directory is
+// complete or the decision is revoked.
+func (idx *index) checkSourceFinished(intent recordInfo) error {
+	found, ok := idx.receipts[receiptKey{intent.Op, intent.Step}]
+	if !ok {
+		return fmt.Errorf("the intent %q is not in the log", intent.Op)
+	}
+	var ask DirIntentAsk
+	if err := decodeCanonicalShape(found.ask, &ask); err != nil {
+		return fmt.Errorf("the intent %q is not readable: %w", intent.Op, err)
+	}
+	if ask.ConflictRef == nil || ask.Obligation == nil {
+		return nil
+	}
+	obligation, ok := idx.ext.obligations[string(*ask.Obligation)]
+	if !ok {
+		return fmt.Errorf("the duty %q of the intent is not open", *ask.Obligation)
+	}
+	if obligation.Finished || obligation.SourceDone {
+		return nil
+	}
+	return fmt.Errorf("the source of the directory is not finished: the duty %q waits for the record that says its files are finished",
+		*ask.Obligation)
 }
 
 // planDirPrepare reserves the place of the new copy. The physical identity

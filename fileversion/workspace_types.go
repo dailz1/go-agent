@@ -385,13 +385,55 @@ type ProgramCredential struct {
 }
 
 // Transfer moves a program's dirty duty from one generation to another.
+//
+// The fork of a late conflict moves the duty of the resident program: the
+// instance and the engineering project stay, the versions that no paired
+// commit cleared keep their numbers, and the save duty of the new
+// generation replaces the one of the old generation.
 type Transfer struct {
-	Program              Program            `json:"program"`
-	DirtyVersion         uint64             `json:"dirtyVersion"`
-	OldSaveOp            *OperationID       `json:"oldSaveOp"`
-	NewSaveOp            *OperationID       `json:"newSaveOp"`
-	RevokedCredentialIDs []string           `json:"revokedCredentialIDs"`
-	NewCredential        *ProgramCredential `json:"newCredential"`
+	// Program is the instance and the engineering project the duty belongs
+	// to. The instance does not change: the fork moves the duty, not the
+	// program.
+	Program Program `json:"program"`
+
+	// OldC is the copy state the duty belonged to before the transfer.
+	OldC CopyState `json:"oldC"`
+
+	// NewC is the copy state the duty belongs to after the transfer.
+	NewC CopyState `json:"newC"`
+
+	// Obligation is the duty the transfer moves.
+	Obligation ObligationID `json:"obligation"`
+
+	// OldSavedThrough is the version the saves of the old generation
+	// reached.
+	OldSavedThrough uint64 `json:"oldSavedThrough"`
+
+	// High is the high water mark of the dirty versions. It does not move:
+	// a transfer never renumbers a version.
+	High uint64 `json:"high"`
+
+	// OutstandingVersions are the dirty versions that no paired commit
+	// cleared. They move with the duty and keep their numbers.
+	OutstandingVersions []uint64 `json:"outstandingVersions"`
+
+	// OldSaveOps are the save operations of the old generation.
+	OldSaveOps []OperationID `json:"oldSaveOps"`
+
+	// NewSaveOps are the save operations of the new generation.
+	NewSaveOps []OperationID `json:"newSaveOps"`
+
+	// LastPairedRef is the node of the last paired point of the program.
+	LastPairedRef *NodeID `json:"lastPairedRef"`
+
+	// RevokedCredentialIDs are the credentials of the old generation that
+	// the transfer revokes. A revoked credential never starts an attempt
+	// again.
+	RevokedCredentialIDs []string `json:"revokedCredentialIDs"`
+
+	// NewCredentials are the credentials of the new generation. The frame
+	// binds them; the holder hands them out after the frame is durable.
+	NewCredentials []ProgramCredential `json:"newCredentials"`
 }
 
 // ErrDetail is the bounded error detail one record carries (Err).
@@ -1183,6 +1225,63 @@ func (ConflictDecisionOut) OutKind() string { return "conflict_decision" }
 
 // Assignments returns the four ordered assignment arrays.
 func (o ConflictDecisionOut) Assignments() ([]NodeID, []LineID, []uint64, []uint64) {
+	return o.NewNodes, o.NewLines, o.NewCopyCodes, o.NewRunNos
+}
+
+// SourceFinishedAsk is the ask of a source_finished_directory_pending
+// record.
+//
+// The record says that the files of the source are finished while the
+// directory decision waits. It breaks the cycle of a cancelled run that met
+// a start conflict and chose a new directory: the physical handoff may
+// happen and the logical freeze of the duty stays.
+type SourceFinishedAsk struct {
+	// Project names the project this record belongs to.
+	Project string `json:"project"`
+
+	// Obligation is the duty of the cancelled run.
+	Obligation ObligationID `json:"obligation"`
+
+	// Copy is the copy the run left behind.
+	Copy CopyState `json:"copy"`
+
+	// Owner is the holder that owns the duty.
+	Owner Owner `json:"owner"`
+
+	// SourceV is the version the source finished at.
+	SourceV VersionRef `json:"sourceV"`
+
+	// DecisionRef is the conflict decision that chose the new directory.
+	DecisionRef RecordRef `json:"decisionRef"`
+}
+
+// SourceFinishedOut is the out of a source_finished_directory_pending
+// record.
+type SourceFinishedOut struct {
+	// AtUTCns is when the record committed, in nanoseconds since the
+	// Unix epoch.
+	AtUTCns int64 `json:"atUTCns"`
+	// NewNodes are the nodes this record allocated, in order.
+	NewNodes []NodeID `json:"newNodes"`
+	// NewLines are the lines this record allocated, in order.
+	NewLines []LineID `json:"newLines"`
+	// NewCopyCodes are the copy codes this record allocated, in order.
+	NewCopyCodes []uint64 `json:"newCopyCodes"`
+	// NewRunNos are the host run numbers this record allocated, in order.
+	NewRunNos []uint64 `json:"newRunNos"`
+}
+
+// AskKind names the record kind of this ask.
+func (SourceFinishedAsk) AskKind() string { return "source_finished_directory_pending" }
+
+// ProjectName returns the project this ask names.
+func (a SourceFinishedAsk) ProjectName() string { return a.Project }
+
+// OutKind names the record kind of this out.
+func (SourceFinishedOut) OutKind() string { return "source_finished_directory_pending" }
+
+// Assignments returns the four ordered assignment arrays.
+func (o SourceFinishedOut) Assignments() ([]NodeID, []LineID, []uint64, []uint64) {
 	return o.NewNodes, o.NewLines, o.NewCopyCodes, o.NewRunNos
 }
 
@@ -3135,6 +3234,7 @@ func CatalogKinds() []CatalogKind {
 		{Kind: "scan_result", Ask: ScanResultAsk{}, Out: ScanResultOut{}, Owners: []string{"capture"}, Predecessors: []string{"obligation_open"}},
 		{Kind: "head_conflict", Ask: HeadConflictAsk{}, Out: HeadConflictOut{}, Owners: []string{"capture"}, Predecessors: []string{"scan_result"}},
 		{Kind: "conflict_decision", Ask: ConflictDecisionAsk{}, Out: ConflictDecisionOut{}, Owners: []string{"capture"}, Predecessors: []string{"head_conflict"}},
+		{Kind: "source_finished_directory_pending", Ask: SourceFinishedAsk{}, Out: SourceFinishedOut{}, Owners: []string{"capture"}, Predecessors: []string{"conflict_decision"}},
 		{Kind: "prepared", Ask: PreparedAsk{}, Out: PreparedOut{}, Owners: []string{"capture"}, Predecessors: []string{"obligation_open", "scan_result"}},
 		{Kind: "write_plan", Ask: WritePlanAsk{}, Out: WritePlanOut{}, Owners: []string{"capture"}, Predecessors: []string{"prepared"}},
 		{Kind: "write_intent", Ask: WriteIntentAsk{}, Out: WriteIntentOut{}, Owners: []string{"capture", "switch"}, Predecessors: []string{"prepared", "write_plan", "restore_prepared", "dir_identity"}},

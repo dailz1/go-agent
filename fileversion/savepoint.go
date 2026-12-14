@@ -262,6 +262,13 @@ func checkSavepoint(idx *index, req Savepoint) error {
 			return fmt.Errorf("fileversion: the program receipt of %q belongs to another copy: %w",
 				receipt.Credential.CredentialID, ErrInvalid)
 		}
+		// A receipt of an older generation belongs to a duty that already
+		// moved: it never commits and it never clears a dirty version.
+		if receipt.Credential.Copy.Generation != state.Generation {
+			return fmt.Errorf("fileversion: the program receipt of %q names the generation %d, not %d: %w",
+				receipt.Credential.CredentialID, receipt.Credential.Copy.Generation,
+				state.Generation, ErrInvalid)
+		}
 		if !obligation.Dirty[receipt.ActualDirtyVersion] {
 			return fmt.Errorf("fileversion: the version %d of the program is not dirty: %w",
 				receipt.ActualDirtyVersion, ErrInvalid)
