@@ -346,9 +346,13 @@ func TestSwitchConflictMustBeAuthorizedAndTakesTheHeldRoute(t *testing.T) {
 	}
 
 	// A recorded conflict with the decision of the seat holder authorizes
-	// the switch against the head it chose.
-	conflict := f.recordConflict(t)
-	authorized := f.requestTo("op:switch", f.base)
+	// the switch against the observed head it chose, and takes the held
+	// route even though the selection route is lineHead: the shared head
+	// does not move.
+	conflict, target := f.recordHeadConflict(t, "adoptObserved", f.owner)
+	before, err := f.workspace.LineHead(t.Context(), f.line)
+	requireOK(t, err)
+	authorized := f.requestTo("op:switch", target)
 	authorized.Selection.Route = switchRouteHead
 	authorized.ConflictRef = &conflict
 	plan, err := f.seat.PlanSwitch(t.Context(), authorized)
@@ -356,45 +360,277 @@ func TestSwitchConflictMustBeAuthorizedAndTakesTheHeldRoute(t *testing.T) {
 	if plan.Route != switchSaveHeld {
 		t.Fatalf("the plan took the route %q, want %q", plan.Route, switchSaveHeld)
 	}
+	if plan.Reused || plan.Source == 0 || plan.Source == before {
+		t.Fatalf("the plan reported reused=%t source=%v, want a saved held node", plan.Reused, plan.Source)
+	}
 	head, err = f.workspace.LineHead(t.Context(), f.line)
 	requireOK(t, err)
-	if head != f.base.NodeID {
-		t.Fatalf("the switch moved the shared head to %v, want %v", head, f.base.NodeID)
+	if head != before {
+		t.Fatalf("the switch moved the shared head to %v, want %v", head, before)
 	}
 }
 
-// recordConflict records a head conflict and the decision of the seat
-// holder, and returns the reference of the conflict.
-//
-// The decision chooses the node the switch names, so the conflict
-// authorizes that switch.
-func (f *switchFixture) recordConflict(t *testing.T) RecordRef {
+// openHeadConflict commits a competing head on the source line, opens and
+// exits the run and records the head conflict, returning its reference and
+// the observed competing head.
+func (f *switchFixture) openHeadConflict(t *testing.T) (RecordRef, NodeResult) {
 	t.Helper()
+	next := commitNode(t, f.store, "op:switch-competitor", NodeRequest{
+		Line: f.line, Parent: f.node, Changes: []Change{blobChange("b.txt", "winner", 0o644)},
+	})
 	appendRecord(t, f.store, "op:switch-run", &RunEstablishedAsk{
 		Project: operationProject, Obligation: f.obligation,
 		StartRef:    holderRef(t, f.store, "op:switch-duty", "boundary_open"),
 		Witness:     "directRequest",
 		KernelRunID: "run-1",
 	}, &RunEstablishedOut{AtUTCns: 40})
-	observed := f.parentNode(t)
 	appendRecord(t, f.store, "op:switch-conflict", &HeadConflictAsk{
 		Project: operationProject, Obligation: f.obligation, ConflictID: "conflict-1",
-		Copy: f.state, OriginalV: f.base, ObservedHead: observed, ScanOp: "op:switch-scan",
-		RetainedImage: &NodeImage{Kind: "existing", NodeID: observed, Tree: f.tree},
+		Copy: f.state, OriginalV: f.base, ObservedHead: next.ID, ScanOp: "op:switch-scan",
+		RetainedImage: &NodeImage{Kind: "existing", NodeID: f.node, Tree: f.tree},
 		Observation: &Observation{
 			BaseTree: f.tree, ResultTree: f.tree, ClassificationTree: f.tree,
 			Window: ScanWindow{Attempt: 1, StartUTCns: 41, EndUTCns: 42, ElapsedNS: 1},
 		},
 	}, &HeadConflictOut{AtUTCns: 42})
+	appendRecord(t, f.store, "op:switch-exit", &RunExitAsk{
+		Project: operationProject, Obligation: f.obligation, Owner: f.owner,
+		LastC: f.state, ExitToken: "exit", ExitClass: "done",
+	}, &RunExitOut{AtUTCns: 43})
+	return holderRef(t, f.store, "op:switch-conflict", "head_conflict"), next
+}
+
+// recordConflictDecision appends one conflict_decision record for the
+// fixture's open conflict.
+func (f *switchFixture) recordConflictDecision(t *testing.T, choice string,
+	target VersionRef, observed NodeID, holder Owner, digest string) {
+	t.Helper()
 	appendRecord(t, f.store, "op:switch-decision", &ConflictDecisionAsk{
 		Project: operationProject, Obligation: f.obligation, ConflictID: "conflict-1",
-		DecisionID: "decision-1", Copy: f.state, Choice: "returnOriginal",
-		TargetV: f.base, ObservedHead: observed,
-		Extension: ConflictDecisionExt{
-			Holder: f.owner, SelectionDigest: "digest-1",
-		},
-	}, &ConflictDecisionOut{AtUTCns: 43})
-	return holderRef(t, f.store, "op:switch-conflict", "head_conflict")
+		DecisionID: "decision-1", Copy: f.state, Choice: choice, TargetV: target,
+		ObservedHead: observed,
+		Extension:    ConflictDecisionExt{Holder: holder, SelectionDigest: digest},
+	}, &ConflictDecisionOut{AtUTCns: 44})
+}
+
+// recordHeadConflict records a competing head, the conflict and a decision
+// whose selection digest matches the choice's target and route, and
+// returns the conflict reference and the selected target.
+func (f *switchFixture) recordHeadConflict(t *testing.T, choice string, holder Owner) (RecordRef, VersionRef) {
+	t.Helper()
+	conflict, next := f.openHeadConflict(t)
+	target := VersionRef{LineID: next.Line, NodeID: next.ID}
+	if choice == "returnOriginal" {
+		target = f.base
+	}
+	digest, err := switchSelectionDigest(Selection{
+		Action:  switchActionWhole,
+		Route:   switchConflictRoute(choice),
+		TargetV: target,
+	})
+	requireOK(t, err)
+	f.recordConflictDecision(t, choice, target, next.ID, holder, digest)
+	return conflict, target
+}
+
+// requireNoSwitchRequest fails the test when a refused switch left its
+// request or its source save in the log.
+func (f *switchFixture) requireNoSwitchRequest(t *testing.T, op string) {
+	t.Helper()
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		if _, ok := idx.receipts[receiptKey{op, "switch_request"}]; ok {
+			return errors.New("the refused switch left a request record")
+		}
+		if _, ok := idx.receipts[receiptKey{op + ":source", "boundary_saved"}]; ok {
+			return errors.New("the refused switch left a source save")
+		}
+		return nil
+	}))
+}
+
+// TestSwitchConflictDecisionBindsExactTargetLineAndRoute checks that a
+// conflict decision authorizes exactly the selection it recorded. The
+// decision is the holder's answer for one target on its line, for the one
+// route its choice answers and for the exact selection digest: a switch
+// that names the same node on another line, asks for a new line or carries
+// another selection digest is refused before its request is recorded and
+// before the source is saved, while exact history and adoptObserved
+// selections succeed on the held route.
+func TestSwitchConflictDecisionBindsExactTargetLineAndRoute(t *testing.T) {
+	shapes := []string{
+		"otherLine", "newLine", "newLineDigest", "wrongDigest",
+		"historyControl", "adoptControl",
+	}
+	for _, shape := range shapes {
+		t.Run(shape, func(t *testing.T) {
+			f := newSwitchFixture(t)
+			// The site changed, so an admitted switch saves a source.
+			requireOK(t, os.WriteFile(filepath.Join(f.root, "a.txt"), []byte("three"), 0o644))
+			var conflict RecordRef
+			var request SwitchRequest
+			var want error
+			switch shape {
+			case "adoptControl":
+				var target VersionRef
+				conflict, target = f.recordHeadConflict(t, "adoptObserved", f.owner)
+				request = f.requestTo("op:switch", target)
+				request.Selection.Route = switchRouteHead
+			case "newLineDigest":
+				// Even when the decision's digest matches a newLine
+				// selection, a switch conflict decision never authorizes a
+				// newLine route.
+				var next NodeResult
+				conflict, next = f.openHeadConflict(t)
+				request = f.requestTo("op:switch", f.base)
+				request.Selection.Route = switchRouteNewLine
+				request.Selection.NewLineName = "unapproved"
+				digest, err := switchSelectionDigest(request.Selection)
+				requireOK(t, err)
+				f.recordConflictDecision(t, "returnOriginal", f.base, next.ID, f.owner, digest)
+				want = ErrInvalid
+			case "wrongDigest":
+				var next NodeResult
+				conflict, next = f.openHeadConflict(t)
+				request = f.requestTo("op:switch", f.base)
+				request.Selection.Route = switchRouteHistory
+				f.recordConflictDecision(t, "returnOriginal", f.base, next.ID, f.owner, "stale-digest")
+				want = ErrApprovalStale
+			default:
+				var target VersionRef
+				conflict, target = f.recordHeadConflict(t, "returnOriginal", f.owner)
+				request = f.requestTo("op:switch", target)
+				request.Selection.Route = switchRouteHistory
+				switch shape {
+				case "otherLine":
+					// A second live line forks from the original node: the
+					// same node, another line.
+					fork := commitNode(t, f.store, "op:switch-fork", NodeRequest{
+						NewLine: "second", Parent: f.node, Changes: []Change{blobChange("b.txt", "b", 0o644)},
+					})
+					request.Selection.TargetV.LineID = fork.Line
+					want = ErrBindingConfirmationRequired
+				case "newLine":
+					// The original node on a new line the decision never chose.
+					request.Selection.Route = switchRouteNewLine
+					request.Selection.NewLineName = "unapproved"
+					want = ErrInvalid
+				}
+			}
+			request.ConflictRef = &conflict
+			before, err := f.workspace.LineHead(t.Context(), f.line)
+			requireOK(t, err)
+			plan, planErr := f.seat.PlanSwitch(t.Context(), request)
+			after, err := f.workspace.LineHead(t.Context(), f.line)
+			requireOK(t, err)
+			if after != before || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the switch moved the head %v to %v or changed the site", before, after)
+			}
+			if shape == "historyControl" || shape == "adoptControl" {
+				// The exact selection is admitted, and its source stays held.
+				requireOK(t, planErr)
+				if plan.Route != switchSaveHeld || plan.Reused || plan.Source == 0 || plan.Source == before {
+					t.Fatalf("the authorized switch planned route %q, reused %t, source %v; want held and saved",
+						plan.Route, plan.Reused, plan.Source)
+				}
+				return
+			}
+			if !errors.Is(planErr, want) {
+				t.Fatalf("the switch over a decision for another selection returned %v, want %v", planErr, want)
+			}
+			f.requireNoSwitchRequest(t, "op:switch")
+		})
+	}
+}
+
+// TestSwitchConflictDecisionHeldTheSeatWhenRecorded checks that the owner
+// and epoch of a conflict decision match the owner that held the duty when
+// the decision was recorded. A decision claiming an epoch that was never
+// current, an epoch that only claimed the seat later or an epoch that had
+// already been superseded authorizes nothing; a decision recorded by the
+// epoch that held the seat stays executable by that owner and by a later
+// claimant who holds the seat now.
+func TestSwitchConflictDecisionHeldTheSeatWhenRecorded(t *testing.T) {
+	shapes := []string{
+		"neverCurrent", "beforeItsClaim", "staleEpochAfterClaim",
+		"exactOwnerControl", "claimedAfter",
+	}
+	for _, shape := range shapes {
+		t.Run(shape, func(t *testing.T) {
+			f := newSwitchFixture(t)
+			requireOK(t, os.WriteFile(filepath.Join(f.root, "a.txt"), []byte("three"), 0o644))
+			nextEpoch := Owner{HolderID: f.owner.HolderID, ClaimEpoch: f.owner.ClaimEpoch + 1}
+			successor := Owner{HolderID: "holder-2", ClaimEpoch: f.owner.ClaimEpoch + 1}
+			var conflict RecordRef
+			var target VersionRef
+			owner := f.owner
+			switch shape {
+			case "neverCurrent":
+				// Epoch 2 never held the duty.
+				conflict, target = f.recordHeadConflict(t, "adoptObserved", nextEpoch)
+			case "beforeItsClaim":
+				// Epoch 2 recorded the decision before it claimed the seat.
+				conflict, target = f.recordHeadConflict(t, "adoptObserved", nextEpoch)
+				appendRecord(t, f.store, "op:switch-claim", &ObligationClaimAsk{
+					Project: operationProject, Obligation: f.obligation, Copy: f.state,
+					PreviousOwner: f.owner, NewOwner: nextEpoch,
+				}, &ObligationClaimOut{AtUTCns: 45})
+				owner = nextEpoch
+			case "staleEpochAfterClaim":
+				// Epoch 2 already claimed the seat before epoch 1 recorded
+				// the decision.
+				var next NodeResult
+				conflict, next = f.openHeadConflict(t)
+				appendRecord(t, f.store, "op:switch-claim", &ObligationClaimAsk{
+					Project: operationProject, Obligation: f.obligation, Copy: f.state,
+					PreviousOwner: f.owner, NewOwner: nextEpoch,
+				}, &ObligationClaimOut{AtUTCns: 43})
+				target = VersionRef{LineID: next.Line, NodeID: next.ID}
+				digest, err := switchSelectionDigest(Selection{
+					Action:  switchActionWhole,
+					Route:   switchRouteHead,
+					TargetV: target,
+				})
+				requireOK(t, err)
+				f.recordConflictDecision(t, "adoptObserved", target, next.ID, f.owner, digest)
+				owner = nextEpoch
+			case "exactOwnerControl":
+				conflict, target = f.recordHeadConflict(t, "adoptObserved", f.owner)
+			case "claimedAfter":
+				// Epoch 1 recorded the decision while it held the seat; a
+				// successor claimant later took over and executes it.
+				conflict, target = f.recordHeadConflict(t, "adoptObserved", f.owner)
+				appendRecord(t, f.store, "op:switch-claim", &ObligationClaimAsk{
+					Project: operationProject, Obligation: f.obligation, Copy: f.state,
+					PreviousOwner: f.owner, NewOwner: successor,
+				}, &ObligationClaimOut{AtUTCns: 45})
+				owner = successor
+			}
+			request := f.requestTo("op:switch", target)
+			request.Selection.Route = switchRouteHead
+			request.ConflictRef = &conflict
+			request.Owner = owner
+			before, err := f.workspace.LineHead(t.Context(), f.line)
+			requireOK(t, err)
+			plan, planErr := f.seat.PlanSwitch(t.Context(), request)
+			after, err := f.workspace.LineHead(t.Context(), f.line)
+			requireOK(t, err)
+			if after != before || f.siteContent(t, "a.txt") != "three" {
+				t.Fatalf("the switch moved the head %v to %v or changed the site", before, after)
+			}
+			if shape == "exactOwnerControl" || shape == "claimedAfter" {
+				requireOK(t, planErr)
+				if plan.Route != switchSaveHeld || plan.Reused || plan.Source == 0 || plan.Source == before {
+					t.Fatalf("the authorized switch planned route %q, reused %t, source %v; want held and saved",
+						plan.Route, plan.Reused, plan.Source)
+				}
+				return
+			}
+			if !errors.Is(planErr, ErrInvalid) {
+				t.Fatalf("the switch over a decision of an epoch that held nothing returned %v, want ErrInvalid", planErr)
+			}
+			f.requireNoSwitchRequest(t, "op:switch")
+		})
+	}
 }
 
 // TestRestoreRequiresDurableFullSource checks that the restore needs a

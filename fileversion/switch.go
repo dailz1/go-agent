@@ -389,9 +389,13 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 // checkSwitchConflict checks the conflict a switch answers.
 //
 // A request that names a conflict must name a recorded conflict of its own
-// duty, and the conflict must carry the decision of the seat holder that
-// chose the target of the selection. A conflict without a decision
-// authorizes nothing, and a decision of another holder authorizes nothing.
+// duty, and the conflict must carry a decision that authorizes exactly the
+// selection of the request: the decision was recorded by the owner and
+// epoch that held the duty at that time, and it chose the whole-switch
+// target on its line, by the one route its choice answers, with a matching
+// selection digest. A conflict without a decision authorizes nothing, and
+// a decision that chose another target, another route or another selection
+// authorizes nothing.
 func checkSwitchConflict(idx *index, req SwitchRequest) error {
 	if req.ConflictRef == nil {
 		return nil
@@ -422,18 +426,28 @@ func checkSwitchConflict(idx *index, req SwitchRequest) error {
 	if state.Decision == "" {
 		return fmt.Errorf("fileversion: the conflict %q has no decision: %w", conflict.ConflictID, ErrPendingWork)
 	}
-	decision, ok := findConflictDecision(idx, conflict.ConflictID, state.Decision)
+	decision, seq, ok := findConflictDecision(idx, conflict.ConflictID, state.Decision)
 	if !ok {
 		return fmt.Errorf("fileversion: the decision %q of the conflict is not in the log: %w",
 			state.Decision, ErrNotFound)
 	}
-	if decision.Extension.Holder.HolderID != req.Owner.HolderID {
-		return fmt.Errorf("fileversion: the decision %q comes from another holder: %w",
-			state.Decision, ErrInvalid)
-	}
 	if decision.Obligation != req.Obligation {
 		return fmt.Errorf("fileversion: the decision %q belongs to the duty %q, not %q: %w",
 			state.Decision, decision.Obligation, req.Obligation, ErrInvalid)
+	}
+	// The owner and epoch of the decision must match the owner that held
+	// the duty when the decision was recorded. An epoch that did not hold
+	// the seat at that time decides nothing for the one that holds it now.
+	holder, ok := dutyOwnerAt(idx, req.Obligation, seq)
+	if !ok || holder.HolderID == "" || holder.ClaimEpoch == 0 {
+		return fmt.Errorf("fileversion: the duty %q names no holder before the decision %q: %w",
+			req.Obligation, state.Decision, ErrInvalid)
+	}
+	if decision.Extension.Holder != holder {
+		return fmt.Errorf("fileversion: the decision %q was recorded by %q at the epoch %d, "+
+			"which did not hold the duty %q then: %w",
+			state.Decision, decision.Extension.Holder.HolderID, decision.Extension.Holder.ClaimEpoch,
+			req.Obligation, ErrInvalid)
 	}
 	switch decision.Choice {
 	case "adoptObserved", "returnOriginal":
@@ -441,19 +455,56 @@ func checkSwitchConflict(idx *index, req SwitchRequest) error {
 		return fmt.Errorf("fileversion: the decision %q chose %q, which no switch answers: %w",
 			state.Decision, decision.Choice, ErrInvalid)
 	}
-	if decision.TargetV.NodeID != req.Selection.TargetV.NodeID {
-		return fmt.Errorf("fileversion: the decision %q chose the node %v, the switch names %v: %w",
-			state.Decision, decision.TargetV.NodeID, req.Selection.TargetV.NodeID,
-			ErrBindingConfirmationRequired)
+	if req.Selection.Action != switchActionWhole {
+		return fmt.Errorf("fileversion: the decision %q answers a whole switch and not a %q one: %w",
+			state.Decision, req.Selection.Action, ErrInvalid)
+	}
+	if decision.TargetV != req.Selection.TargetV {
+		return fmt.Errorf("fileversion: the decision %q chose the line %v at the node %v, "+
+			"the switch names the line %v at the node %v: %w",
+			state.Decision, decision.TargetV.LineID, decision.TargetV.NodeID,
+			req.Selection.TargetV.LineID, req.Selection.TargetV.NodeID, ErrBindingConfirmationRequired)
+	}
+	if route := switchConflictRoute(decision.Choice); route != req.Selection.Route {
+		return fmt.Errorf("fileversion: the decision %q chose %q, which answers a %q switch and not a %q one: %w",
+			state.Decision, decision.Choice, route, req.Selection.Route, ErrInvalid)
+	}
+	digest, err := switchSelectionDigest(req.Selection)
+	if err != nil {
+		return err
+	}
+	if decision.Extension.SelectionDigest != digest {
+		return fmt.Errorf("fileversion: the decision %q chose the selection %q, the switch names %q: %w",
+			state.Decision, decision.Extension.SelectionDigest, digest, ErrApprovalStale)
 	}
 	return nil
 }
 
-// findConflictDecision returns the decision a conflict carries.
+// switchConflictRoute returns the one route a conflict choice answers.
+//
+// Adopting the observed head attaches the copy to the live head of the
+// line, and returning to the original inspects that fixed node and moves
+// no line. A decision between two heads answers no new line.
+func switchConflictRoute(choice string) string {
+	switch choice {
+	case "adoptObserved":
+		return switchRouteHead
+	case "returnOriginal":
+		return switchRouteHistory
+	default:
+		return ""
+	}
+}
+
+// findConflictDecision returns the latest recorded decision matching a
+// conflict and decision ID, together with its log sequence number.
 //
 // The projection keeps the decision ID of the conflict and not its record,
-// so the log is scanned for the decision that carries it.
-func findConflictDecision(idx *index, conflictID, decisionID string) (ConflictDecisionAsk, bool) {
+// so the log is scanned deterministically for the latest matching record.
+func findConflictDecision(idx *index, conflictID, decisionID string) (ConflictDecisionAsk, uint64, bool) {
+	var found ConflictDecisionAsk
+	var seq uint64
+	ok := false
 	for _, stored := range idx.receipts {
 		if stored.kind != "conflict_decision" {
 			continue
@@ -462,11 +513,67 @@ func findConflictDecision(idx *index, conflictID, decisionID string) (ConflictDe
 		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
 			continue
 		}
-		if ask.ConflictID == conflictID && ask.DecisionID == decisionID {
-			return ask, true
+		if ask.ConflictID != conflictID || ask.DecisionID != decisionID {
+			continue
 		}
+		if ok && stored.seq < seq {
+			continue
+		}
+		found, seq, ok = ask, stored.seq, true
 	}
-	return ConflictDecisionAsk{}, false
+	return found, seq, ok
+}
+
+// dutyOwnerAt returns the owner that held the duty at a position of the
+// log, the record at that position excluded.
+//
+// The log is the truth about who held the seat: the record that opened the
+// duty names its first owner, and every claim hands the duty to the next
+// epoch. The owner at a position is the one the last of those records
+// before it names.
+func dutyOwnerAt(idx *index, duty ObligationID, before uint64) (Owner, bool) {
+	var owner Owner
+	var at uint64
+	found := false
+	for _, stored := range idx.receipts {
+		if stored.seq >= before {
+			continue
+		}
+		obligation, named, ok := dutyOwnerRecord(stored)
+		if !ok || obligation != duty || (found && stored.seq < at) {
+			continue
+		}
+		owner, at, found = named, stored.seq, true
+	}
+	return owner, found
+}
+
+// dutyOwnerRecord returns the duty an owner record names and the owner
+// the duty holds from that record on. A record of another kind, or one
+// that does not decode, answers false.
+func dutyOwnerRecord(stored receipt) (ObligationID, Owner, bool) {
+	switch stored.kind {
+	case "obligation_open":
+		var ask ObligationOpenAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			return "", Owner{}, false
+		}
+		return ask.Obligation, ask.Owner, true
+	case "boundary_open":
+		var ask BoundaryOpenAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			return "", Owner{}, false
+		}
+		return ask.Obligation, ask.Owner, true
+	case "obligation_claim":
+		var ask ObligationClaimAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			return "", Owner{}, false
+		}
+		return ask.Obligation, ask.NewOwner, true
+	default:
+		return "", Owner{}, false
+	}
 }
 
 // checkSwitchIdle refuses a switch while another duty of the copy is open.
