@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -190,33 +191,36 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 		_ = workspace.Close()
 		return nil, err
 	}
-	registry, err := freezeRegistrations(cfg.Registrations)
-	if err != nil {
-		_ = workspace.Close()
-		return nil, err
-	}
 	holder, err := newHolderID()
 	if err != nil {
 		_ = workspace.Close()
 		return nil, err
 	}
 	session := &Session{
-		store:         cfg.Store,
-		workspace:     workspace,
-		ledger:        workspace,
-		registration:  report.Registration,
-		project:       cfg.Project,
-		thread:        cfg.ThreadID,
-		copyID:        cfg.CopyID,
-		approval:      cfg.Approval,
-		preview:       cfg.Preview,
-		writeback:     cfg.Writeback,
-		approvalTTL:   cfg.ApprovalTTL,
-		registrations: registry.Registrations(),
-		registry:      registry,
-		holderID:      holder,
-		scanTimeout:   cfg.ScanTimeout,
+		store:        cfg.Store,
+		workspace:    workspace,
+		ledger:       workspace,
+		registration: report.Registration,
+		project:      cfg.Project,
+		thread:       cfg.ThreadID,
+		copyID:       cfg.CopyID,
+		approval:     cfg.Approval,
+		preview:      cfg.Preview,
+		writeback:    cfg.Writeback,
+		approvalTTL:  cfg.ApprovalTTL,
+		holderID:     holder,
+		scanTimeout:  cfg.ScanTimeout,
 	}
+	// The query tools of the host are frozen with the registrations of
+	// the caller: a run that may read the versions announces them.
+	registrations := append(slices.Clone(cfg.Registrations), session.queryRegistrations(cfg.Registrations)...)
+	registry, err := freezeRegistrations(registrations)
+	if err != nil {
+		_ = workspace.Close()
+		return nil, err
+	}
+	session.registrations = registry.Registrations()
+	session.registry = registry
 	// The mandatory options are installed last: a managed execution
 	// cannot replace them.
 	options := append([]agent.Option{}, cfg.AgentOptions...)
