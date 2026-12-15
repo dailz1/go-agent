@@ -90,7 +90,7 @@ Its [M1 contract](harness/DESIGN.md) covers Linux-first streaming chat, code/she
 
 The [skills satellite](skills/README.md) is a stdlib-only loader that turns a skill directory (one subdir per `SKILL.md`) into a single distributor Tool — the model sees the catalog in the tool description and loads a skill body on demand via `skills.Load` + `Set.Tool()`; refresh is re-`Load` + `Registry.Replace`.
 
-The [fileversion satellite](fileversion/README.md) is the file-version storage core: content-addressed object store, checksummed node log, lines, descriptions, quota and reachability reclamation, bounded diff; workspace capture and version switching come later.
+The [fileversion satellite](fileversion/README.md) is the file-versioning layer in two packages. [`fileversion`](fileversion/README.md) is the storage core and the layers above it: content-addressed object store, checksummed node log, lines, descriptions, quota and reachability reclamation, bounded diff, plus the workspace transactions, version switching, the notification outbox, the program adapter contract, recovery, the confined staging area and its capability probe — stdlib-only. [`fileversion/host`](fileversion/host/README.md) is the agent-facing half: the owned session store, the managed run, the frozen tool registrations, approvals and the five model-facing tools. The reference wiring is [examples/fileversion](examples/fileversion/README.md).
 
 ## Examples
 
