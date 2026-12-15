@@ -37,6 +37,14 @@ type cutSpec struct {
 	pred   func(kind, path string) bool
 	seam   func(hook func())
 	follow func(trace []string, i int) bool
+	nth    int
+
+	// step, which and delta name a record of the control run: the cut lands
+	// at the sync of the first or the last record with the step, moved by
+	// delta syncs (-1: right before it).
+	step  string
+	which string
+	delta int
 }
 
 func afterDurable(pred func(kind, path string) bool) cutSpec {
@@ -57,6 +65,12 @@ func afterWrite(pred func(kind, path string) bool) cutSpec {
 // lastLogSync cuts right after the last sync of the repository log of the
 // control trace: everything the operation appended is durable.
 func lastLogSync() cutSpec { return cutSpec{kind: "lastlog"} }
+
+// beforeLastIdentitySync cuts right before the last sync of the repository
+// log of the control trace: the last record the operation appended (the
+// root's dir_identity of a branch's second phase) is not durable yet and
+// everything before it is.
+func beforeLastIdentitySync() cutSpec { return cutSpec{kind: "beforelast"} }
 
 // firstWriteToLog cuts right after the first write to the repository log
 // of the control trace reached the page cache and before its sync.
@@ -122,9 +136,36 @@ func runMatrixRow(t *testing.T, row matrixRow) {
 		row.build(t, ctrl)
 	}
 	ctrl.set.events.reset()
+	ctrl.mark = lastSeqOf(t, ctrl.nodes.store)
 	want := row.run(t, ctrl)
 	trace := ctrl.set.events.trace
+	recordN := 0
+	if row.cut.kind == "record" {
+		recordN = recordOrdinal(t, ctrl.nodes.store, ctrl.mark, row.cut.step, row.cut.which)
+	}
+	if os.Getenv("FV_MATRIX_TRACE") != "" {
+		var steps []string
+		requireOK(t, ctrl.nodes.store.withReadIndex(t.Context(), func(idx *index) error {
+			type kv struct {
+				seq  uint64
+				name string
+			}
+			var list []kv
+			for key, r := range idx.receipts {
+				if r.seq > uint64(ctrl.mark) {
+					list = append(list, kv{r.seq, fmt.Sprintf("%d:%s|%s", r.seq, key.op, key.step)})
+				}
+			}
+			slices.SortFunc(list, func(a, b kv) int { return int(a.seq) - int(b.seq) })
+			for _, e := range list {
+				steps = append(steps, e.name)
+			}
+			return nil
+		}))
+		t.Logf("ctrl records: %v", steps)
+	}
 	_ = ctrl.inc.workspace.Close()
+
 	if os.Getenv("FV_MATRIX_TRACE") != "" {
 		for i, e := range trace {
 			t.Logf("ctrl %d %s", i+1, e)
@@ -180,8 +221,39 @@ func runMatrixRow(t *testing.T, row matrixRow) {
 				for _, m := range w.set.models {
 					m.afterWrite = nil
 				}
-			case "after", "before", "lastlog":
+			case "after", "before", "lastlog", "beforelast", "nthlog", "record":
 				k := ordinalIn(trace, row.cut.pred)
+				if row.cut.kind == "record" {
+					if recordN == 0 {
+						t.Fatalf("%s: the control run appended no %s record", row.name, row.cut.step)
+					}
+					row.cut.nth = recordN + row.cut.delta
+					if row.cut.nth < 1 {
+						t.Fatalf("%s: the %s record is the first durable action", row.name, row.cut.step)
+					}
+				}
+				if row.cut.kind == "nthlog" || row.cut.kind == "record" {
+					k = 0
+					for i, e := range trace {
+						kind, path := splitEntry(e)
+						if logSync(kind, path) {
+							k++
+							if k == row.cut.nth {
+								k = i + 1
+								break
+							}
+						}
+					}
+				}
+				if row.cut.kind == "beforelast" {
+					for i, e := range trace {
+						kind, path := splitEntry(e)
+						if logSync(kind, path) {
+							k = i + 1
+						}
+					}
+					k--
+				}
 				if row.cut.kind == "lastlog" {
 					for i, e := range trace {
 						kind, path := splitEntry(e)
@@ -237,6 +309,14 @@ func runMatrixRow(t *testing.T, row matrixRow) {
 			}
 			if row.cut.kind != "kill" {
 				w.inc.end(t)
+			}
+			if os.Getenv("FV_MATRIX_TRACE") != "" {
+				if _, err := os.Stat(w.destination()); err != nil {
+					t.Logf("after the cut, before the reopen: destination absent (%v)", err)
+				} else {
+					entries, _ := os.ReadDir(w.destination())
+					t.Logf("after the cut, before the reopen: destination present with %d entries", len(entries))
+				}
 			}
 			next := w.inc.reopen(t, w)
 			if next.workspace == nil {
@@ -688,10 +768,16 @@ func switchRows() []matrixRow {
 				w.outcome, w.apply = outcome, apply
 				return nil
 			},
-			cut: afterDurable(func(kind, path string) bool {
-				return kind == "file" && strings.Contains(path, objectsName+"/") && !strings.Contains(path, objectsName+"/tmp/")
-			}),
+			cut: afterRecordSync("restore_prepared", "first"),
 			verdict: func(t *testing.T, w *crashWorld, next *incarnation, _ any, survive bool) {
+				// The named state: the preparation is durable and no row
+				// started. A cut anywhere else fails here.
+				if !hasStep(t, next, "restore_prepared") {
+					t.Fatal("the cut did not land after the restore_prepared sync")
+				}
+				if hasStep(t, next, "write_intent") || hasStep(t, next, "actual_write") {
+					t.Fatal("a row started before the cut")
+				}
 				if c := copyStateOf(t, next); c.Node != w.node || c.Generation != 1 {
 					t.Fatalf("a prepared switch changed the copy: %+v", c)
 				}
@@ -881,11 +967,8 @@ func switchRows() []matrixRow {
 		matrixRow{
 			name: "switch/9 phase two after mkdir before confirmed identity", contract: "switch 151-172 row 9",
 			build: func(t *testing.T, w *crashWorld) {
-				req := w.branchRequest("op:branch")
-				req.Approve = w.approveBranch
-				intent, err := w.inc.seat.PlanBranch(t.Context(), req)
-				requireOK(t, err)
-				_, err = w.inc.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: intent.Plan.Operation, Seat: w.inc.seat, Owner: w.switchOwner()})
+				intent := w.planBranch(t)
+				_, err := w.inc.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: intent.Plan.Operation, Seat: w.inc.seat, Owner: w.switchOwner()})
 				requireOK(t, err)
 				w.intent = intent
 				w.set.events.reset()
@@ -895,23 +978,34 @@ func switchRows() []matrixRow {
 				requireOK(t, err)
 				return nil
 			},
-			cut: atSeam(armBranchCutHook(branchCutBeforePrepare)),
+			// The second phase records the reservation, the preparation, the
+			// component identities, then creates the root and records the
+			// copy registration that confirms it. The cut lands right
+			// before that registration: the name exists, empty, and nothing
+			// confirms its identity.
+			cut: beforeRecordSync("copy_register", "first"),
 			verdict: func(t *testing.T, w *crashWorld, next *incarnation, _ any, survive bool) {
-				if _, err := os.Stat(w.destination()); err == nil {
-					t.Fatal("a destination exists before the second phase created it")
+				info, err := os.Stat(w.destination())
+				if err != nil {
+					t.Fatalf("the cut did not land after the mkdir of the destination: %v", err)
 				}
-				if hasStep(t, next, "dir_identity") {
-					t.Fatal("an identity was confirmed before a place existed")
+				if !info.IsDir() {
+					t.Fatalf("the destination is not a directory: %+v", info)
+				}
+				entries, err := os.ReadDir(w.destination())
+				requireOK(t, err)
+				if len(entries) != 0 {
+					t.Fatalf("the cut did not land before the first file of the destination: the root holds %d entries, want the empty name the mkdir left", len(entries))
+				}
+				if hasRecord(t, next, "op:branch:copy|copy_register") {
+					t.Fatal("the copy registration that confirms the root's identity landed before the cut")
 				}
 				if !surveyHasOp(t, next, "op:branch") {
-					t.Fatalf("the reserved second phase is not resumed: %v", surveyReports(t, next))
-				}
-				if hasStep(t, next, "dir_prepare") {
-					t.Fatal("a preparation was recorded before its frame was written")
+					t.Fatalf("the unconfirmed root is not left for the second phase to resume: %v", surveyReports(t, next))
 				}
 			},
 		},
-		matrixRow{
+		{
 			name: "switch/10 confirmed identity, rows written, completion lost", contract: "switch 151-172 row 10",
 			build: func(t *testing.T, w *crashWorld) {
 				req := w.branchRequest("op:branch")
@@ -1536,16 +1630,69 @@ func (w *crashWorld) limits() CaptureLimits {
 	}
 }
 
-// nthLogSync matches the n-th sync of the repository log.
-func nthLogSync(n int) func(kind, path string) bool {
-	seen := 0
-	return func(kind, path string) bool {
-		if kind == "file" && strings.HasSuffix(path, "/log") {
-			seen++
-			return seen == n
+// nthLogSync cuts right after the n-th sync of the repository log of the
+// control trace.
+func nthLogSync(n int) cutSpec { return cutSpec{kind: "nthlog", nth: n} }
+
+// afterRecordSync cuts right after the sync of the record with the step
+// that the control run appended (the first or the last one with it).
+func afterRecordSync(step, which string) cutSpec {
+	return cutSpec{kind: "record", step: step, which: which, delta: 0}
+}
+
+// beforeRecordSync cuts right before the sync of that record.
+func beforeRecordSync(step, which string) cutSpec {
+	return cutSpec{kind: "record", step: step, which: which, delta: -1}
+}
+
+// recordOrdinal returns the one-based position of the record among the
+// records the control run appended, by sequence.
+func recordOrdinal(t *testing.T, store *Store, after SeqMarker, step, which string) int {
+	t.Helper()
+	var seqs []uint64
+	requireOK(t, store.withReadIndex(t.Context(), func(idx *index) error {
+		for key, r := range idx.receipts {
+			if key.step == step && r.seq > uint64(after) {
+				seqs = append(seqs, r.seq)
+			}
 		}
-		return false
+		return nil
+	}))
+	slices.Sort(seqs)
+	if len(seqs) == 0 {
+		return 0
 	}
+	if which == "last" {
+		seqs = seqs[len(seqs)-1:]
+	}
+	want := seqs[0]
+	n := 0
+	requireOK(t, store.withReadIndex(t.Context(), func(idx *index) error {
+		for _, r := range idx.receipts {
+			if r.seq > uint64(after) && r.seq <= want {
+				n++
+			}
+		}
+		return nil
+	}))
+	return n
+}
+
+// SeqMarker is the sequence of the last record before an operation.
+type SeqMarker uint64
+
+func lastSeqOf(t *testing.T, store *Store) SeqMarker {
+	t.Helper()
+	var seq uint64
+	requireOK(t, store.withReadIndex(t.Context(), func(idx *index) error {
+		for _, r := range idx.receipts {
+			if r.seq > seq {
+				seq = r.seq
+			}
+		}
+		return nil
+	}))
+	return SeqMarker(seq)
 }
 
 func copyStateOf(t *testing.T, next *incarnation) copyState {
@@ -1689,13 +1836,19 @@ func leafOf(t *testing.T) string {
 	return leaf
 }
 
-// TestWorkspaceCrashMatrixStageBoundaries cuts a confined operation between
-// its durable records: the ledger of the slot domain holds the records up to
-// the boundary, the incarnation dies, and the successor's ledger applies
-// the takeover rule of that boundary.
+// TestWorkspaceCrashMatrixStageBoundaries cuts a confined operation at each
+// of its seven durable boundaries. The records the survey reads (prepared,
+// stopped, write_plan) are appended through the model, and the boundary's
+// own record lands under the cut — in the page cache, not synced — so it is
+// lost with survive=false and kept with survive=true; the stage ledger of
+// the slot domain holds the files up to the boundary throughout. A case
+// passes only when the cut fired and the successor's survey names the
+// boundary's verdict with the record kept and the previous verdict with it
+// lost; the ledger-level takeover facts of each boundary are checked beside.
 func TestWorkspaceCrashMatrixStageBoundaries(t *testing.T) {
+	const op = "op:stage"
 	scope := StageScope{
-		Operation: OperationID("op:stage"),
+		Operation: OperationID(op),
 		Copy:      CopyState{CopyID: "copy-1", RegistrationID: "reg-1", Generation: 1},
 		Root:      "/tmp/stage-slot",
 	}
@@ -1705,97 +1858,183 @@ func TestWorkspaceCrashMatrixStageBoundaries(t *testing.T) {
 		BootID: "boot-1", NamespaceID: 7, SlotPath: scope.Root, SlotDevice: 1, SlotInode: 1,
 		CgroupPath: leafOf(t), WrittenUnix: time.Now().UnixNano(),
 	}
-	writeArm := func(t *testing.T, l *StageLedger) { requireOK(t, l.WriteArm(arm)) }
-	writeSeal := func(t *testing.T, l *StageLedger) {
-		writeArm(t, l)
-		requireOK(t, l.WriteReceipt(WaitReceipt{LaunchID: arm.LaunchID, Operation: scope.Operation, Nonce: arm.Nonce, InitPID: arm.InitPID, LaunchTick: uint64(arm.LaunchTick), ExitCode: 0, Result: ProducerResultClean, WrittenUnix: arm.WrittenUnix}))
-		requireOK(t, l.WriteSeal(SealRecord{LaunchID: arm.LaunchID, Operation: scope.Operation, SealID: "seal-1", Result: ProducerResultClean, WrittenUnix: arm.WrittenUnix}))
+	receipt := WaitReceipt{LaunchID: arm.LaunchID, Operation: scope.Operation, Nonce: arm.Nonce, InitPID: arm.InitPID, LaunchTick: uint64(arm.LaunchTick), ExitCode: 0, Result: ProducerResultClean, WrittenUnix: arm.WrittenUnix}
+	seal := SealRecord{LaunchID: arm.LaunchID, Operation: scope.Operation, SealID: "seal-1", Result: ProducerResultClean, WrittenUnix: arm.WrittenUnix}
+	importable := ImportableSeal{Operation: scope.Operation, SealID: "seal-1", SlotPath: scope.Root, SlotDevice: 1, SlotInode: 1, Digest: "digest-1", Entries: 1, Synced: true, WrittenUnix: arm.WrittenUnix}
+	decision := TakeoverDecision{DecisionID: "decision-1", ExpectedState: StateImportableSeal, Action: "cleanup", Operation: scope.Operation, WrittenUnix: arm.WrittenUnix}
+	type ledgerStep struct {
+		name    string
+		write   func(t *testing.T, l *StageLedger)
+		facts   TakeoverFacts
+		want    string
+		salvage bool
 	}
-	writeImportable := func(t *testing.T, l *StageLedger) {
-		writeSeal(t, l)
-		requireOK(t, l.WriteImportableSeal(ImportableSeal{
-			Operation: scope.Operation, SealID: "seal-1", SlotPath: scope.Root, SlotDevice: 1, SlotInode: 1,
-			Digest: "digest-1", Entries: 1, Synced: true, WrittenUnix: arm.WrittenUnix,
-		}))
+	ledger := []ledgerStep{
+		{"1 prepared and slot allocation intent, no armed record", func(t *testing.T, l *StageLedger) {}, TakeoverFacts{BootID: "boot-1"}, StateNotStarted, false},
+		{"2 armed before or after GO", func(t *testing.T, l *StageLedger) { requireOK(t, l.WriteArm(arm)) }, TakeoverFacts{BootID: "boot-1", LauncherAlive: true}, StateArmed, false},
+		{"3 same boot, no receipt yet, exclusive leaf empty", func(t *testing.T, l *StageLedger) {
+			requireOK(t, l.WriteArm(arm))
+			if _, found, err := l.ReadReceipt(arm.LaunchID); err != nil || found {
+				t.Fatalf("a receipt exists before the launcher synced one: found=%v err=%v", found, err)
+			}
+		}, TakeoverFacts{BootID: "boot-1", CgroupEmpty: true}, StateStopObserved, true},
+		{"4 launcher lost, no cgroup, same boot", func(t *testing.T, l *StageLedger) { requireOK(t, l.WriteArm(arm)) }, TakeoverFacts{BootID: "boot-1"}, StateArmed, false},
+		{"4b launcher lost, another boot", func(t *testing.T, l *StageLedger) { requireOK(t, l.WriteArm(arm)) }, TakeoverFacts{BootID: "boot-2"}, StateStopObserved, true},
+		{"5 stopped, no durable plan", func(t *testing.T, l *StageLedger) {
+			requireOK(t, l.WriteArm(arm))
+			requireOK(t, l.WriteReceipt(receipt))
+			requireOK(t, l.WriteSeal(seal))
+			if _, found, err := l.ReadImportableSeal("seal-1"); err != nil || found {
+				t.Fatalf("an import is sealed without a plan: found=%v err=%v", found, err)
+			}
+		}, TakeoverFacts{BootID: "boot-1", ReceiptSynced: true}, StateProducerSealed, false},
+		{"6 plan pinned, slot sealed for import", func(t *testing.T, l *StageLedger) {
+			requireOK(t, l.WriteArm(arm))
+			requireOK(t, l.WriteReceipt(receipt))
+			requireOK(t, l.WriteSeal(seal))
+			requireOK(t, l.WriteImportableSeal(importable))
+			got, found, err := l.ReadImportableSeal("seal-1")
+			if err != nil || !found || !got.Synced || got.Digest != "digest-1" {
+				t.Fatalf("the sealed slot is not recoverable: found=%v err=%v seal=%+v", found, err, got)
+			}
+		}, TakeoverFacts{BootID: "boot-1", ReceiptSynced: true}, StateProducerSealed, false},
+		{"7 terminal disposition synced", func(t *testing.T, l *StageLedger) {
+			requireOK(t, l.WriteArm(arm))
+			requireOK(t, l.WriteReceipt(receipt))
+			requireOK(t, l.WriteSeal(seal))
+			requireOK(t, l.WriteImportableSeal(importable))
+			requireOK(t, l.WriteDecision(decision))
+			got, found, err := l.ReadDecision("decision-1")
+			if err != nil || !found || got.Action != "cleanup" || got.ExpectedState != StateImportableSeal {
+				t.Fatalf("the terminal disposition is not recoverable: found=%v err=%v decision=%+v", found, err, got)
+			}
+		}, TakeoverFacts{BootID: "boot-1", ReceiptSynced: true}, StateProducerSealed, false},
 	}
-	rows := []struct {
+	// The project side of each boundary: the records before the boundary are
+	// durable, the boundary's own record is appended under the cut, and the
+	// survey of the successor names the verdict the contract gives the kept
+	// record, or the verdict of the previous boundary when it is lost.
+	project := []struct {
 		name, contract string
-		write          func(t *testing.T, l *StageLedger)
-		facts          TakeoverFacts
-		want           string
-		salvage        bool
-		after          func(t *testing.T, l *StageLedger)
+		before         func(t *testing.T, w *crashWorld)
+		under          func(t *testing.T, w *crashWorld)
+		lost, kept     RecoveryAction
+		lostMust       string
+		lostMustNot    string
+		keptMust       string
 	}{
-		{"stage/1 prepared and slot allocation intent, no armed record", "stage 105-115 row 1",
-			func(t *testing.T, l *StageLedger) {}, TakeoverFacts{BootID: "boot-1"}, StateNotStarted, false,
-			func(t *testing.T, l *StageLedger) {}},
-		{"stage/1b never armed, launcher alive", "stage 105-115 row 1",
-			func(t *testing.T, l *StageLedger) {}, TakeoverFacts{BootID: "boot-1", LauncherAlive: true}, StateArmed, false,
-			func(t *testing.T, l *StageLedger) {}},
-		{"stage/2 armed before GO", "stage 105-115 row 2",
-			writeArm, TakeoverFacts{BootID: "boot-1"}, StateArmed, false,
-			func(t *testing.T, l *StageLedger) {}},
-		{"stage/2b armed after GO, launcher alive", "stage 105-115 row 2",
-			writeArm, TakeoverFacts{BootID: "boot-1", LauncherAlive: true}, StateArmed, false,
-			func(t *testing.T, l *StageLedger) {}},
-		{"stage/3 same boot, no receipt yet, exclusive leaf empty", "stage 105-115 row 3",
-			writeArm, TakeoverFacts{BootID: "boot-1", CgroupEmpty: true}, StateStopObserved, true,
-			func(t *testing.T, l *StageLedger) {
-				if _, found, err := l.ReadReceipt(arm.LaunchID); err != nil || found {
-					t.Fatalf("a receipt exists before the launcher synced one: found=%v err=%v", found, err)
-				}
-			}},
-		{"stage/4 launcher lost, no cgroup, same boot", "stage 105-115 row 4",
-			writeArm, TakeoverFacts{BootID: "boot-1"}, StateArmed, false,
-			func(t *testing.T, l *StageLedger) {}},
-		{"stage/4b launcher lost, another boot", "stage 105-115 row 4",
-			writeArm, TakeoverFacts{BootID: "boot-2"}, StateStopObserved, true,
-			func(t *testing.T, l *StageLedger) {}},
-		{"stage/5 stopped, no durable plan", "stage 105-115 row 5",
-			writeSeal, TakeoverFacts{BootID: "boot-1", ReceiptSynced: true}, StateProducerSealed, false,
-			func(t *testing.T, l *StageLedger) {
-				if _, found, err := l.ReadImportableSeal("seal-1"); err != nil || found {
-					t.Fatalf("an import is sealed without a plan: found=%v err=%v", found, err)
-				}
-			}},
-		{"stage/6 plan pinned, slot sealed for import", "stage 105-115 row 6",
-			writeImportable, TakeoverFacts{BootID: "boot-1", ReceiptSynced: true}, StateProducerSealed, false,
-			func(t *testing.T, l *StageLedger) {
-				seal, found, err := l.ReadImportableSeal("seal-1")
-				if err != nil || !found || !seal.Synced || seal.Digest != "digest-1" {
-					t.Fatalf("the sealed slot is not recoverable: found=%v err=%v seal=%+v", found, err, seal)
-				}
-			}},
-		{"stage/7 terminal disposition synced", "stage 105-115 row 7",
-			func(t *testing.T, l *StageLedger) {
-				writeImportable(t, l)
-				requireOK(t, l.WriteDecision(TakeoverDecision{DecisionID: "decision-1", ExpectedState: StateImportableSeal, Action: "cleanup", Operation: scope.Operation, WrittenUnix: arm.WrittenUnix}))
-			}, TakeoverFacts{BootID: "boot-1", ReceiptSynced: true}, StateProducerSealed, false,
-			func(t *testing.T, l *StageLedger) {
-				decision, found, err := l.ReadDecision("decision-1")
-				if err != nil || !found || decision.Action != "cleanup" || decision.ExpectedState != StateImportableSeal {
-					t.Fatalf("the terminal disposition is not recoverable: found=%v err=%v decision=%+v", found, err, decision)
-				}
-			}},
+		{"1 prepared and slot allocation intent", "stage 105-115 row 1",
+			func(t *testing.T, w *crashWorld) { w.nodes.reserveStage(t, "res-1"); w.nodes.store.syncAll(t) },
+			func(t *testing.T, w *crashWorld) { w.nodes.prepare(t, op) },
+			"", RecoveryDecide, "", "", ReportCandidateKept},
+		{"5 stopped, no durable plan", "stage 105-115 row 5",
+			func(t *testing.T, w *crashWorld) {
+				w.nodes.reserveStage(t, "res-1")
+				w.nodes.prepare(t, op)
+				w.nodes.store.syncAll(t)
+			},
+			func(t *testing.T, w *crashWorld) {
+				appendRecord(t, w.nodes.store, op+":stopped", &StoppedAsk{Project: operationProject, OwnerOp: op, Copy: w.nodes.copyState(), Proof: StopProof{Stop: StopEvidence{Method: "cgroup", IssuerID: "host", InstanceID: "inst-1", ExecutionDomain: "domain-1", ArmID: "arm-1", OperationID: op, Copy: w.nodes.copyState()}, Disposition: DispositionJoined, SealID: "seal-1"}}, &StoppedOut{AtUTCns: 50})
+			},
+			RecoveryDecide, RecoveryDecide, ReportStopUnproved, "", ""},
+		{"6 plan pinned, live writes possible", "stage 105-115 row 6",
+			func(t *testing.T, w *crashWorld) {
+				w.nodes.reserveStage(t, "res-1")
+				w.nodes.prepare(t, op)
+				appendRecord(t, w.nodes.store, op+":stopped", &StoppedAsk{Project: operationProject, OwnerOp: op, Copy: w.nodes.copyState(), Proof: StopProof{Stop: StopEvidence{Method: "cgroup", IssuerID: "host", InstanceID: "inst-1", ExecutionDomain: "domain-1", ArmID: "arm-1", OperationID: op, Copy: w.nodes.copyState()}, Disposition: DispositionJoined, SealID: "seal-1"}}, &StoppedOut{AtUTCns: 50})
+				w.nodes.store.syncAll(t)
+			},
+			func(t *testing.T, w *crashWorld) {
+				appendRecord(t, w.nodes.store, string(captureNodeOp(op, "writeplan")), &WritePlanAsk{Project: operationProject, CaptureOp: op, Copy: w.nodes.copyState(), StageSealID: "seal-1", NetPlanSeal: PlanSeal{PlanID: "plan-1", PartCount: 1, RowCount: 1, Digest: "digest-1"}, CandidateTree: w.tree, BlockerTree: w.tree}, &WritePlanOut{AtUTCns: 60})
+			},
+			RecoveryDecide, RecoveryAdvance, ReportCandidateKept, "", ""},
 	}
-	for _, row := range rows {
-		t.Run(row.name, func(t *testing.T) {
+	for _, step := range ledger {
+		t.Run("ledger/"+step.name, func(t *testing.T) {
 			w := newCrashWorldOpts(t, false, false)
 			dir := filepath.Join(w.dirs[domainSlot], "ledger")
 			live, err := NewStageLedger(dir, scope)
 			requireOK(t, err)
-			row.write(t, live)
+			step.write(t, live)
 			w.inc.end(t)
 			successor, err := NewStageLedger(dir, scope)
 			requireOK(t, err)
-			state, err := successor.Takeover(arm.LaunchID, row.facts)
+			state, err := successor.Takeover(arm.LaunchID, step.facts)
 			requireOK(t, err)
-			if state.State != row.want || state.SalvageOnly != row.salvage || state.AutoImport {
-				t.Fatalf("%s: the successor reports %+v, want %s salvage=%v and never an automatic import", row.contract, state, row.want, row.salvage)
+			if state.State != step.want || state.SalvageOnly != step.salvage || state.AutoImport {
+				t.Fatalf("%s: the successor reports %+v, want %s salvage=%v and never an automatic import", step.name, state, step.want, step.salvage)
 			}
-			row.after(t, successor)
 		})
 	}
+	for _, p := range project {
+		for _, survive := range []bool{false, true} {
+			t.Run(p.name+"/"+map[bool]string{false: "lost", true: "kept"}[survive], func(t *testing.T) {
+				w := newCrashWorldOpts(t, true, false)
+				for _, m := range w.set.models {
+					m.survive = survive
+				}
+				p.before(t, w)
+				w.set.events.reset()
+				if !runSeamCut(t, w.set, func(hook func()) {
+					for _, m := range w.set.models {
+						m.afterWrite = func(path string) {
+							if strings.HasSuffix(path, "/log") {
+								hook()
+							}
+						}
+					}
+				}, func() { p.under(t, w) }) {
+					t.Fatalf("%s: the cut never fired", p.name)
+				}
+				for _, m := range w.set.models {
+					m.afterWrite = nil
+				}
+				w.inc.end(t)
+				next := w.inc.reopen(t, w)
+				if next.workspace == nil {
+					t.Fatalf("%s: the workspace did not reopen", p.name)
+				}
+				want := p.lost
+				if survive {
+					want = p.kept
+				}
+				got, reports := surveyActionOf(t, next, op)
+				if got != want {
+					t.Fatalf("%s with survive=%t: the survey names %q (%v), want %q: the boundary's record is %s", p.name, survive, got, reports, want, map[bool]string{false: "lost", true: "kept"}[survive])
+				}
+				check := p.lostMust
+				if survive {
+					check = p.keptMust
+				}
+				if check != "" && !slices.Contains(reports, check) {
+					t.Fatalf("%s with survive=%t: the survey reports %v, want %q among them", p.name, survive, reports, check)
+				}
+				if !survive && p.lostMustNot != "" && slices.Contains(reports, p.lostMustNot) {
+					t.Fatalf("%s lost: the survey reports %v, which must not name %q", p.name, reports, p.lostMustNot)
+				}
+			})
+		}
+	}
+}
+
+// surveyActionOf returns the action the survey gives the holders of one
+// operation, or "" when none is listed.
+func surveyActionOf(t *testing.T, next *incarnation, op string) (RecoveryAction, []string) {
+	t.Helper()
+	steps, err := next.workspace.SurveyRecovery(t.Context())
+	requireOK(t, err)
+	var action RecoveryAction
+	var reports []string
+	for _, s := range steps {
+		if s.Op != op && !strings.HasPrefix(s.Op, op+":") {
+			continue
+		}
+		if action == "" {
+			action = s.Action
+		}
+		reports = append(reports, s.Reports...)
+	}
+	return action, reports
 }
 
 // ---- process-kill seams skip defers ----

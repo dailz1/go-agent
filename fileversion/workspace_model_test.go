@@ -171,6 +171,9 @@ type crashWorld struct {
 	// takes the copy itself
 	seatless bool
 
+	// mark is the last record sequence before the operation of a row
+	mark SeqMarker
+
 	// the handles the rows carry from their build to their run
 	handle      CaptureHandle
 	lastReceipt WriteReceipt
