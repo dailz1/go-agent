@@ -876,19 +876,7 @@ func checkSwitchIdle(idx *index, req SwitchRequest) error {
 // names the thread. The redirect record keys its freeze by the redirect
 // ID, so every redirect is compared by the thread it froze.
 func switchThreadFrozen(idx *index, thread ThreadRef) bool {
-	for _, stored := range idx.receipts {
-		if stored.kind != "redirect_freeze" {
-			continue
-		}
-		var ask RedirectFreezeAsk
-		if err := decodeCanonicalShape(stored.ask, &ask); err != nil || !ask.Frozen {
-			continue
-		}
-		if ask.Thread == thread {
-			return true
-		}
-	}
-	return false
+	return redirectThreadFrozen(idx, thread)
 }
 
 // checkSwitchEarlierWork refuses a second ordinary switch over a copy

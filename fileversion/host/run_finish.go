@@ -206,7 +206,15 @@ func (r *Run) finish(ctx context.Context, class string) {
 		r.setSaveError(err)
 	}
 	r.recordExit(work, class)
-	if !r.establishedNow() {
+	frozen := r.frozenByNow() != ""
+	if class == ExitCancelledReadOnly {
+		r.mu.Lock()
+		r.cancelledReadOnly = true
+		r.mu.Unlock()
+	}
+	if !r.establishedNow() && !frozen {
+		// A frozen duty closes through its redirect: the redirect proves
+		// the exception and carries the completion into the frame.
 		reason := fileversion.FinishSetupNotEstablished
 		if class == ExitCancelledReadOnly {
 			reason = fileversion.FinishCancelledReadOnlyResume
@@ -217,6 +225,12 @@ func (r *Run) finish(ctx context.Context, class string) {
 	// The description of the round goes on the node the run installed.
 	// The nodes the run inherited keep the description they have.
 	r.describeRound(work, class)
+	if frozen {
+		// The seat stays with the run until the frame of the redirect is
+		// durable; neither Done nor a late task releases it.
+		close(r.finished)
+		return
+	}
 	r.releaseSeat(work)
 	r.session.release(r)
 	close(r.finished)
@@ -292,6 +306,7 @@ func (r *Run) recordExit(ctx context.Context, class string) {
 	duty := r.obligation
 	established := r.established
 	reply := r.reply
+	token := r.token
 	r.mu.Unlock()
 	if duty.Obligation == "" || !established {
 		return
@@ -300,6 +315,12 @@ func (r *Run) recordExit(ctx context.Context, class string) {
 	if err != nil {
 		r.setSaveError(err)
 		return
+	}
+	// The exit record keeps the original credential of this invocation:
+	// a redirect reads the token from there and from nowhere else.
+	exitToken := ""
+	if token != nil && keepExitToken() {
+		exitToken = fileversion.SessionToken{ThreadID: token.ThreadID, RunID: token.RunID, ExpectedHead: token.ExpectedHead}.Encode()
 	}
 	err = r.session.withProject(func() error {
 		_, err := r.session.workspace.RecordExecution(ctx, fileversion.ExecutionRecord{
@@ -311,6 +332,7 @@ func (r *Run) recordExit(ctx context.Context, class string) {
 			FinalSentence: finalSentence(reply, class),
 			Truncated:     truncated(reply),
 			LastC:         state,
+			ExitToken:     exitToken,
 		})
 		return err
 	})

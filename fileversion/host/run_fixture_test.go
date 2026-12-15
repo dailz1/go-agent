@@ -108,6 +108,10 @@ func newRunFixture(t *testing.T) *runFixture {
 	return newRunFixtureWith(t)
 }
 
+// wrapDurableStore is a seam of the fixture: a test wraps the durable store
+// of the session (to observe or refuse a sync) before the session opens.
+var wrapDurableStore func(DurableStore) DurableStore
+
 // newRunFixtureWith builds the fixture of the managed run with the agent
 // options the caller hands in.
 //
@@ -117,6 +121,9 @@ func newRunFixtureWith(t *testing.T, options ...agent.Option) *runFixture {
 	t.Helper()
 	f := newSessionFixture(t)
 	owned := f.ownStore(t, f.store)
+	if wrapDurableStore != nil {
+		owned.Store = wrapDurableStore(owned.Store)
+	}
 	provider := newRunProvider()
 	config := f.config(owned)
 	config.Provider = provider

@@ -83,7 +83,7 @@ func (idx *index) planCopyRegister(_ record, ask *CopyRegisterAsk, out *CopyRegi
 
 // planBind installs the effects of a binding: the copy, its generation, its
 // node and the thread expectation that goes with them.
-func (idx *index) planBind(_ record, ask *BindAsk, out *BindOut) (recordRefs, func(), error) {
+func (idx *index) planBind(r record, ask *BindAsk, out *BindOut) (recordRefs, func(), error) {
 	effect := ask.Effect
 	copyState, ok := idx.ext.copies[effect.CopyID]
 	if !ok {
@@ -109,6 +109,11 @@ func (idx *index) planBind(_ record, ask *BindAsk, out *BindOut) (recordRefs, fu
 	}
 	if effect.NewV.NodeID != 0 && !idx.alive(effect.NewV.NodeID) {
 		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", effect.NewV.NodeID)
+	}
+	if effect.Outbox != nil {
+		if err := idx.checkBindOutbox(r.Op, &effect, out); err != nil {
+			return recordRefs{}, nil, err
+		}
 	}
 	// A binding that lands the decision of a start conflict closes it: the
 	// conflict has to still hold exactly the decision the binding names.

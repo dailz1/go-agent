@@ -203,8 +203,10 @@ func (x *extIndex) pinnedNodes() map[NodeID]string {
 // holderReleases says which terminal record releases which pending holder.
 // A holder is also released by an explicit retained release.
 var holderReleases = map[string][]string{
-	"applied":           {"prepared", "backup_line_pending"},
-	"obligation_finish": {"prepared", "backup_line_pending", "redirect_freeze", "save_prepared"},
+	"applied": {"prepared", "backup_line_pending"},
+	// A redirect_freeze holder is released by the finish that completes its
+	// redirect alone (completeRedirect), never by the finish of another duty.
+	"obligation_finish": {"prepared", "backup_line_pending", "save_prepared"},
 	"switch_commit":     {"restore_prepared", "switch_request", "load_intent"},
 	"operation_cancel":  {"restore_prepared", "switch_request", "dir_intent"},
 	"dir_complete":      {"dir_intent", "switch_request"},

@@ -186,6 +186,36 @@ func newHolderID() (string, error) {
 	return "host-" + hex.EncodeToString(raw[:]), nil
 }
 
+// copyStateLocked and openDutyLocked read under the lock of the session
+// the caller already holds; the lock is not reentrant.
+func (s *Session) copyStateLocked(ctx context.Context) (fileversion.CopyState, error) {
+	ledger, err := s.ledger.ReadLedger(ctx)
+	if err != nil {
+		return fileversion.CopyState{}, err
+	}
+	for _, copy := range ledger.Copies {
+		if copy.CopyID == s.copyID {
+			return fileversion.CopyState{CopyID: copy.CopyID, RegistrationID: copy.Registration.RegistrationID, Generation: copy.Generation}, nil
+		}
+	}
+	return fileversion.CopyState{}, fmt.Errorf("fileversion/host: the copy %q is not registered: %w",
+		s.copyID, fileversion.ErrNotFound)
+}
+
+func (s *Session) openDutyLocked(ctx context.Context) (*fileversion.ObligationSummary, error) {
+	ledger, err := s.ledger.ReadLedger(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, obligation := range ledger.Obligations {
+		if obligation.Thread.StoreNamespace == s.store.Namespace && obligation.Thread.ThreadID == s.thread {
+			found := obligation
+			return &found, nil
+		}
+	}
+	return nil, nil
+}
+
 // openDuty returns the open duty of the session's thread, if there is one.
 func (s *Session) openDuty(ctx context.Context) (*fileversion.ObligationSummary, error) {
 	var ledger fileversion.LedgerState

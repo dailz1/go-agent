@@ -114,6 +114,11 @@ type Session struct {
 	// the same time.
 	projectMu sync.Mutex
 
+	// redirectMu serializes the calls of the redirect lane: a retried
+	// redirect waits for the call in flight and then reads the stage its
+	// records reached.
+	redirectMu sync.Mutex
+
 	// mu guards the fields below.
 	mu     sync.Mutex
 	closed bool
@@ -123,6 +128,9 @@ type Session struct {
 	// record that no Post could settle keeps the session open: the
 	// finishing work of the run owns it.
 	owedCaptures int
+
+	// lastRedirect holds the confirmations of the last redirect call.
+	lastRedirect *RedirectFacts
 }
 
 // oweCapture records that the session still owes a prepared record.
@@ -224,8 +232,11 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 	// The mandatory options are installed last: a managed execution
 	// cannot replace them.
 	options := append([]agent.Option{}, cfg.AgentOptions...)
+	// The kernel writes through the wrapper of the redirect lane: the
+	// lifecycle records of an admitted invocation get their session
+	// expectation before they are forwarded. The host keeps the raw store.
 	options = append(options,
-		agent.WithStore(cfg.Store.Store),
+		agent.WithStore(session.observedStoreOf()),
 		agent.WithToolExecutionHook(session.toolHook),
 		agent.WithApprovalFn(session.approvalFn),
 		agent.WithRoundContextProvider(session.roundContext),

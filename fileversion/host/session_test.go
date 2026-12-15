@@ -141,8 +141,8 @@ func TestSessionRefusesUnwiredEntries(t *testing.T) {
 	if _, err := session.Recover(t.Context()); !errors.Is(err, ErrNotWired) {
 		t.Fatalf("the recovery returned %v, want ErrNotWired", err)
 	}
-	if _, err := session.CancelAndRedirect(t.Context(), RedirectRequest{Thread: "th-1"}); !errors.Is(err, ErrNotWired) {
-		t.Fatalf("the redirect returned %v, want ErrNotWired", err)
+	if _, err := session.CancelAndRedirect(t.Context(), RedirectRequest{Thread: "th-1"}); !errors.Is(err, ErrRedirectSubject) {
+		t.Fatalf("the redirect returned %v, want the wired entry refusing a thread without an open duty", err)
 	}
 	if _, err := session.ResolveStartConflict(t.Context(), ConflictDecision{
 		Thread: "th-1", ConflictID: "conflict-none", Operation: "op-1",

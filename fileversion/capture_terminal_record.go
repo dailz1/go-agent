@@ -14,10 +14,19 @@ var captureTerminalRecordPlanners = map[string]operationPlanner{
 // planObligationFinish closes the duty of an obligation in one frame. It
 // installs the paired node, advances the ordinary binding and clears only
 // the dirty versions that match.
+//
+// A duty a redirect froze closes only with the completion of that
+// redirect: the frame names the confirmation the redirect reached, and
+// the frame lifts the freeze. A frame without the completion releases
+// nothing of a frozen duty, and neither does a Done or a late task.
 func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *ObligationFinishOut) (recordRefs, func(), error) {
 	obligation, ok := idx.ext.obligations[string(ask.Obligation)]
 	if !ok {
 		return recordRefs{}, nil, fmt.Errorf("obligation %q is not open", ask.Obligation)
+	}
+	completion, err := idx.checkRedirectCompletion(ask, obligation)
+	if err != nil {
+		return recordRefs{}, nil, err
 	}
 	switch ask.Reason {
 	case FinishSaved, FinishSetupNotEstablished, FinishCancelledReadOnlyResume, FinishExplicitDisposition:
@@ -103,8 +112,67 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 		}
 		obligation.Finished = true
 		idx.releaseHolders("obligation_finish")
+		if completion != nil {
+			idx.completeRedirect(*completion)
+		}
 		idx.addHolder(r.Op, "obligation_finish", r.Seq, refs, "the finished obligation holds its node")
 	}, nil
+}
+
+// checkRedirectCompletion checks the completion a finish frame carries
+// against the freeze that holds the duty. A frozen duty must carry the
+// completion of its redirect, and the completion must name the
+// confirmation that redirect reached; an unfrozen duty carries none.
+func (idx *index) checkRedirectCompletion(ask *ObligationFinishAsk, duty *obligationState) (*redirectFreezeRecord, error) {
+	state := idx.redirectStateOf()
+	freeze, frozen := state.frozenDuty(ask.Obligation)
+	if ask.RedirectComplete == nil {
+		if !frozen {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("the duty %q is frozen by the redirect %q: the finish must carry its completion: %w",
+			ask.Obligation, freeze.ask.RedirectID, ErrFrozen)
+	}
+	confirmed, ok := state.confirmedOf(*ask.RedirectComplete)
+	if !ok || confirmed.ask.Stage != RedirectStageS {
+		return nil, fmt.Errorf("the completion names no confirmation at stage S: %w", ErrRedirectConflict)
+	}
+	if !frozen || confirmed.ask.RedirectID != freeze.ask.RedirectID {
+		return nil, fmt.Errorf("the finish completes the redirect %q, while the duty %q is frozen by %q: %w",
+			confirmed.ask.RedirectID, ask.Obligation, freeze.ask.RedirectID, ErrRedirectConflict)
+	}
+	if duty.Owner != ask.Owner {
+		return nil, fmt.Errorf("the completion comes from the holder %q at the epoch %d, while the duty belongs to %q at %d: %w",
+			ask.Owner.HolderID, ask.Owner.ClaimEpoch, duty.Owner.HolderID, duty.Owner.ClaimEpoch, ErrRedirectConflict)
+	}
+	switch confirmed.ask.Origin {
+	case RedirectNatural, RedirectOriginalCancel, RedirectDecisionCancel:
+		if ask.Reason != FinishSaved {
+			return nil, fmt.Errorf("the redirect %q settled the run of the duty; the finish must be a saved finish, not %q: %w",
+				freeze.ask.RedirectID, ask.Reason, ErrRedirectConflict)
+		}
+	case RedirectNeverEstablished:
+		if ask.Reason != FinishSetupNotEstablished {
+			return nil, fmt.Errorf("the redirect %q proved no run of the duty; the finish must be %q, not %q: %w",
+				freeze.ask.RedirectID, FinishSetupNotEstablished, ask.Reason, ErrRedirectConflict)
+		}
+	case RedirectCancelledReadOnly:
+		if ask.Reason != FinishCancelledReadOnlyResume {
+			return nil, fmt.Errorf("the redirect %q cancelled a read-only resume; the finish must be %q, not %q: %w",
+				freeze.ask.RedirectID, FinishCancelledReadOnlyResume, ask.Reason, ErrRedirectConflict)
+		}
+	}
+	return &freeze, nil
+}
+
+// completeRedirect completes the redirect a finish frame closed: the
+// stage is D, the freeze is lifted and the pins of the freeze are
+// released under the holder key of its own record.
+func (idx *index) completeRedirect(freeze redirectFreezeRecord) {
+	if state, ok := idx.ext.redirects[freeze.ask.RedirectID]; ok {
+		state.Stage, state.Frozen = RedirectStageD, false
+	}
+	idx.releaseHolder(freeze.ref.Op)
 }
 
 // planBoundarySaved publishes a manual save or the save of a switch source.

@@ -143,6 +143,10 @@ type CloseObligationRequest struct {
 
 	// SessionProof names the session record the host checked.
 	SessionProof *SessionRef
+
+	// Redirect completes the redirect that froze the duty. A frozen duty
+	// closes only with it; an unfrozen duty carries none.
+	Redirect *RedirectCompletion
 }
 
 // CloseObligation closes a duty that produced no save point.
@@ -160,13 +164,14 @@ func (w *Workspace) CloseObligation(ctx context.Context, req CloseObligationRequ
 	}
 	err := w.withProject(ctx, func(idx *index) error {
 		ask := &ObligationFinishAsk{
-			Project:      w.project,
-			Obligation:   req.Obligation,
-			Owner:        req.Owner,
-			LastC:        req.LastC,
-			SaveOp:       req.SaveOp,
-			Reason:       req.Reason,
-			SessionProof: req.SessionProof,
+			Project:          w.project,
+			Obligation:       req.Obligation,
+			Owner:            req.Owner,
+			LastC:            req.LastC,
+			SaveOp:           req.SaveOp,
+			Reason:           req.Reason,
+			SessionProof:     req.SessionProof,
+			RedirectComplete: redirectCompleteOf(req.Redirect),
 		}
 		out := &ObligationFinishOut{AtUTCns: timeNow().UnixNano()}
 		_, _, err := w.appendRunRecord(req.Operation, "obligation_finish", ask, out)

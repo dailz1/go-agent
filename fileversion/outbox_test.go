@@ -648,12 +648,10 @@ func TestBindOutboxValidationRefusesDuplicateGenerationInvalidKeyAndOversize(t *
 // The second and the third must be refused and leave the one notice queued.
 //
 // The refusal lives in planBind (binding_record.go), which calls
-// checkBindOutbox; that file is held by another worker, so the call is
-// routed through the orchestrator and this test stays skipped until it
-// lands. The validator itself is covered by
+// checkBindOutbox before the frame is appended. The validator itself is
+// covered by
 // TestBindOutboxValidationRefusesDuplicateGenerationInvalidKeyAndOversize.
 func TestTransferBindingRefusesDuplicateGenerationAndOversizedNotice(t *testing.T) {
-	t.Skip("routed: planBind in binding_record.go must call idx.checkBindOutbox before the frame is appended (task-46 DoneClaim); on this head the bind path persists these frames")
 	ctx := t.Context()
 	f := newSwitchFixture(t)
 	thread := ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}

@@ -142,6 +142,31 @@ type Run struct {
 
 	// saveErr is the failure of the finishing work.
 	saveErr error
+
+	// frozenBy names the redirect that holds the run, empty while none
+	// does. A held run keeps its seat and writes no savepoint: the file
+	// side belongs to the redirect.
+	frozenBy string
+
+	// expectations are the session records the kernel proposed for this
+	// invocation, by role, as the store wrapper recorded them before the
+	// records were forwarded.
+	expectations map[string]expectedRecord
+
+	// cancel stops the invocation of the run. It is the derived context
+	// of the stream; a redirect signals it after the freeze is durable.
+	cancel context.CancelFunc
+
+	// streamCtx is the derived context the invocation runs on.
+	streamCtx context.Context
+
+	// cancelledReadOnly reports that the run was a read-only resume of a
+	// settled thread that was cancelled before anything of it ran.
+	cancelledReadOnly bool
+
+	// resumedStart names the start record of the original run when the run
+	// continues an active resume, nil for a fresh invocation.
+	resumedStart *fileversion.RecordRef
 }
 
 // Stream returns the one-shot lazy iterator of the run.
@@ -159,6 +184,16 @@ func (r *Run) Stream(ctx context.Context) iter.Seq2[agent.AgentEvent, error] {
 			yield(nil, err)
 			return
 		}
+		// The invocation runs on a context of its own: a redirect stops
+		// it after the freeze is durable, and the caller's context still
+		// bounds the caller's own wait.
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		r.mu.Lock()
+		r.cancel = cancel
+		r.streamCtx = ctx
+		r.expectations = make(map[string]expectedRecord)
+		r.mu.Unlock()
 		if err := r.begin(ctx); err != nil {
 			yield(nil, err)
 			r.finish(ctx, ExitFailed)

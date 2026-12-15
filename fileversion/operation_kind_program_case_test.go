@@ -149,9 +149,14 @@ func programKindCases() []kindCase {
 			// The paired image is absent: the run installed no paired node.
 			return wrap(&ObligationFinishAsk{
 				Project: operationProject, Obligation: f.obligation,
-				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1}, LastC: f.currentCopy(t),
+				// The claim moved the duty to epoch 2: the completion of the
+				// redirect comes from the holder that holds the duty now.
+				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 2}, LastC: f.currentCopy(t),
 				SaveOp: "op:save", Reason: "saved",
 				OpeningRef: refPtr(holderRef(t, f.store, "op:run-established", "run_established")),
+				// The redirect of the chain froze the duty at S: the finish
+				// carries the completion of that redirect.
+				RedirectComplete: refPtr(holderRef(t, f.store, "op:redirect-confirmed", "redirect_confirmed")),
 			}, &ObligationFinishOut{AtUTCns: 41, Node: f.first.ID, Line: f.second.Line, Generation: 1})
 		}},
 		{kind: "retained_release", op: "op:retained-release", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {

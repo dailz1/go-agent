@@ -107,6 +107,10 @@ type Savepoint struct {
 
 	// Generation is the generation the copy keeps.
 	Generation uint64
+
+	// Redirect completes the redirect that froze the duty. A frozen duty
+	// closes only with it; an unfrozen duty carries none.
+	Redirect *RedirectCompletion
 }
 
 // SavepointOutcome is what the savepoint frame committed.
@@ -144,20 +148,21 @@ func (w *Workspace) Savepoint(ctx context.Context, req Savepoint) (SavepointOutc
 	var outcome SavepointOutcome
 	err := w.withProject(ctx, func(idx *index) error {
 		ask := &ObligationFinishAsk{
-			Project:         w.project,
-			Obligation:      req.Obligation,
-			Owner:           req.Owner,
-			LastC:           req.LastC,
-			SaveOp:          req.SaveOp,
-			Reason:          FinishSaved,
-			OpeningRef:      req.Opening,
-			EndObservation:  savepointObservation(idx, req),
-			PairedImage:     savepointPairedImage(idx, req),
-			ProgramReceipts: req.Program,
-			ClearedVersions: req.Cleared,
-			SessionProof:    req.Session,
-			DispositionID:   req.Disposition,
-			BindingEffect:   req.Binding,
+			Project:          w.project,
+			Obligation:       req.Obligation,
+			Owner:            req.Owner,
+			LastC:            req.LastC,
+			SaveOp:           req.SaveOp,
+			Reason:           FinishSaved,
+			OpeningRef:       req.Opening,
+			EndObservation:   savepointObservation(idx, req),
+			PairedImage:      savepointPairedImage(idx, req),
+			ProgramReceipts:  req.Program,
+			ClearedVersions:  req.Cleared,
+			SessionProof:     req.Session,
+			DispositionID:    req.Disposition,
+			BindingEffect:    req.Binding,
+			RedirectComplete: redirectCompleteOf(req.Redirect),
 		}
 		askBytes, err := encodeCanonical(ask)
 		if err != nil {

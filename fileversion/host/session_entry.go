@@ -102,22 +102,6 @@ func (s *Session) Recover(ctx context.Context) (RecoveryReport, error) {
 		ErrNotWired)
 }
 
-// CancelAndRedirect cancels the current run of a thread and moves the
-// thread to another version.
-//
-// The redirect is wired by the redirect lane; until then the call
-// refuses instead of freezing a run it cannot settle.
-func (s *Session) CancelAndRedirect(ctx context.Context, req RedirectRequest) (OperationStatus, error) {
-	if err := s.checkOpen(); err != nil {
-		return OperationStatus{}, err
-	}
-	if err := requireExplicitThread(req.Thread); err != nil {
-		return OperationStatus{}, err
-	}
-	return OperationStatus{}, fmt.Errorf("fileversion/host: the redirect of the thread %q is not wired yet: %w",
-		req.Thread, ErrNotWired)
-}
-
 // WaitOperation waits for one recorded operation.
 //
 // The delivery of the recorded operations is wired by the outbox lane;

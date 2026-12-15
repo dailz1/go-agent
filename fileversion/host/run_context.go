@@ -29,6 +29,12 @@ var scanEndWorkspace = func(ctx context.Context, w *fileversion.Workspace, seat 
 // committed. A run that never established or whose round-start failed
 // leaves no save point at all.
 func (r *Run) publishSavepoint(ctx context.Context) {
+	if r.frozenByNow() != "" {
+		// The redirect holds the run: it runs the file side in stage S and
+		// the frame of the redirect carries the completion.
+		r.setSavepoint(SavepointResult{Reason: "the run is frozen by a redirect"})
+		return
+	}
 	start, err := r.barrier.wait(ctx)
 	if err != nil {
 		r.setSavepoint(SavepointResult{Reason: err.Error()})
@@ -159,6 +165,12 @@ func (r *Run) endScanRequest(base fileversion.VersionRef) fileversion.ScanReques
 // same frame: the receipts of the verified saves of the duty are fed into
 // the frame, and only the versions those receipts cover are cleared.
 func (r *Run) commitSavepoint(ctx context.Context, start StartResult, end endScan) (fileversion.SavepointOutcome, error) {
+	return r.commitSavepointWith(ctx, start, end, nil)
+}
+
+// commitSavepointWith writes the frame that closes the duty with the
+// completion of a redirect when the duty is frozen.
+func (r *Run) commitSavepointWith(ctx context.Context, start StartResult, end endScan, redirect *fileversion.RedirectCompletion) (fileversion.SavepointOutcome, error) {
 	r.mu.Lock()
 	duty := r.obligation
 	proof := r.sessionProof
@@ -215,6 +227,7 @@ func (r *Run) commitSavepoint(ctx context.Context, start StartResult, end endSca
 		Session:     proof,
 		Binding:     effect,
 		Generation:  state.Generation,
+		Redirect:    redirect,
 	}
 	var outcome fileversion.SavepointOutcome
 	err = r.session.withProject(func() error {
@@ -226,6 +239,44 @@ func (r *Run) commitSavepoint(ctx context.Context, start StartResult, end endSca
 		return fileversion.SavepointOutcome{}, err
 	}
 	return outcome, nil
+}
+
+// finishFiles does the file side of a frozen run in stage S of its
+// redirect: the run reuses the opening it published, or repeats the
+// opening scan under the same duty with its actual new window when the
+// opening never settled; the distinct full end-of-round scan runs even
+// for a run without tools; the frame that closes the duty carries the
+// completion. The scans read outside the lock of the session and commit
+// under it.
+func (r *Run) finishFiles(ctx context.Context, completion *fileversion.RedirectCompletion) (SavepointResult, error) {
+	start, err := r.barrier.wait(ctx)
+	if err != nil {
+		result, scanErr := scanWorkspace(ctx, r.session.workspace, r.seatOf(), r.scanRequest())
+		if scanErr != nil {
+			return SavepointResult{}, fmt.Errorf("fileversion/host: the opening scan of the duty %q: %w: %w",
+				r.obligationNow().Obligation, ErrStartScanFailed, scanErr)
+		}
+		start, err = r.publishOpening(ctx, result)
+		if err != nil {
+			return SavepointResult{}, err
+		}
+	}
+	end, err := r.endScan(ctx, start)
+	if err != nil {
+		return SavepointResult{}, err
+	}
+	outcome, err := r.commitSavepointWith(ctx, start, end, completion)
+	if err != nil {
+		return SavepointResult{}, err
+	}
+	return SavepointResult{Saved: true, Node: outcome.Node, Line: outcome.Line, Opening: start.Node}, nil
+}
+
+// obligationNow returns the duty the run serves.
+func (r *Run) obligationNow() fileversion.RunObligation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.obligation
 }
 
 // releaseSeat gives the seat of the run back.

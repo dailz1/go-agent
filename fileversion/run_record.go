@@ -58,8 +58,13 @@ func (idx *index) planSessionExpect(_ record, ask *SessionExpectAsk, _ *SessionE
 	if _, ok := idx.ext.obligations[string(ask.Obligation)]; !ok {
 		return recordRefs{}, nil, fmt.Errorf("obligation %q is not open", ask.Obligation)
 	}
-	if ask.RecordID == "" || ask.Kind == "" || ask.PayloadSHA256 == "" {
+	obligation := idx.ext.obligations[string(ask.Obligation)]
+	if ask.RecordID == "" || ask.Kind == "" || ask.PayloadSHA256 == "" || ask.KernelRunID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the session expectation is incomplete")
+	}
+	if ask.HostRunNo != obligation.RunNo || ask.Thread != obligation.Thread {
+		return recordRefs{}, nil, fmt.Errorf("the session expectation names run %d of thread %q, not run %d of thread %q",
+			ask.HostRunNo, ask.Thread.ThreadID, obligation.RunNo, obligation.Thread.ThreadID)
 	}
 	return recordRefs{}, func() {}, nil
 }

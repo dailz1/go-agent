@@ -164,41 +164,54 @@ func switchKindCases() []kindCase {
 				},
 			}, &SwitchCommitOut{AtUTCns: 46, Generation: oldGeneration + 1, Node: head.NodeID, Line: head.LineID})
 		}}, {kind: "redirect_freeze", op: "op:redirect", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			// The claim above moved the duty to epoch 2; the freeze names
+			// the holder that holds the seat now.
 			return wrap(&RedirectFreezeAsk{
 				Project: operationProject, RedirectID: "redirect-1", Obligation: f.obligation,
-				HostRunNo: 1, Thread: f.thread(), Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
+				HostRunNo: 1, Thread: f.thread(), Owner: Owner{HolderID: "holder-1", ClaimEpoch: 2},
 				SourceC: f.copyState(), SourceV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
 				OpeningOp: "op:obligation", SaveOp: "op:save", Stage: "W", Frozen: true,
 			}, &RedirectFreezeOut{AtUTCns: 55})
 		}},
 		{kind: "redirect_token", op: "op:redirect-token", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			// The token is the one the exit record of this duty kept: the
+			// exit of the chain carries no token, so the duty records a
+			// joined exit with the original credential here.
+			token := SessionToken{ThreadID: "th-1", RunID: "run-1", ExpectedHead: int64(f.second.ID)}
+			appendRecord(t, f.store, "op:redirect-exit", &RunExitAsk{
+				Project: operationProject, Obligation: f.obligation,
+				Owner: Owner{HolderID: "holder-1", ClaimEpoch: 2},
+				LastC: f.currentCopy(t), ExitToken: token.Encode(), ExitClass: "cancelled",
+			}, &RunExitOut{AtUTCns: 55})
+			start := holderRef(t, f.store, "op:run-established", "run_established")
 			return wrap(&RedirectTokenAsk{
 				Project: operationProject, RedirectID: "redirect-1", Obligation: f.obligation,
 				Thread: f.thread(), HostRunNo: 1,
-				StartRef: holderRef(t, f.store, "op:run-established", "run_established"),
-				LastC:    f.copyState(), Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
-				OriginalToken: SessionToken{ThreadID: "th-1", RunID: "run-1", ExpectedHead: int64(f.second.ID)},
-				ExitRef:       holderRef(t, f.store, "op:run-exit", "run_exit"),
+				StartRef: start,
+				LastC:    f.currentCopy(t), Owner: Owner{HolderID: "holder-1", ClaimEpoch: 2},
+				OriginalToken: token,
+				ExitRef:       holderRef(t, f.store, "op:redirect-exit", "run_exit"),
 				Stage:         "P", Frozen: true,
 			}, &RedirectTokenOut{AtUTCns: 56})
 		}},
 		{kind: "redirect_decision", op: "op:redirect-decision", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&RedirectDecisionAsk{
 				Project: operationProject, DecisionID: "decision-6", RedirectID: "redirect-1",
-				Obligation: f.obligation, Thread: f.thread(), Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
-				LastC:    f.copyState(),
-				StartRef: holderRef(t, f.store, "op:run-established", "run_established"),
-				Choice:   "redirect", ExactTarget: "/tmp/other",
+				Obligation: f.obligation, Thread: f.thread(), Owner: Owner{HolderID: "holder-1", ClaimEpoch: 2},
+				LastC:       f.currentCopy(t),
+				StartRef:    holderRef(t, f.store, "op:run-established", "run_established"),
+				Choice:      DecisionSettleInspectedRun,
+				ExactTarget: SessionToken{ThreadID: "th-1", RunID: "run-1", ExpectedHead: int64(f.second.ID)}.Encode(),
 			}, &RedirectDecisionOut{AtUTCns: 57})
 		}},
 		{kind: "redirect_confirmed", op: "op:redirect-confirmed", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&RedirectConfirmedAsk{
 				Project: operationProject, RedirectID: "redirect-1", Obligation: f.obligation,
-				Thread: f.thread(), HostRunNo: 1, Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
-				LastC: f.copyState(), Origin: "session", DecisionID: "decision-6",
-				StartRef:    refPtr(holderRef(t, f.store, "op:run-established", "run_established")),
-				TerminalRef: refPtr(holderRef(t, f.store, "op:run-exit", "run_exit")),
-				Stage:       "D", Frozen: true,
+				Thread: f.thread(), HostRunNo: 1, Owner: Owner{HolderID: "holder-1", ClaimEpoch: 2},
+				LastC: f.currentCopy(t), Origin: RedirectOriginalCancel, DecisionID: "decision-6",
+				StartRef: refPtr(holderRef(t, f.store, "op:run-established", "run_established")),
+				ExitRef:  refPtr(holderRef(t, f.store, "op:redirect-exit", "run_exit")),
+				Stage:    RedirectStageS, Frozen: true,
 			}, &RedirectConfirmedOut{AtUTCns: 58})
 		}},
 		{kind: "outbox_pause", op: "op:outbox-pause", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
