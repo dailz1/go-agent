@@ -10,6 +10,7 @@ package fileversion
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 )
 
@@ -89,6 +90,55 @@ type RunObligation struct {
 // before the record is written, and the host run number is allocated there
 // too. The retry of one admission writes the same record and returns the
 // same duty.
+// checkThreadRecoverable refuses the admission of a run whose own work the
+// recovery did not settle: a frozen redirect of its thread, or a pending
+// holder about its copy. The run writes through the copy, so the copy's
+// pending work blocks it; holders of other copies and other threads are
+// their own lanes' business.
+func (idx *index) checkThreadRecoverable(req RunObligationRequest) error {
+	if frozen, ok := idx.ext.redirects[string(req.Thread.ThreadID)]; ok && frozen.Frozen {
+		return fmt.Errorf("fileversion: the thread %q is frozen at the stage %s of its redirect: %w",
+			req.Thread.ThreadID, frozen.Stage, ErrRecoveryRequired)
+	}
+	for op, holder := range idx.ext.holders {
+		if terminalKindIsTerminal(holder.Kind) || holder.Kind == "obligation_open" {
+			continue
+		}
+		if holderCopy(idx, op, holder.Kind) == req.Copy.CopyID {
+			return fmt.Errorf("fileversion: the copy %q holds the pending %s %q the recovery has not settled: %w",
+				req.Copy.CopyID, holder.Kind, op, ErrRecoveryRequired)
+		}
+	}
+	return nil
+}
+
+// holderCopy names the copy a pending holder's record is about: the copy
+// the ask carries, the source copy of a preparation, or the base copy of a
+// request. A record that names no copy blocks none.
+func holderCopy(idx *index, op, kind string) string {
+	stored, ok := idx.receipts[receiptKey{op, kind}]
+	if !ok {
+		return ""
+	}
+	var shape struct {
+		Copy    CopyState `json:"copy"`
+		SourceC CopyState `json:"sourceC"`
+		Base    struct {
+			Copy CopyState `json:"copy"`
+		} `json:"base"`
+	}
+	if json.Unmarshal(stored.ask, &shape) != nil {
+		return ""
+	}
+	switch {
+	case shape.Copy.CopyID != "":
+		return shape.Copy.CopyID
+	case shape.SourceC.CopyID != "":
+		return shape.SourceC.CopyID
+	}
+	return shape.Base.Copy.CopyID
+}
+
 func (w *Workspace) BeginRun(ctx context.Context, req RunObligationRequest) (RunObligation, error) {
 	if !req.Operation.Valid() {
 		return RunObligation{}, fmt.Errorf("fileversion: the run admission names no operation: %w", ErrInvalid)
@@ -104,12 +154,8 @@ func (w *Workspace) BeginRun(ctx context.Context, req RunObligationRequest) (Run
 	}
 	var out RunObligation
 	err := w.withProject(ctx, func(idx *index) error {
-		if pending := pendingWorkOf(idx); len(pending) > 0 {
-			// Admission waits for the recovery: a holder the recovery did not
-			// settle is work the takeover has not finished, and a run over it
-			// would write past an operation nobody recovered.
-			return fmt.Errorf("fileversion: the project %q holds %d pending operations the recovery has not settled: %w",
-				w.project, len(pending), ErrRecoveryRequired)
+		if err := idx.checkThreadRecoverable(req); err != nil {
+			return err
 		}
 		if err := w.checkRunSeat(idx, req); err != nil {
 			return err

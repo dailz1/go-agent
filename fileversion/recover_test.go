@@ -402,8 +402,10 @@ func TestRecoveryByPrerequisiteNotRecordOrder(t *testing.T) {
 		if captureAt > redirectAt {
 			t.Fatalf("the steps run %v: the redirect before the capture it waits for", stepOrder(steps))
 		}
-		if redirect.Action != RecoveryAdvance || capture.Action != RecoveryHold {
-			t.Fatalf("the redirect is %q and the capture %q, want an advance that waits for a hold",
+		// The unstopped capture keeps its candidate for the user (a decision)
+		// and the redirect, an advance step, waits on it as a prerequisite.
+		if redirect.Action != RecoveryAdvance || capture.Action != RecoveryDecide {
+			t.Fatalf("the redirect is %q and the capture %q, want an advance that waits for a decision",
 				redirect.Action, capture.Action)
 		}
 		report, err := c.f.workspace.Recover(t.Context(), RecoveryOptions{Thread: c.thread()})

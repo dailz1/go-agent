@@ -19,10 +19,15 @@ package host
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/dailz1/go-agent/agent"
 	"github.com/dailz1/go-agent/fileversion"
+	"github.com/dailz1/go-agent/store"
 )
 
 // RecoveryDecision is one decision the recovery still needs, as the owner
@@ -92,9 +97,11 @@ func (s *Session) Recover(ctx context.Context) (RecoveryReport, error) {
 	if err != nil {
 		return RecoveryReport{}, err
 	}
-	if walked, err := s.recoverRedirect(ctx, report.Steps); err != nil {
+	conflict, err := s.recoverRedirect(ctx, report.Steps)
+	if err != nil {
 		return recoveryReportOf(report, nil), err
-	} else if walked {
+	}
+	if conflict == nil {
 		// The walk settled the redirect: the survey runs again so the
 		// report lists what the walk left.
 		if report, err = s.workspace.Recover(ctx, opts); err != nil {
@@ -102,7 +109,7 @@ func (s *Session) Recover(ctx context.Context) (RecoveryReport, error) {
 		}
 		report.Advanced = append(report.Advanced, "redirect")
 	}
-	out := recoveryReportOf(report, nil)
+	out := recoveryReportOf(report, conflict)
 	s.mu.Lock()
 	s.recovering = out.Blocking
 	s.mu.Unlock()
@@ -110,9 +117,13 @@ func (s *Session) Recover(ctx context.Context) (RecoveryReport, error) {
 }
 
 // recoveryReportOf renders the report of the lane as the owner reads it.
-func recoveryReportOf(report fileversion.RecoveryReport, _ []string) RecoveryReport {
+func recoveryReportOf(report fileversion.RecoveryReport, conflict *RecoveryDecision) RecoveryReport {
 	out := RecoveryReport{
 		Recovered: report.Advanced, Steps: report.Steps, Blocking: report.Blocking,
+	}
+	if conflict != nil {
+		out.Decisions = append(out.Decisions, *conflict)
+		out.Blocking = true
 	}
 	for _, step := range report.Steps {
 		if step.Action == fileversion.RecoveryDecide && step.Decision != nil {
@@ -132,8 +143,10 @@ func recoveryReportOf(report fileversion.RecoveryReport, _ []string) RecoveryRep
 // recoverRedirect walks the frozen redirect of the thread of the session
 // when the survey reports it as an advance step with no prerequisite the
 // lane does not settle itself, and no live run of the session holds the
-// seat. It reports whether a redirect was walked.
-func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.RecoveryStep) (bool, error) {
+// seat. The walk settles and confirms at W or P and stops at S: which lane
+// finishes a frozen S is an explicit decision the report carries. A
+// revision conflict at the settlement is returned as that decision.
+func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.RecoveryStep) (*RecoveryDecision, error) {
 	var step *fileversion.RecoveryStep
 	for i := range steps {
 		if steps[i].Kind == "redirect_freeze" && steps[i].Action == fileversion.RecoveryAdvance {
@@ -141,12 +154,12 @@ func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.Recov
 		}
 	}
 	if step == nil || s.currentRun() != nil {
-		return false, nil
+		return nil, nil
 	}
 	for _, prerequisite := range step.Prerequisites {
 		for _, other := range steps {
 			if other.Op == prerequisite && other.Action != fileversion.RecoveryAdvance {
-				return false, nil
+				return nil, nil
 			}
 		}
 	}
@@ -161,7 +174,7 @@ func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.Recov
 		return err
 	})
 	if err != nil || duty == nil {
-		return false, err
+		return nil, err
 	}
 	var frozen *fileversion.RedirectState
 	for i := range states {
@@ -171,36 +184,44 @@ func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.Recov
 		}
 	}
 	if frozen == nil {
-		return false, nil
+		return nil, nil
 	}
 	token, durable := s.recordedExitToken(ctx, *duty)
 	if frozen.Stage == fileversion.RedirectStageW && frozen.Token == nil && !durable {
-		return false, nil
+		return nil, nil
 	}
 	run, err := s.coldRun(ctx, *frozen, *duty, token)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	lane := &redirectLane{session: s, request: RedirectRequest{Thread: s.thread}, run: run, state: *frozen}
 	defer lane.remember()
-	if frozen.Stage == fileversion.RedirectStageW || frozen.Stage == fileversion.RedirectStageP {
-		// The lane takes the lock of the session itself, across its whole
-		// settlement span.
-		if err := lane.settle(ctx); err != nil {
-			lane.abandon()
-			return false, fmt.Errorf("fileversion/host: the redirect %q of the thread %q stays frozen: %w",
-				frozen.RedirectID, s.thread, err)
-		}
-		redirectSeam(fileversion.RedirectStageS)
-	}
-	if err := lane.finishFiles(ctx); err != nil {
+	// The lane takes the lock of the session itself, across its whole
+	// settlement span.
+	if err := lane.settle(ctx); err != nil {
 		lane.abandon()
-		return false, fmt.Errorf("fileversion/host: the files of the redirect %q of the thread %q: %w",
+		if errors.Is(err, store.ErrRevisionConflict) || errors.Is(err, fileversion.ErrRedirectNeedsDecision) {
+			// The exact tuple no longer settles the run: the next target is
+			// a new explicit decision, reported with the state it restates.
+			expected, _ := json.Marshal(map[string]any{
+				"redirectID": frozen.RedirectID, "obligation": duty.Obligation, "stage": frozen.Stage,
+				"conflict": true, "cause": err.Error(),
+			})
+			return &RecoveryDecision{
+				DecisionID: "rv-" + fmt.Sprintf("%x", sha256.Sum256(append([]byte("redirect.settle\x00"+frozen.RedirectID+"\x00"), expected...)))[:24],
+				Kind:       fileversion.DecisionRedirectSettle, Expected: string(expected),
+				Report: fileversion.ReportNeedsDecision,
+			}, nil
+		}
+		return nil, fmt.Errorf("fileversion/host: the redirect %q of the thread %q stays frozen: %w",
 			frozen.RedirectID, s.thread, err)
 	}
-	redirectSeam(fileversion.RedirectStageD)
+	// The settlement and the confirmation are durable; the walk stops at S
+	// and gives the seat back: the finish is the explicit decision the
+	// survey reports.
+	redirectSeam(fileversion.RedirectStageS)
 	lane.release()
-	return true, nil
+	return nil, nil
 }
 
 // abandon gives the seat of a cold run back when its walk stopped: the
@@ -242,10 +263,23 @@ func (s *Session) coldRun(ctx context.Context, state fileversion.RedirectState, 
 		return nil, err
 	}
 	run := s.newRun(RunRequest{ThreadID: s.thread, HostRequestID: "recovery:" + string(duty.Obligation)})
+	// The duty is claimed under a new authority before anything is written
+	// in its name: the previous holder is gone, and the records of the
+	// recovery name the owner of this process at the next epoch.
+	owner := run.owner(duty.Owner.ClaimEpoch + 1)
+	if err := s.withProject(func() error {
+		return s.workspace.ClaimObligation(ctx, fileversion.ClaimObligationRequest{
+			Operation:  fileversion.OperationID(string(duty.Obligation) + ":claim:" + strconv.FormatUint(owner.ClaimEpoch, 10)),
+			Obligation: duty.Obligation, Copy: duty.Copy, PreviousOwner: duty.Owner, NewOwner: owner,
+		})
+	}); err != nil {
+		run.releaseSeat(context.WithoutCancel(ctx))
+		return nil, err
+	}
 	run.obligation = fileversion.RunObligation{
 		Obligation: duty.Obligation, HostRunNo: duty.RunNo,
 		Start:   fileversion.RecordRef{Op: string(duty.Op), Step: "obligation_open"},
-		Version: duty.Version, Owner: duty.Owner, Thread: duty.Thread,
+		Version: duty.Version, Owner: owner, Thread: duty.Thread,
 	}
 	run.base = duty.Version
 	run.seat = seat

@@ -79,6 +79,10 @@ const (
 	// ReportRelocatePending: a relocation is pending; the recorded request
 	// resumes it.
 	ReportRelocatePending = "待续的搬迁"
+
+	// ReportQuarantineRecorded: the latest recorded decision quarantines the
+	// old thread; nothing settles or finishes until a new decision.
+	ReportQuarantineRecorded = "已记录的隔离决定生效，等待新的显式决定"
 )
 
 // The kinds of explicit decisions. A decision identifier is derived from
@@ -91,6 +95,7 @@ const (
 	DecisionProgramLoss      = "program.loss"
 	DecisionTakeoverImport   = "takeover.import"
 	DecisionStartConflict    = "start.conflict"
+	DecisionRedirectFinish   = "redirect.finish"
 )
 
 // The directions of a restore.
@@ -236,6 +241,14 @@ var ErrDirectionUnknown = errors.New("fileversion: the direction names no pendin
 // does not cover.
 var ErrSiteMixed = errors.New("fileversion: the site holds a third state")
 
+// ErrDirectionSpent is returned when a direction already met an
+// obstruction: a fresh direction is required after the user removed it.
+var ErrDirectionSpent = errors.New("fileversion: the direction is spent: a fresh direction is required")
+
+// ErrDirectionStale is returned when a direction is recorded against a
+// site other than the one its decision named.
+var ErrDirectionStale = errors.New("fileversion: the direction names another site than the current one")
+
 // decisionID derives the immutable identifier of a decision.
 func decisionID(kind, op, expected string) string {
 	sum := sha256.Sum256([]byte(kind + "\x00" + op + "\x00" + expected))
@@ -343,6 +356,36 @@ func (s *recoverySurvey) surveyRedirects() {
 		step := RecoveryStep{Kind: "redirect_freeze", Op: freeze.ref.Op, Seq: freeze.seq}
 		step.Prerequisites = s.owedCaptureOf(freeze.ask.Obligation)
 		view, _ := state.view(freeze.ask.RedirectID)
+		if stage == RedirectStageS {
+			// The settlement and the confirmation are durable; the files are
+			// not finished. Which lane finishes a frozen S is an explicit
+			// decision: the report states what the ledger holds (a recorded
+			// conflict decision, a confirmed handoff) and chooses nothing.
+			conflict, handoff := s.recordedFinishOf(freeze.ask.Obligation, freeze.ask.RedirectID)
+			expected := expectedState(map[string]any{
+				"redirectID": freeze.ask.RedirectID, "obligation": freeze.ask.Obligation, "stage": stage,
+				"confirmed": view.Confirmed, "conflictDecision": conflict, "handoff": handoff,
+				"found": "settled and confirmed; the files are not finished",
+			})
+			step.Action = RecoveryDecide
+			step.Decision = &RecoveryDecision{
+				DecisionID: decisionID(DecisionRedirectFinish, freeze.ref.Op, expected), Kind: DecisionRedirectFinish,
+				Expected: expected, Report: ReportNeedsDecision,
+			}
+			step.Reports = []string{ReportNeedsDecision}
+			s.put(step)
+			continue
+		}
+		if stage == RedirectStageW || stage == RedirectStageP {
+			if choice := s.recordedChoiceOf(freeze.ask.RedirectID); choice == DecisionQuarantineThread {
+				// The latest recorded decision quarantines the old thread:
+				// nothing settles or finishes until a new decision.
+				step.Action = RecoveryPending
+				step.Reports = []string{ReportQuarantineRecorded}
+				s.put(step)
+				continue
+			}
+		}
 		if stage == RedirectStageW && !s.exitTokenDurable(freeze.ask.Obligation, view) {
 			expected := expectedState(map[string]any{
 				"redirectID": freeze.ask.RedirectID, "obligation": freeze.ask.Obligation,
@@ -360,6 +403,69 @@ func (s *recoverySurvey) surveyRedirects() {
 		}
 		s.put(step)
 	}
+}
+
+// recordedChoiceOf names the choice of the newest redirect_decision of a
+// redirect, "" when none is recorded.
+func (s *recoverySurvey) recordedChoiceOf(redirectID string) string {
+	choice, seq := "", uint64(0)
+	for key, info := range s.idx.ext.records {
+		if info.Kind != "redirect_decision" {
+			continue
+		}
+		var ask RedirectDecisionAsk
+		if s.idx.receiptInto(recordOp(key), "redirect_decision", &ask, nil) != nil || ask.RedirectID != redirectID {
+			continue
+		}
+		if info.Seq > seq {
+			choice, seq = ask.Choice, info.Seq
+		}
+	}
+	return choice
+}
+
+// recordedFinishOf names the records a finish of a frozen S could follow:
+// the newest conflict decision of the duty and the newest confirmed
+// handoff of its copy, each an operation name or nil.
+func (s *recoverySurvey) recordedFinishOf(obligation ObligationID, redirectID string) (any, any) {
+	var conflict, handoff any
+	conflictSeq, handoffSeq := uint64(0), uint64(0)
+	for key, info := range s.idx.ext.records {
+		switch info.Kind {
+		case "conflict_decision":
+			var ask ConflictDecisionAsk
+			if s.idx.receiptInto(recordOp(key), "conflict_decision", &ask, nil) == nil && ask.Obligation == obligation && info.Seq > conflictSeq {
+				conflict, conflictSeq = recordOp(key), info.Seq
+			}
+		case "dir_handoff", "dir_complete":
+			if info.Seq > handoffSeq {
+				handoff, handoffSeq = recordOp(key), info.Seq
+			}
+		}
+	}
+	return conflict, handoff
+}
+
+// directionSpent reports that an observation recorded after the direction
+// found a third state or an unsupported path.
+func (idx *index) directionSpent(preparedOp, direction string) bool {
+	directionSeq := uint64(0)
+	if info, ok := idx.ext.records[recordKey(direction, "restore_direction")]; ok {
+		directionSeq = info.Seq
+	}
+	for key, info := range idx.ext.records {
+		if info.Kind != "restore_observed" || info.Seq <= directionSeq {
+			continue
+		}
+		var ask RestoreObservedAsk
+		if idx.receiptInto(recordOp(key), "restore_observed", &ask, nil) != nil || ask.OwnerRef.Op != preparedOp {
+			continue
+		}
+		if ask.Side == ObserveSideThird || ask.Side == ObserveSideUnsupported {
+			return true
+		}
+	}
+	return false
 }
 
 // owedCaptureOf lists the operations of the captures of one duty whose
@@ -467,21 +573,26 @@ func (s *recoverySurvey) surveyStaged(holder pendingHolder) {
 	step := RecoveryStep{Kind: holder.Kind, Op: holder.Op, Seq: holder.Seq}
 	stopped := s.idx.stoppedOf(OperationID(holder.Op))
 	_, planned := s.idx.ext.records[recordKey(holder.Op+":writeplan", "write_plan")]
+	// The candidate imports on its own only when every fact is durable:
+	// the stop proof, the write plan and, at the advance, the sealed clean
+	// result. Anything else keeps the candidate for an explicit decision.
 	switch {
-	case !stopped:
-		step.Action = RecoveryHold
-		step.Reports = []string{ReportStopUnproved}
-	case !planned:
-		expected := expectedState(map[string]any{"prepared": holder.Op, "stopped": true, "writePlan": false})
+	case stopped && planned:
+		step.Action = RecoveryAdvance
+		step.Reports = []string{ReportCandidateKept}
+	default:
+		expected := expectedState(map[string]any{
+			"prepared": holder.Op, "stopped": stopped, "writePlan": planned,
+		})
 		step.Action = RecoveryDecide
 		step.Decision = &RecoveryDecision{
 			DecisionID: decisionID(DecisionTakeoverImport, holder.Op, expected), Kind: DecisionTakeoverImport,
 			Expected: expected, Report: ReportCandidateKept,
 		}
 		step.Reports = []string{ReportCandidateKept}
-	default:
-		step.Action = RecoveryAdvance
-		step.Reports = []string{ReportCandidateKept}
+		if !stopped {
+			step.Reports = append(step.Reports, ReportStopUnproved)
+		}
 	}
 	s.put(step)
 }
@@ -620,6 +731,22 @@ func (s *recoverySurvey) writeOwner(op string) string {
 // observed.
 func (s *recoverySurvey) surveyPrepared(holder pendingHolder) {
 	step := RecoveryStep{Kind: holder.Kind, Op: holder.Op, Seq: holder.Seq}
+	// A direction that met a third state is spent: the user removes the
+	// obstruction and records a fresh one, checked against the site as it
+	// stands then.
+	if direction := s.idx.directionOf(holder.Op); direction != "" && s.idx.directionSpent(holder.Op, direction) {
+		expected := expectedState(map[string]any{"prepared": holder.Op, "direction": direction, "spent": true, "observation": s.idx.observationDigest(holder.Op)})
+		paths, reasons := s.thirdStatesOf(holder.Op)
+		step.Action = RecoveryDecide
+		step.Decision = &RecoveryDecision{
+			DecisionID: decisionID(DecisionRestoreDirection, holder.Op, expected), Kind: DecisionRestoreDirection,
+			Expected: expected, Report: ReportNeedsDecision, Paths: paths, Reasons: reasons,
+		}
+		step.Reports = []string{ReportNeedsDecision}
+		step.Paths = paths
+		s.put(step)
+		return
+	}
 	// A preparation whose fork is pending is settled by the publication of
 	// that fork: it waits for it and needs no direction.
 	for _, fork := range s.holdersOfKind("backup_line_pending") {
@@ -642,7 +769,9 @@ func (s *recoverySurvey) surveyPrepared(holder pendingHolder) {
 		s.put(step)
 		return
 	}
-	expected := expectedState(map[string]any{"prepared": holder.Op, "direction": nil})
+	expected := expectedState(map[string]any{
+		"prepared": holder.Op, "direction": nil, "observation": s.idx.observationDigest(holder.Op),
+	})
 	paths, reasons := s.thirdStatesOf(holder.Op)
 	step.Action = RecoveryDecide
 	step.Decision = &RecoveryDecision{
@@ -690,6 +819,15 @@ func (s *recoverySurvey) surveyObserved(holder pendingHolder) {
 	var ask RestoreObservedAsk
 	if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
 		step.Action = RecoveryHold
+		s.put(step)
+		return
+	}
+	if ask.Side != ObserveSideThird && ask.Side != ObserveSideUnsupported {
+		// An ordinary observation holds nothing the user releases: it is
+		// evidence of a row on its way, kept until its preparation settles.
+		step.Action = RecoveryHold
+		step.Prerequisites = []string{ask.OwnerRef.Op}
+		step.Reason = holder.Reason
 		s.put(step)
 		return
 	}
@@ -1007,13 +1145,11 @@ func (w *Workspace) SurveyRecovery(ctx context.Context) ([]RecoveryStep, error) 
 // remains with the decisions it needs. The redirect steps are reported
 // for the host to walk; the thread of another session is never touched.
 func (w *Workspace) Recover(ctx context.Context, opts RecoveryOptions) (RecoveryReport, error) {
-	if err := w.recoveryStartup(ctx); err != nil {
-		return RecoveryReport{}, err
-	}
 
 	var report RecoveryReport
+	advanced := map[string]bool{}
 	for range 8 {
-		steps, err := w.SurveyRecovery(ctx)
+		steps, err := w.surveyAfterStartup(ctx)
 		if err != nil {
 			return report, err
 		}
@@ -1033,12 +1169,29 @@ func (w *Workspace) Recover(ctx context.Context, opts RecoveryOptions) (Recovery
 			}
 			report.Steps = steps
 		}
-		advanced, err := w.advanceRecovery(ctx, steps, opts, &report)
+		moved, err := w.advanceRecovery(ctx, steps, opts, &report, advanced)
 		if err != nil {
 			return report, err
 		}
-		if advanced == 0 {
+		if moved == 0 {
 			break
+		}
+	}
+	// A staged call whose advance settled nothing keeps its candidate for
+	// the user: the step is reported as the decision it is.
+	for i := range report.Steps {
+		step := &report.Steps[i]
+		if step.Kind != "prepared" || step.Action != RecoveryAdvance {
+			continue
+		}
+		expected := expectedState(map[string]any{"prepared": step.Op, "stopped": true, "writePlan": true, "imported": false})
+		step.Action = RecoveryDecide
+		step.Decision = &RecoveryDecision{
+			DecisionID: decisionID(DecisionTakeoverImport, step.Op, expected), Kind: DecisionTakeoverImport,
+			Expected: expected, Report: ReportCandidateKept,
+		}
+		if len(step.Reports) == 0 {
+			step.Reports = []string{ReportCandidateKept}
 		}
 	}
 	report.Decisions = nil
@@ -1051,36 +1204,34 @@ func (w *Workspace) Recover(ctx context.Context, opts RecoveryOptions) (Recovery
 	return report, nil
 }
 
-// recoveryStartup takes the ordered startup when the handle holds no
-// inner lock: the registry lock, the copy locks and the project lock, under
-// which the root is verified and occupied. A handle that holds an inner
-// lock already (a live session with a seat) never waits for an outer one:
-// it has the order by holding nothing outer, so it verifies and occupies
-// the root under the project lock alone. A path lookup before a seat is a
-// hint alone: it authorizes nothing.
-func (w *Workspace) recoveryStartup(ctx context.Context) error {
+// surveyAfterStartup takes the ordered startup and runs the first survey
+// under the same project hold: the registered root is verified and
+// occupied, the storage core has taken over, and the ledger is folded
+// and surveyed before the locks go.
+func (w *Workspace) surveyAfterStartup(ctx context.Context) ([]RecoveryStep, error) {
 	_, _ = w.LookupRoot(w.path)
 	if w.holdsInnerLock() {
-		release, err := w.acquireProject(ctx)
-		if err != nil {
-			return err
-		}
-		defer release()
-		return w.occupyRoot(ctx)
+		return w.SurveyRecovery(ctx)
 	}
 	release, err := w.startupLocks(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	defer release()
 	releaseProject, err := w.acquireProject(ctx)
 	if err != nil {
-		release()
-		return err
+		return nil, err
 	}
-	err = w.occupyRoot(ctx)
-	releaseProject()
-	release()
-	return err
+	defer releaseProject()
+	if err := w.occupyRoot(ctx); err != nil {
+		return nil, err
+	}
+	var steps []RecoveryStep
+	if err := w.store.refresh(); err != nil {
+		return nil, err
+	}
+	steps = w.store.idx.surveyRecovery(w.project)
+	return steps, nil
 }
 
 // observePreparations records the observations of every pending restore
@@ -1119,10 +1270,10 @@ func (w *Workspace) observePreparations(ctx context.Context, steps []RecoverySte
 // survey waits; a step that fails is reported and never retried in the
 // same call.
 func (w *Workspace) advanceRecovery(ctx context.Context, steps []RecoveryStep, opts RecoveryOptions,
-	report *RecoveryReport) (int, error) {
+	report *RecoveryReport, done map[string]bool) (int, error) {
 	advanced := 0
 	for _, step := range steps {
-		if step.Action != RecoveryAdvance || step.Kind == "redirect_freeze" {
+		if step.Action != RecoveryAdvance || step.Kind == "redirect_freeze" || done[step.Op] {
 			continue
 		}
 		if w.prerequisitePending(step, steps) {
@@ -1130,12 +1281,18 @@ func (w *Workspace) advanceRecovery(ctx context.Context, steps []RecoveryStep, o
 		}
 		settled, err := w.advanceStep(ctx, step, opts)
 		if err != nil {
+			if errors.Is(err, ErrRecoveryDecisionRequired) {
+				// The candidate stays for the user: the step is reported.
+				done[step.Op] = true
+				continue
+			}
 			return advanced, fmt.Errorf("fileversion: recover %s %q: %w", step.Kind, step.Op, err)
 		}
 		if settled {
 			report.Advanced = append(report.Advanced, step.Op)
 			advanced++
 		}
+		done[step.Op] = true
 	}
 	return advanced, nil
 }
@@ -1216,8 +1373,24 @@ func (w *Workspace) recoverPendingFork(ctx context.Context, step RecoveryStep, o
 	if acquired {
 		defer func() { _ = seat.Release(context.WithoutCancel(ctx)) }()
 	}
+	// The notice a UI switch that lost its line queues is rendered here,
+	// once, exactly as the rollback lane renders it, and the terminal frame
+	// binds it with the fork.
+	site, err := w.readRestoreSite(ctx, RecordRef{Op: string(pending.CaptureOp), Step: "restore_prepared"})
+	if err != nil {
+		return false, err
+	}
+	writes, err := w.provedRestoreWrites(ctx, site)
+	if err != nil {
+		return false, err
+	}
+	notice, err := w.rollbackForkNotice(ctx, site.plan, SwitchApplyRequest{Consent: site.prepared.Consent},
+		SwitchApplyOutcome{Writes: writes}, pending.SpareLine)
+	if err != nil {
+		return false, err
+	}
 	if _, err := w.ForkLateConflict(ctx, LateForkRequest{
-		Seat: seat, CaptureOp: pending.CaptureOp, Copy: pending.Copy, Scope: scope, Outcome: "completed",
+		Seat: seat, CaptureOp: pending.CaptureOp, Copy: pending.Copy, Scope: scope, Outcome: "completed", Notice: notice,
 	}); err != nil {
 		return false, err
 	}
@@ -1229,22 +1402,17 @@ func (w *Workspace) recoverPendingFork(ctx context.Context, step RecoveryStep, o
 // stop proof, the write plan and the seal it names; a stage the options
 // cannot resolve keeps the candidate for the user.
 func (w *Workspace) recoverStagedImport(ctx context.Context, step RecoveryStep, opts RecoveryOptions) (bool, error) {
-	if opts.Stage == nil {
-		return false, nil
-	}
 	var handle CaptureHandle
+	var prepared PreparedAsk
 	var plan WritePlanAsk
 	var proof StopProof
 	err := w.withProject(ctx, func(idx *index) error {
-		prepared, ok := idx.preparedAskOf(OperationID(step.Op))
+		stored, ok := idx.preparedAskOf(OperationID(step.Op))
 		if !ok {
 			return ErrNotFound
 		}
-		stored, ok := idx.receipts[receiptKey{step.Op + ":writeplan", "write_plan"}]
-		if !ok {
-			return ErrNotFound
-		}
-		if err := decodeCanonicalShape(stored.ask, &plan); err != nil {
+		prepared = *stored
+		if err := decodeCanonicalShape(idx.receipts[receiptKey{step.Op + ":writeplan", "write_plan"}].ask, &plan); err != nil {
 			return err
 		}
 		var found bool
@@ -1252,18 +1420,37 @@ func (w *Workspace) recoverStagedImport(ctx context.Context, step RecoveryStep, 
 		if !found {
 			return ErrStopUnconfirmed
 		}
-		if proof.Disposition != DispositionJoined {
-			return fmt.Errorf("fileversion: the stop of %q is %q, not a joined stop: %w", step.Op, proof.Disposition, ErrStopUnconfirmed)
-		}
 		handle = CaptureHandle{Operation: OperationID(step.Op), Copy: prepared.Copy}
 		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	stage, ok := opts.Stage(plan.StageSealID)
-	if !ok {
-		return false, nil
+	// The three durable facts of an automatic import: the stop is proven,
+	// the operation-bound clean result is recorded and the importable seal
+	// is recorded. The seal is read back from the slot the write plan named,
+	// so a seal of another identity or a non-clean result keeps the
+	// candidate for the user.
+	stopProven := proof.Disposition == DispositionJoined
+	importable, cleanResult := false, false
+	var sealed ProducerSeal
+	var extracted *Plan
+	if opts.Stage != nil {
+		if stage, ok := opts.Stage(plan.StageSealID); ok {
+			if proved, err := stage.ProveStopped(ctx); err == nil {
+				sealID := proved.SealID()
+				importable = sealID == plan.StageSealID && proved.Validate(StageScope{Operation: handle.Operation, Copy: handle.Copy, Root: w.registration.CanonicalPath}) == nil
+				cleanResult = proved.Result() == ProducerResultClean
+				if importable && cleanResult {
+					if plan2, err := stage.ExtractPlan(ctx, proved); err == nil && plan2 != nil && capturePlanSeal(*plan2) == plan.NetPlanSeal {
+						sealed, extracted = proved, plan2
+					}
+				}
+			}
+		}
+	}
+	if allowed, why := AutoImportAllowed(Evidence{StopProven: stopProven, CleanResult: cleanResult, ImportableSeal: importable}); !allowed {
+		return false, fmt.Errorf("fileversion: the staged result of %q is kept for an explicit decision: %s: %w", step.Op, why, ErrRecoveryDecisionRequired)
 	}
 	seat, acquired, err := w.recoverySeat(ctx, opts, handle.Copy.CopyID)
 	if err != nil {
@@ -1272,22 +1459,21 @@ func (w *Workspace) recoverStagedImport(ctx context.Context, step RecoveryStep, 
 	if acquired {
 		defer func() { _ = seat.Release(context.WithoutCancel(ctx)) }()
 	}
-	sealed, err := stage.ProveStopped(ctx)
+	// Only the rows the import may check against the live tree and the
+	// scope are written: the validation of the owning service names the
+	// accepted subset, exactly as the original import did, and a row it
+	// blocks stays in the plan.
+	rows, _, err := w.validateStagedPlan(handle, *extracted, plan.Grant, prepared.Limits)
 	if err != nil {
 		return false, err
 	}
-	extracted, err := stage.ExtractPlan(ctx, sealed)
-	if err != nil {
-		return false, err
-	}
-	if extracted == nil || capturePlanSeal(*extracted) != plan.NetPlanSeal {
-		return false, fmt.Errorf("fileversion: the sealed plan of %q does not match the write plan: %w", step.Op, ErrSaveUnconfirmed)
+	if len(rows) == 0 {
+		return false, nil
 	}
 	scope := StageScope{Operation: handle.Operation, Copy: handle.Copy, Root: w.registration.CanonicalPath}
-	_, err = w.importStagePlan(ctx, scope, StageImportRequest{
-		Seat: seat, Plan: extracted, Seal: sealed, Grant: plan.Grant, CandidateTree: plan.CandidateTree,
-	})
-	if err != nil {
+	if _, err := w.importStagePlan(ctx, scope, StageImportRequest{
+		Seat: seat, Plan: extracted, Rows: rows, Seal: sealed, Grant: plan.Grant, Limits: prepared.Limits, CandidateTree: plan.CandidateTree,
+	}); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1321,6 +1507,11 @@ type RestoreDirectionRequest struct {
 
 	// Direction is forward or reverse.
 	Direction string
+
+	// ExpectedObservation is the digest of the observations the decision
+	// was made on, as the report named it. The site is compared with it
+	// under the lock: a decision against another site records nothing.
+	ExpectedObservation string
 }
 
 // RecordRestoreDirection persists the direction before any write of the
@@ -1345,32 +1536,43 @@ func (w *Workspace) RecordRestoreDirection(ctx context.Context, req RestoreDirec
 	if err != nil {
 		return RecordRef{}, err
 	}
+	if err := w.checkSeatRoot(nil); err != nil {
+		return RecordRef{}, err
+	}
 	op := OperationID(site.preparedOp + ":direction:" + req.DecisionID)
-	ask := &RestoreDirectionAsk{
+	task := &RestoreDirectionAsk{
 		Project: w.project, PreparedRef: site.preparedRef, Owner: req.Owner,
 		DecisionID: req.DecisionID, Direction: req.Direction,
 		SiteCheck: site.endCheck(req.Direction), Consent: site.recoveryConsent(req.DecisionID),
 	}
-	if prior := w.directionRef(ctx, site.preparedOp); prior != nil {
-		ask.PreviousDirectionRef = prior
-	}
 	var ref RecordRef
 	err = w.withProject(ctx, func(idx *index) error {
+		// The retry of a recorded decision answers with its reference
+		// before anything is compared: it never becomes its own previous
+		// direction.
+		if info, ok := idx.ext.records[recordKey(string(op), "restore_direction")]; ok {
+			ref = RecordRef{Seq: info.Seq, Op: string(op), Step: "restore_direction"}
+			return nil
+		}
 		if _, pending := idx.ext.holders[site.preparedOp]; !pending {
 			return fmt.Errorf("fileversion: the preparation %q is not pending: %w", site.preparedOp, ErrDirectionUnknown)
 		}
-		askBytes, err := encodeCanonical(ask)
-		if err != nil {
-			return err
+		// The site is the one the decision named: the digest of the
+		// observations on record is compared under the lock when the
+		// decision carries it.
+		if current := idx.observationDigest(site.preparedOp); req.ExpectedObservation != "" && current != req.ExpectedObservation {
+			return fmt.Errorf("fileversion: the site of %q digests %q, the decision was made on %q: %w",
+				site.preparedOp, current, req.ExpectedObservation, ErrDirectionStale)
 		}
-		prior, err := idx.lookupReceipt(string(op), "restore_direction", "restore_direction", askBytes)
-		if err != nil {
-			return err
-		}
-		if prior.seq == 0 {
-			if _, err := w.appendSwitchRecord(op, ask, &RestoreDirectionOut{AtUTCns: timeNow().UnixNano()}, nil); err != nil {
-				return err
+		if prior := idx.directionOf(site.preparedOp); prior != "" {
+			previous := RecordRef{Op: prior, Step: "restore_direction"}
+			if info, ok := idx.ext.records[recordKey(prior, "restore_direction")]; ok {
+				previous.Seq = info.Seq
 			}
+			task.PreviousDirectionRef = &previous
+		}
+		if _, err := w.appendSwitchRecord(op, task, &RestoreDirectionOut{AtUTCns: timeNow().UnixNano()}, nil); err != nil {
+			return err
 		}
 		info, ok := idx.ext.records[recordKey(string(op), "restore_direction")]
 		if !ok {
@@ -1383,20 +1585,6 @@ func (w *Workspace) RecordRestoreDirection(ctx context.Context, req RestoreDirec
 		return RecordRef{}, err
 	}
 	return ref, nil
-}
-
-// directionRef resolves the newest direction record of a preparation.
-func (w *Workspace) directionRef(ctx context.Context, preparedOp string) *RecordRef {
-	var ref *RecordRef
-	err := w.withProject(ctx, func(idx *index) error {
-		if newest := idx.directionOf(preparedOp); newest != "" {
-			info := idx.ext.records[recordKey(newest, "restore_direction")]
-			ref = &RecordRef{Seq: info.Seq, Op: newest, Step: "restore_direction"}
-		}
-		return nil
-	})
-	_ = err
-	return ref
 }
 
 // ObserveRestoreRequest asks for the observation of the site of a
@@ -1451,6 +1639,9 @@ func (w *Workspace) ObserveRestore(ctx context.Context, req ObserveRestoreReques
 	}
 	if req.Seat == nil || req.Seat.CopyID() != site.prepared.SourceC.CopyID {
 		return nil, fmt.Errorf("fileversion: the observation has no seat on the copy %q: %w", site.prepared.SourceC.CopyID, ErrInvalid)
+	}
+	if err := w.checkSeatRoot(req.Seat); err != nil {
+		return nil, err
 	}
 	staged := map[Hash]stagedObject{}
 	defer w.store.discardStaged(staged)
@@ -1662,11 +1853,32 @@ func (w *Workspace) observedStateOf(ctx context.Context, site *restoreSite, obse
 	if err != nil {
 		return nil
 	}
-	if observation.Salvaged != "" {
+	switch {
+	case observation.Salvaged != "":
+		// The salvage publishes the bytes with this record: the digest is a
+		// published object once the record lands.
 		blob := observation.Salvaged
 		state.Blob = &blob
+	case state.Blob != nil:
+		// A state the site holds without a salvage names its object only
+		// when the object is published: an unpublished digest is never a
+		// root, or the sweep and the reopen would chase a missing object.
+		if _, published := w.publishedBlob(ctx, mustBlobBytes(ctx, w, *state.Blob)); !published {
+			state.Blob = nil
+		}
 	}
 	return &state
+}
+
+// mustBlobBytes returns the bytes of a published content object, or nil
+// when the object is not published.
+func mustBlobBytes(ctx context.Context, w *Workspace, name string) []byte {
+	if hash, err := parseHash(name); err == nil {
+		if data, err := w.captureBlob(hash.String()); err == nil {
+			return data
+		}
+	}
+	return nil
 }
 
 // restoreErrorOf renders a reason as the error detail of a record.
@@ -1996,6 +2208,9 @@ func (w *Workspace) RecoverRestore(ctx context.Context, req RestoreRecoveryReque
 	if req.Seat == nil || req.Seat.CopyID() != site.prepared.SourceC.CopyID {
 		return result, fmt.Errorf("fileversion: the recovery has no seat on the copy %q: %w", site.prepared.SourceC.CopyID, ErrInvalid)
 	}
+	if err := w.checkSeatRoot(req.Seat); err != nil {
+		return result, err
+	}
 	scope, err := NewScanScope(w.path, req.Rules, w.neverPaths(req.Never))
 	if err != nil {
 		return result, err
@@ -2007,6 +2222,11 @@ func (w *Workspace) RecoverRestore(ctx context.Context, req RestoreRecoveryReque
 	}
 	if direction == "" {
 		return result, fmt.Errorf("fileversion: the preparation %q has no recorded direction: %w", site.preparedOp, ErrRecoveryDecisionRequired)
+	}
+	if spent, err := w.directionSpentNow(ctx, site.preparedOp, direction); err != nil {
+		return result, err
+	} else if spent {
+		return result, fmt.Errorf("fileversion: the direction %s of %q met an obstruction: %w", direction, site.preparedOp, ErrDirectionSpent)
 	}
 	observations, err := w.ObserveRestore(ctx, ObserveRestoreRequest{PreparedRef: req.PreparedRef, Seat: req.Seat, Limits: req.Limits})
 	if err != nil {
@@ -2051,6 +2271,43 @@ func (w *Workspace) RecoverRestore(ctx context.Context, req RestoreRecoveryReque
 		result.Site = "mixed"
 	}
 	return result, nil
+}
+
+// directionSpentNow reports that an observation recorded after the
+// direction found a third state or an unsupported path under it.
+func (w *Workspace) directionSpentNow(ctx context.Context, preparedOp, direction string) (bool, error) {
+	var spent bool
+	err := w.withProject(ctx, func(idx *index) error {
+		spent = idx.directionSpent(preparedOp, direction)
+		return nil
+	})
+	return spent, err
+}
+
+// checkSeatRoot verifies that the root the seat was taken on is the root
+// on the path now and the registered one: a replaced root is refused
+// before anything reads or writes the site. A nil seat verifies the
+// registered root alone.
+func (w *Workspace) checkSeatRoot(seat *Seat) error {
+	root, err := openWriteDir(w.path)
+	if err != nil {
+		return fmt.Errorf("fileversion: the workspace root %q is not open: %w", w.path, ErrRootChanged)
+	}
+	defer root.Close()
+	info, err := root.Stat()
+	if err != nil {
+		return fmt.Errorf("fileversion: the workspace root %q is not readable: %w", w.path, ErrRootChanged)
+	}
+	id, ok := devInoOf(info)
+	if !ok {
+		return fmt.Errorf("fileversion: the workspace root %q has no identity: %w", w.path, ErrRootChanged)
+	}
+	live := RootIdentity{Dev: id.Dev, Ino: id.Ino}
+	if seat != nil && seat.Identity() != (RootIdentity{}) && seat.Identity() != live {
+		return fmt.Errorf("fileversion: the seat was taken on the root %v, the path holds %v: %w",
+			seat.Identity().handle(), live.handle(), ErrRootChanged)
+	}
+	return nil
 }
 
 // directionOf names the newest direction record of a preparation.

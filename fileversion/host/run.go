@@ -282,6 +282,11 @@ func (r *Run) Run(ctx context.Context) (*agent.RunResult, error) {
 			}
 		}
 	}
+	if !r.usedNow() {
+		// A run the admission refused never began: it has no finish to
+		// wait for, and the refusal is the answer.
+		return nil, failure
+	}
 	if _, err := r.WaitSaved(ctx); err != nil && failure == nil {
 		failure = err
 	}

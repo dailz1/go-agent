@@ -49,10 +49,10 @@ func cutRedirectAt(t *testing.T, f *redirectFixture, stage string) {
 // TestRecoverColdSessionWalksFrozenRedirect covers the restart of a process
 // that froze a thread, recorded its token and died before the settlement:
 // the run of the previous holder is gone, its duty stays open and frozen
-// at P. The recovery of a session without a live run adopts the duty with a
-// cold run, settles with the recorded token, confirms, finishes the files
-// and lets the frame lift the freeze. The admission passes again only after
-// that. The admission reads the recovery-only flag of the session.
+// at P. The recovery of a session without a live run claims the duty under
+// a new epoch, settles with the recorded token, confirms, and stops at S:
+// which lane finishes the frozen S is an explicit decision the report
+// carries, and the session stays recovery-only until it is made.
 func TestRecoverColdSessionWalksFrozenRedirect(t *testing.T) {
 	f := newRedirectFixture(t, nil)
 	run, _ := f.start(t, "cold-restart")
@@ -70,8 +70,9 @@ func TestRecoverColdSessionWalksFrozenRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Recover: %v", err)
 	}
-	if report.Blocking || len(report.Decisions) != 0 {
-		t.Fatalf("the recovery left %+v blocking with %d decisions, want the redirect walked", report, len(report.Decisions))
+	if !report.Blocking || len(report.Decisions) != 1 || report.Decisions[0].Kind != fileversion.DecisionRedirectFinish {
+		t.Fatalf("the recovery left blocking=%v with %+v, want the frozen S reported as the explicit finish decision",
+			report.Blocking, report.Decisions)
 	}
 	found := false
 	for _, op := range report.Recovered {
@@ -82,21 +83,16 @@ func TestRecoverColdSessionWalksFrozenRedirect(t *testing.T) {
 	if !found {
 		t.Fatalf("the recovery settled %v, want the redirect among them", report.Recovered)
 	}
-	// The walk reached D: the frame that closes the duty lifted the freeze,
-	// and the survey after it lists no redirect step.
-	for _, step := range report.Steps {
-		if step.Kind == "redirect_freeze" {
-			t.Fatalf("the survey after the walk still lists the redirect %q", step.Op)
-		}
-	}
-	if f.trace.count("seam:"+fileversion.RedirectStageD) != 1 {
-		t.Fatalf("the walk reached D %d times, want once", f.trace.count("seam:"+fileversion.RedirectStageD))
+	state := f.state(t)
+	if state.Stage != fileversion.RedirectStageS || !state.Frozen {
+		t.Fatalf("the redirect is at %q frozen=%v after the walk, want S still frozen until the finish decision", state.Stage, state.Frozen)
 	}
 	// The cut at P came after the token record and before the kernel
-	// settlement: the cold run settled exactly once.
-	if countKind(f.records(t), "obligation_finish") != 1 || f.trace.count("settle:") != 1 {
-		t.Fatalf("the recovery finished %d times and settled %d times, want once each",
-			countKind(f.records(t), "obligation_finish"), f.trace.count("settle:"))
+	// settlement: the cold run claimed the duty under a new epoch and
+	// settled exactly once, and finished nothing.
+	if countKind(f.records(t), "obligation_finish") != 0 || f.trace.count("settle:") != 1 || countKind(f.records(t), "obligation_claim") != 1 {
+		t.Fatalf("the recovery finished %d times, settled %d times and claimed %d times, want none, once and once",
+			countKind(f.records(t), "obligation_finish"), f.trace.count("settle:"), countKind(f.records(t), "obligation_claim"))
 	}
 	starts := 0
 	for _, kind := range kinds(f.history(t)) {
@@ -107,10 +103,10 @@ func TestRecoverColdSessionWalksFrozenRedirect(t *testing.T) {
 	if starts != 1 {
 		t.Fatalf("the thread holds %d run starts, want the one of the cancelled run: the recovery ran nothing", starts)
 	}
-	// The recovery cleared what blocked: the session is no longer
-	// recovery-only, which is what the admission reads.
-	if f.session.recoveringNow() {
-		t.Fatal("the session is recovery-only after the recovery cleared every step")
+	// The finish decision is open: the session stays recovery-only, which
+	// is what the admission reads.
+	if !f.session.recoveringNow() {
+		t.Fatal("the session left the recovery-only mode with the finish decision open")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 )
@@ -85,13 +86,18 @@ func OpenWorkspace(ctx context.Context, cfg WorkspaceConfig) (*Workspace, error)
 	if cfg.RepositoryPath == "" || cfg.RootRegistryPath == "" || cfg.WorkspacePath == "" || cfg.Project == "" {
 		return nil, fmt.Errorf("fileversion: open the workspace: %w", ErrInvalid)
 	}
-	store, err := Open(ctx, cfg.RepositoryPath, cfg.Options...)
+	registry, err := OpenRootRegistry(cfg.RootRegistryPath)
 	if err != nil {
 		return nil, err
 	}
-	registry, err := OpenRootRegistry(cfg.RootRegistryPath)
+	// The registered root is verified before the storage core takes over:
+	// a takeover repairs the tail of the log, and a workspace whose root
+	// is gone or replaced repairs nothing.
+	if err := verifyRootBeforeTakeover(ctx, registry, cfg.WorkspacePath); err != nil {
+		return nil, err
+	}
+	store, err := Open(ctx, cfg.RepositoryPath, cfg.Options...)
 	if err != nil {
-		_ = store.Close()
 		return nil, err
 	}
 	w := &Workspace{
@@ -119,6 +125,27 @@ func (w *Workspace) RegisterRoot(ctx context.Context) (Registration, error) {
 	}
 	defer release()
 	return w.registry.registerRoot(w.path)
+}
+
+// verifyRootBeforeTakeover refuses a workspace path that is registered
+// but missing: the root is verified before anything is repaired. A path
+// with no registration is a first open and is registered by the startup.
+func verifyRootBeforeTakeover(ctx context.Context, registry *RootRegistry, path string) error {
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	canonical := filepath.Clean(path)
+	file, err := registry.read()
+	if err != nil {
+		return nil
+	}
+	for _, root := range file.Roots {
+		if root.Registration.CanonicalPath == canonical {
+			return fmt.Errorf("fileversion: the registered root %q of %q is missing: %w",
+				root.Registration.RegistrationID, path, ErrRootChanged)
+		}
+	}
+	return nil
 }
 
 // LookupRoot returns the registration of a path. A lookup made before a

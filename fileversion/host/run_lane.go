@@ -21,6 +21,14 @@ var scanWorkspace = func(ctx context.Context, w *fileversion.Workspace, seat *fi
 }
 
 // claim reserves the one execution of the run.
+// usedNow reports whether the run passed the admission: a refused run
+// waits for nothing.
+func (r *Run) usedNow() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.used
+}
+
 func (r *Run) claim() error {
 	if r.session.recoveringNow() {
 		return errRecovering()

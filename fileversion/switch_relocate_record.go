@@ -3,7 +3,6 @@ package fileversion
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 )
 
 // The relocate lane holds the cancellation of a switch, the relocation of a
@@ -57,9 +56,13 @@ func (idx *index) planOperationCancel(r record, ask *OperationCancelAsk, _ *Oper
 			idx.ext.dirs[ask.OwnerRef.Op].Stage = "cancelled"
 		}
 		idx.releaseHolderOps("operation_cancel", ask.OwnerRef.Op, ask.OwnerRef.Op+":prepare")
-		// A recorded direction is spent with the switch it directed.
+		// A recorded direction is spent with the switch it directed: the
+		// release names the direction by the preparation it references.
 		for op, holder := range idx.ext.holders {
-			if holder.Kind == "restore_direction" && strings.HasPrefix(op, ask.OwnerRef.Op+":prepare:direction:") {
+			if holder.Kind != "restore_direction" {
+				continue
+			}
+			if owner, ok := idx.directionOwner(op); ok && owner == ask.OwnerRef.Op+":prepare" {
 				idx.releaseHolder(op)
 			}
 		}

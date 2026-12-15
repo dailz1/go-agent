@@ -39,7 +39,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -1146,6 +1145,12 @@ func (idx *index) decisionFinishOfRequest(requestOp string, duty ObligationID, d
 // materialization falls outside the changing rows. The caller's claims are
 // not read.
 func (idx *index) provedSwitchWrites(records *switchCommitRecords) ([]WriteReceipt, error) {
+	if idx.directionOf(records.preparedOp) != "" {
+		// A preparation that was directed writes its rows again at new
+		// ordinals: the receipt that proves a row is the newest one of its
+		// path, and no receipt may name a path outside the sealed rows.
+		return idx.provedDirectedWrites(records, switchPrepareOp(OperationID(records.requestOp)))
+	}
 	owner := switchPrepareOp(OperationID(records.requestOp))
 	// The receipt that proves a row is the newest one of its path: a
 	// recovery under a direction writes a row again at a new ordinal, and
@@ -1198,6 +1203,75 @@ func (idx *index) provedSwitchWrites(records *switchCommitRecords) ([]WriteRecei
 		// A model switch consumed its writes under the consent's grant: the
 		// intent of the write names the grant, and a write under another
 		// grant than the one the consent proves proves nothing for it.
+		if grant := records.prepared.Consent.ModelGrant; grant != nil && records.prepared.Consent.Principal == switchPrincipalModel {
+			stored, ok := idx.receipts[receiptKey{writeOpID(owner, writePurposeIntent, ask.Ordinal), writePurposeIntent}]
+			if !ok {
+				return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q holds no intent: %w",
+					ask.Path, ask.Ordinal, records.requestOp, ErrSaveUnconfirmed)
+			}
+			var intent WriteIntentAsk
+			if err := decodeCanonicalShape(stored.ask, &intent); err != nil {
+				return nil, err
+			}
+			if intent.GrantID != grant.GrantID {
+				return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q was consumed under the grant %q, the consent's grant is %q: %w",
+					ask.Path, ask.Ordinal, records.requestOp, intent.GrantID, grant.GrantID, ErrSaveUnconfirmed)
+			}
+		}
+		proved = append(proved, receiptFromAsk(ask))
+	}
+	return proved, nil
+}
+
+// provedDirectedWrites proves the changing rows of a directed preparation
+// from the newest verified receipt of each path, with the grant check a
+// model switch needs.
+func (idx *index) provedDirectedWrites(records *switchCommitRecords, owner OperationID) ([]WriteReceipt, error) {
+	newest := map[string]*ActualWriteAsk{}
+	sealed := map[string]bool{}
+	for _, row := range records.rows {
+		sealed[row.Path] = true
+	}
+	for _, stored := range idx.receipts {
+		if stored.kind != writePurposeReceipt {
+			continue
+		}
+		var receipt ActualWriteAsk
+		if err := decodeCanonicalShape(stored.ask, &receipt); err != nil {
+			return nil, err
+		}
+		if receipt.OwnerOp != owner {
+			continue
+		}
+		if prior := newest[receipt.Path]; prior == nil || receipt.Ordinal > prior.Ordinal {
+			clone := receipt
+			newest[receipt.Path] = &clone
+		}
+	}
+	for path := range newest {
+		if !sealed[path] {
+			return nil, fmt.Errorf("fileversion: the write of %q of %q is outside the sealed rows of the plan: %w",
+				path, records.requestOp, ErrSaveUnconfirmed)
+		}
+	}
+	proved := []WriteReceipt{}
+	changing := 0
+	for _, row := range records.rows {
+		if row.DesiredF == nil || sameFileState(row.ExpectedF, *row.DesiredF) {
+			continue
+		}
+		changing++
+		ask := newest[row.Path]
+		if ask == nil {
+			return nil, fmt.Errorf("fileversion: the changing row %d (%q) of %q has no write receipt: %w",
+				changing, row.Path, records.requestOp, ErrSaveUnconfirmed)
+		}
+		if ask.Status != "verified" || ask.Ordinal == 0 ||
+			ask.Copy.Generation != records.prepared.OldG || ask.NewF == nil ||
+			!sameFileState(*ask.NewF, *row.DesiredF) {
+			return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q is %q and does not prove the row: %w",
+				ask.Path, ask.Ordinal, records.requestOp, ask.Status, ErrSaveUnconfirmed)
+		}
 		if grant := records.prepared.Consent.ModelGrant; grant != nil && records.prepared.Consent.Principal == switchPrincipalModel {
 			stored, ok := idx.receipts[receiptKey{writeOpID(owner, writePurposeIntent, ask.Ordinal), writePurposeIntent}]
 			if !ok {
@@ -1874,9 +1948,13 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 func (idx *index) switchReleaseOps(records *switchCommitRecords, decisionOps []string, loads []ProgramLoad) []string {
 	released := []string{records.preparedOp, records.requestOp, records.preparedOp + ":stopped"}
 	released = append(released, decisionOps...)
-	// A recorded direction is spent with the switch it directed.
+	// A recorded direction is spent with the switch it directed: the
+	// release names the direction by the preparation it references.
 	for op, holder := range idx.ext.holders {
-		if holder.Kind == "restore_direction" && strings.HasPrefix(op, records.preparedOp+":direction:") {
+		if holder.Kind != "restore_direction" {
+			continue
+		}
+		if owner, ok := idx.directionOwner(op); ok && owner == records.preparedOp {
 			released = append(released, op)
 		}
 	}
