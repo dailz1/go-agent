@@ -1506,22 +1506,27 @@ func TestDirectoryCompletionFinishesTheDecidedConflict(t *testing.T) {
 	tampered.Bind.DecisionFinish = nil
 	_, _, err = f.store.AppendOperation(t.Context(), "op:decided:none", &tampered, &DirCompleteOut{AtUTCns: 91, CopyCode: 2, Line: ask.NewLineID})
 	requireError(t, err, ErrCorruptLog)
-	// A consent for a decision the conflict does not hold completes
-	// nothing: the copy stays unpublished and no thread is bound.
+	// A consent for a decision the conflict does not hold stops the
+	// materialization before any effect: no copy is registered, no thread
+	// is bound and no destination is created.
 	other := newBranchFixture(t)
 	undecided := other.conflictIntent(t, "op:undecided", "undecided", "decision-other")
 	_, err = other.materialize(t, undecided)
 	requireError(t, err, ErrApprovalStale)
+	other.requireNoRecord(t, "op:undecided:prepare", "dir_prepare")
 	other.requireNoRecord(t, "op:undecided:complete", "dir_complete")
 	if other.requireBound(t, undecided.Plan.NewT) {
 		t.Fatal("the refused completion bound the thread")
 	}
 	requireOK(t, other.store.withReadIndex(t.Context(), func(idx *index) error {
-		if copy := idx.ext.copies[undecided.Plan.NewCopyID]; copy == nil || copy.Visibility != copyVisibilityUnpublished {
-			return errors.New("the refused completion published the copy")
+		if copy := idx.ext.copies[undecided.Plan.NewCopyID]; copy != nil {
+			return errors.New("the refused completion registered the copy")
 		}
 		return nil
 	}))
+	if _, err := os.Lstat(undecided.Plan.Destination.CanonicalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the refused completion left a destination: %v", err)
+	}
 }
 
 // TestBranchCancelKeepsTheSiblingIntentWhole covers the scope of a

@@ -289,14 +289,19 @@ func (w *Workspace) adoptSwitchIfCurrent(idx *index, req SwitchCommitRequest, re
 	if route.newNode || route.line != copyState.Line || route.result != copyState.Node {
 		return fmt.Errorf("fileversion: the switch was not prepared: %w", ErrInvalid)
 	}
-	// A request that answered a start conflict completes its decision with
-	// the binding: the conflict the request named has to still hold the
-	// decision the consent names.
+	// A switch that answers a start conflict lands only through its
+	// commit: the commit is the frame that verifies the exit, the selection
+	// and the completion and finishes the decision. A generic binding may
+	// settle neither the decision nor the conflict.
 	finish, _, err := idx.decisionFinishOfRequest(string(plan.Operation), plan.Obligation, req.Consent.DecisionID)
 	if err != nil {
 		return err
 	}
-	return w.adoptSwitch(idx, plan, route, req.Consent.DecisionID, finish, result)
+	if finish != nil {
+		return fmt.Errorf("fileversion: the switch %q answers the conflict %q and lands only through its commit: %w",
+			plan.Operation, finish.ConflictID, ErrInvalid)
+	}
+	return w.adoptSwitch(idx, plan, route, req.Consent.DecisionID, result)
 }
 
 // checkSwitchCommitConsent checks that the approval names the plan the
@@ -1005,7 +1010,7 @@ func (w *Workspace) commitSwitch(idx *index, req SwitchCommitRequest, observatio
 // adoptSwitch moves the expectation of the thread to the binding the copy
 // already shows, through the ordinary bind.
 func (w *Workspace) adoptSwitch(idx *index, plan SwitchPlan, route switchRoute, decisionID string,
-	finish *DecisionFinish, result *SwitchCommitResult) error {
+	result *SwitchCommitResult) error {
 	transfer := BindingTransfer{
 		Project:   w.project,
 		CopyID:    plan.Copy.CopyID,
@@ -1018,10 +1023,9 @@ func (w *Workspace) adoptSwitch(idx *index, plan SwitchPlan, route switchRoute, 
 			ExpectedGeneration: plan.Generation,
 			AnchorNode:         route.result,
 		},
-		Registration:   idx.ext.copies[plan.Copy.CopyID].Registration,
-		Version:        VersionRef{LineID: route.line, NodeID: route.result},
-		DecisionID:     decisionID,
-		DecisionFinish: finish,
+		Registration: idx.ext.copies[plan.Copy.CopyID].Registration,
+		Version:      VersionRef{LineID: route.line, NodeID: route.result},
+		DecisionID:   decisionID,
 	}
 	effect, generation, err := w.planTransfer(idx, transfer)
 	if err != nil {
@@ -1100,8 +1104,9 @@ func (idx *index) decisionFinishOf(prepared *RestorePreparedAsk, duty Obligation
 }
 
 // decisionFinishOfRequest returns the completion of the conflict decision a
-// switch request answered, for a commit that lands without a preparation.
-// A request that answered no conflict completes nothing.
+// switch request answered. A commit that lands without a preparation uses
+// it to refuse a switch over a conflict; a request that answered no
+// conflict completes nothing.
 func (idx *index) decisionFinishOfRequest(requestOp string, duty ObligationID, decisionID string) (*DecisionFinish, string, error) {
 	stored, ok := idx.receipts[receiptKey{requestOp, "switch_request"}]
 	if !ok {

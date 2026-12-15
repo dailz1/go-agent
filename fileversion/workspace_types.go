@@ -347,21 +347,20 @@ type OutboxItem struct {
 
 // BindEffect is the binding effect one bind record installs (Bind).
 type BindEffect struct {
-	Reason            string          `json:"reason"`
-	CopyID            string          `json:"copyID"`
-	OldR              *Registration   `json:"oldR"`
-	NewR              Registration    `json:"newR"`
-	OldGeneration     *uint64         `json:"oldGeneration"`
-	NewGeneration     uint64          `json:"newGeneration"`
-	OldV              *VersionRef     `json:"oldV"`
-	NewV              VersionRef      `json:"newV"`
-	Thread            ThreadRef       `json:"thread"`
-	ExpectedBefore    *Expectation    `json:"expectedBefore"`
-	ExpectedAfter     Expectation     `json:"expectedAfter"`
-	DecisionID        string          `json:"decisionID"`
-	DirectoryIntentID string          `json:"directoryIntentID"`
-	Outbox            *OutboxItem     `json:"outbox"`
-	DecisionFinish    *DecisionFinish `json:"decisionFinish"`
+	Reason            string        `json:"reason"`
+	CopyID            string        `json:"copyID"`
+	OldR              *Registration `json:"oldR"`
+	NewR              Registration  `json:"newR"`
+	OldGeneration     *uint64       `json:"oldGeneration"`
+	NewGeneration     uint64        `json:"newGeneration"`
+	OldV              *VersionRef   `json:"oldV"`
+	NewV              VersionRef    `json:"newV"`
+	Thread            ThreadRef     `json:"thread"`
+	ExpectedBefore    *Expectation  `json:"expectedBefore"`
+	ExpectedAfter     Expectation   `json:"expectedAfter"`
+	DecisionID        string        `json:"decisionID"`
+	DirectoryIntentID string        `json:"directoryIntentID"`
+	Outbox            *OutboxItem   `json:"outbox"`
 }
 
 // Program is the identity of one resident modeling program.

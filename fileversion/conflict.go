@@ -210,6 +210,15 @@ func checkConflictResolution(idx *index, project string, req ConflictResolution)
 		result, err := knownConflictResolution(idx, RecordRef{Seq: info.Seq, Op: string(req.Operation), Step: "conflict_decision"}, req)
 		return nil, result, true, err
 	}
+	// A decision identifier is immutable. An identifier the conflict
+	// recorded before is a status query under any operation, whatever
+	// expected state or supersession the request names: it reports what
+	// became of that decision and writes nothing, so an identifier that was
+	// superseded never becomes live again.
+	if ref, used := conflictDecisionRef(idx, req.ConflictID, req.DecisionID); used {
+		result, err := knownConflictResolution(idx, ref, req)
+		return nil, result, true, err
+	}
 	conflict, ref, err := recordedConflict(idx, req.ConflictRef, req.ConflictID)
 	if err != nil {
 		return nil, none, false, err
@@ -295,7 +304,7 @@ func checkConflictResolution(idx *index, project string, req ConflictResolution)
 			return nil, none, false, fmt.Errorf("fileversion: the conflict %q holds the decision %q; "+
 				"a changed selection needs a new decision that supersedes it: %w", req.ConflictID, state.Decision, ErrApprovalStale)
 		}
-		if err := checkNoLiveChild(idx, ref, string(req.Operation)); err != nil {
+		if err := checkNoLiveChild(idx, ref, ""); err != nil {
 			return nil, none, false, err
 		}
 	}
@@ -344,9 +353,12 @@ func knownConflictResolution(idx *index, ref RecordRef, req ConflictResolution) 
 	if err != nil {
 		return ConflictResolutionResult{}, err
 	}
+	// The identity of a decision is its identifier with the content it
+	// recorded: the choice, the copy, the observed head, the target, the
+	// holder and the selection digest. The expected state and the
+	// supersession name the request's view, not the decision.
 	if prior.ConflictID != req.ConflictID || prior.DecisionID != req.DecisionID || prior.Choice != req.Choice ||
-		prior.Copy != req.Copy || prior.ObservedHead != req.ObservedHead ||
-		prior.SupersedesDecisionID != req.SupersedesDecisionID || prior.TargetV != req.Selection.TargetV ||
+		prior.Copy != req.Copy || prior.ObservedHead != req.ObservedHead || prior.TargetV != req.Selection.TargetV ||
 		prior.Extension.Holder != req.Owner || prior.Extension.SelectionDigest != digest {
 		return ConflictResolutionResult{}, fmt.Errorf("fileversion: the decision %q was already recorded with another content: %w",
 			req.DecisionID, ErrOperationMismatch)
@@ -403,6 +415,25 @@ type decisionClosure struct {
 	obligation  string
 	conflictID  string
 	decisionRef RecordRef
+}
+
+// checkDecisionCurrent refuses an approval or an intent whose decision is
+// not the one the conflict holds now: a superseded decision authorizes no
+// effect, and a closed conflict authorizes nothing either.
+func checkDecisionCurrent(idx *index, conflictRef RecordRef, decisionID string) error {
+	conflict, _, err := recordedConflict(idx, conflictRef, "")
+	if err != nil {
+		return err
+	}
+	state, open := idx.ext.conflicts[conflict.ConflictID]
+	if !open {
+		return fmt.Errorf("fileversion: the conflict %q holds no decision any more: %w", conflict.ConflictID, ErrApprovalStale)
+	}
+	if decisionID == "" || state.Decision != decisionID {
+		return fmt.Errorf("fileversion: the conflict %q holds the decision %q, the approval names %q: %w",
+			conflict.ConflictID, state.Decision, decisionID, ErrApprovalStale)
+	}
+	return nil
 }
 
 // checkDecisionClosure checks the decision a terminal frame claims to
@@ -907,19 +938,14 @@ func checkConflictHandoff(idx *index, req ConflictHandoff) (conflictHandoffPlan,
 	if err := checkConflictWriters(idx, req.Copy.CopyID); err != nil {
 		return none, err
 	}
-	// The evidence of the exit is in the log, and a cancelled run has a
-	// confirmed session terminal state.
-	cancelled, err := checkHandoffEvidence(idx, req)
-	if err != nil {
+	// The exit of the run is in the log, and a cancelled run has its
+	// terminal state confirmed by the settled redirect of its duty.
+	if err := checkHandoffEvidence(idx, req); err != nil {
 		return none, err
 	}
 	if decision.Choice == "newDirectory" && req.Selection.NewT == nil {
 		return none, fmt.Errorf("fileversion: the new directory of the decision %q names no thread for the new copy: %w",
 			req.DecisionID, ErrInvalid)
-	}
-	if cancelled && req.SessionTerminalRef == nil {
-		return none, fmt.Errorf("fileversion: the cancelled run of the duty %q has no confirmation of its session terminal state: %w",
-			req.Obligation, ErrSavePending)
 	}
 	// Exactly one lane per conflict.
 	if err := checkNoLiveChild(idx, recordInfo{Op: req.ConflictRef.Op, Step: req.ConflictRef.Step}, string(req.Operation)); err != nil {
@@ -932,47 +958,80 @@ func checkConflictHandoff(idx *index, req ConflictHandoff) (conflictHandoffPlan,
 	}, nil
 }
 
-// checkHandoffEvidence checks that the records the handoff names are in
-// the log and have the kinds they claim. It reports whether the exit it
-// names is the exit of a cancelled run.
-func checkHandoffEvidence(idx *index, req ConflictHandoff) (bool, error) {
-	kinds := map[string]string{"exit": "run_exit", "stop": "stopped", "opening": "boundary_open", "end save": "obligation_finish"}
+// checkHandoffEvidence checks the records the handoff names against the
+// log. The exit of the run is required and is this duty's exit, at the
+// copy the handoff names. A cancelled or interrupted run needs the
+// confirmation of its session: the settled redirect of the duty, whose
+// terminal proof is that exit. Any other record named in its place proves
+// nothing.
+func checkHandoffEvidence(idx *index, req ConflictHandoff) error {
+	kinds := map[string]string{"stop": "stopped", "opening": "boundary_open", "end save": "obligation_finish"}
 	for name, ref := range map[string]*RecordRef{
-		"exit": req.ExitRef, "stop": req.StopRef, "opening": req.OpeningRef, "end save": req.EndSaveRef,
+		"stop": req.StopRef, "opening": req.OpeningRef, "end save": req.EndSaveRef,
 	} {
 		if ref == nil {
 			continue
 		}
 		info, err := idx.resolveRef(*ref)
 		if err != nil {
-			return false, fmt.Errorf("fileversion: the %s reference of the handoff does not resolve: %w", name, err)
+			return fmt.Errorf("fileversion: the %s reference of the handoff does not resolve: %w", name, err)
 		}
 		if info.Kind != kinds[name] {
-			return false, fmt.Errorf("fileversion: the %s reference of the handoff is a %s record, not %s: %w",
+			return fmt.Errorf("fileversion: the %s reference of the handoff is a %s record, not %s: %w",
 				name, info.Kind, kinds[name], ErrInvalid)
 		}
 	}
-	if req.SessionTerminalRef != nil {
-		if _, err := idx.resolveRef(*req.SessionTerminalRef); err != nil {
-			return false, fmt.Errorf("fileversion: the session confirmation of the handoff does not resolve: %w", err)
-		}
-	}
 	if req.ExitRef == nil {
-		return false, nil
+		return fmt.Errorf("fileversion: the handoff of the duty %q names no exit of its run: %w", req.Obligation, ErrSavePending)
 	}
-	stored, ok := idx.receipts[receiptKey{req.ExitRef.Op, req.ExitRef.Step}]
-	if !ok {
-		return false, fmt.Errorf("fileversion: the exit of the handoff is not in the log: %w", ErrNotFound)
+	info, err := idx.resolveRef(*req.ExitRef)
+	if err != nil {
+		return fmt.Errorf("fileversion: the exit reference of the handoff does not resolve: %w", err)
+	}
+	if info.Kind != "run_exit" {
+		return fmt.Errorf("fileversion: the exit reference of the handoff is a %s record, not run_exit: %w", info.Kind, ErrInvalid)
 	}
 	var exit RunExitAsk
-	if err := decodeCanonicalShape(stored.ask, &exit); err != nil {
-		return false, err
+	if err := idx.receiptInto(info.Op, info.Step, &exit, nil); err != nil {
+		return err
 	}
 	if exit.Obligation != req.Obligation {
-		return false, fmt.Errorf("fileversion: the exit belongs to the duty %q, the handoff names %q: %w",
+		return fmt.Errorf("fileversion: the exit belongs to the duty %q, the handoff names %q: %w",
 			exit.Obligation, req.Obligation, ErrInvalid)
 	}
-	return exitClassCancelled(exit.ExitClass), nil
+	if exit.ExitClass == "" || exit.LastC != req.Copy {
+		return fmt.Errorf("fileversion: the exit of the duty %q records the class %q at the copy %q generation %d, "+
+			"the handoff names %q generation %d: %w", req.Obligation, exit.ExitClass,
+			exit.LastC.CopyID, exit.LastC.Generation, req.Copy.CopyID, req.Copy.Generation, ErrInvalid)
+	}
+	if req.SessionTerminalRef == nil {
+		if exitClassCancelled(exit.ExitClass) {
+			return fmt.Errorf("fileversion: the cancelled run of the duty %q has no confirmation of its session terminal state: %w",
+				req.Obligation, ErrSavePending)
+		}
+		return nil
+	}
+	obligation := req.Obligation
+	if err := checkBranchSessionConfirmation(idx, &DirIntentAsk{Obligation: &obligation, Copy: req.Copy},
+		BranchHandoff{SessionTerminalRef: req.SessionTerminalRef}); err != nil {
+		return err
+	}
+	confirmedInfo, err := idx.resolveRef(*req.SessionTerminalRef)
+	if err != nil {
+		return fmt.Errorf("fileversion: the session confirmation of the handoff does not resolve: %w", err)
+	}
+	var confirmed RedirectConfirmedAsk
+	if err := idx.receiptInto(confirmedInfo.Op, confirmedInfo.Step, &confirmed, nil); err != nil {
+		return err
+	}
+	// The run of the duty was established, so the settled redirect proves
+	// its terminal state with that very exit; a proof that no run started
+	// contradicts the recorded run.
+	if confirmed.TerminalRef == nil || *confirmed.TerminalRef != *req.ExitRef {
+		return fmt.Errorf("fileversion: the session confirmation of the duty %q proves another terminal state than the exit %v: %w",
+			req.Obligation, *req.ExitRef, ErrSavePending)
+	}
+	return nil
 }
 
 // exitClassCancelled says whether an exit class is the one of a run that

@@ -183,8 +183,13 @@ func (idx *index) planConflictDecision(r record, ask *ConflictDecisionAsk, _ *Co
 	default:
 		return recordRefs{}, nil, fmt.Errorf("unknown conflict choice %q", ask.Choice)
 	}
-	if ask.DecisionID == "" || conflict.Decision == ask.DecisionID {
-		return recordRefs{}, nil, fmt.Errorf("the decision ID %q is empty or already used", ask.DecisionID)
+	if ask.DecisionID == "" {
+		return recordRefs{}, nil, fmt.Errorf("the decision ID %q is empty", ask.DecisionID)
+	}
+	// A decision identifier is immutable: an identifier the conflict
+	// recorded before, superseded or not, is never recorded again.
+	if _, used := conflictDecisionRef(idx, ask.ConflictID, ask.DecisionID); used {
+		return recordRefs{}, nil, fmt.Errorf("the decision ID %q is already used on the conflict", ask.DecisionID)
 	}
 	obligation := idx.ext.obligations[string(ask.Obligation)]
 	if obligation == nil {

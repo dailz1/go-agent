@@ -469,6 +469,18 @@ func TestStaleDecisionAuthorizesNothing(t *testing.T) {
 	})
 	requireError(t, err, ErrApprovalStale)
 	f.requireNoRecord(t, "op:stale", "conflict_decision")
+	// A valid supersession named by a caller whose expected state is
+	// stale records nothing: the request's view of the conflict is old.
+	_, err = f.seat.ResolveStartConflict(t.Context(), ConflictResolution{
+		Operation: "op:stale-view", Seat: f.seat, Owner: f.owner, Obligation: f.obligation,
+		ConflictRef: f.conflict, ConflictID: "conflict-1", Copy: f.state,
+		OriginalV: f.base, ObservedHead: f.observed.ID,
+		DecisionID: "decision-second", Choice: "returnOriginal",
+		Selection: f.selection("op:stale-view", "returnOriginal"), ExpectedDecision: "decision-wrong",
+		SupersedesDecisionID: "decision-first",
+	})
+	requireError(t, err, ErrApprovalStale)
+	f.requireNoRecord(t, "op:stale-view", "conflict_decision")
 	// A repeated identifier with another content is a mismatch.
 	_, err = f.seat.ResolveStartConflict(t.Context(), ConflictResolution{
 		Operation: "op:again", Seat: f.seat, Owner: f.owner, Obligation: f.obligation,
@@ -600,6 +612,14 @@ func TestCancelAndCompleteReleaseOnlyTheirOwnHolders(t *testing.T) {
 	if _, err := f.seat.PlanBranch(t.Context(), second); err != nil {
 		t.Fatalf("the second branch did not plan: %v", err)
 	}
+	// A bystander stays in its intent stage through both the cancellation
+	// and the completion: whatever either releases, its holder survives.
+	bystander := f.request("op:bystander")
+	bystander.NewThread = ThreadRef{StoreNamespace: "ns", ThreadID: "th-bystander"}
+	bystander.Approve = f.approve
+	if _, err := f.seat.PlanBranch(t.Context(), bystander); err != nil {
+		t.Fatalf("the bystander branch did not plan: %v", err)
+	}
 	_, err := f.workspace.CancelBranch(t.Context(), BranchCancel{
 		Intent: "op:cancelled", DecisionID: "cancel-1", Owner: f.owner, Reason: "user",
 	})
@@ -610,6 +630,9 @@ func TestCancelAndCompleteReleaseOnlyTheirOwnHolders(t *testing.T) {
 		}
 		if _, pending := idx.ext.holders["op:kept"]; !pending {
 			return errors.New("the cancellation released the holder of the other branch")
+		}
+		if _, pending := idx.ext.holders["op:bystander"]; !pending {
+			return errors.New("the cancellation released the holder of the bystander")
 		}
 		return nil
 	}))
@@ -625,6 +648,9 @@ func TestCancelAndCompleteReleaseOnlyTheirOwnHolders(t *testing.T) {
 	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
 		if _, pending := idx.ext.holders["op:kept"]; pending {
 			return errors.New("the completion left the holder of the completed branch pending")
+		}
+		if _, pending := idx.ext.holders["op:bystander"]; !pending {
+			return errors.New("the completion released the holder of the bystander")
 		}
 		if idx.ext.copies[kept.Plan.NewCopyID].Visibility != copyVisibilityOnline {
 			return errors.New("the completed branch is not public")

@@ -647,6 +647,9 @@ func checkSwitchConflict(idx *index, duty *obligationState, req SwitchRequest) e
 		return fmt.Errorf("fileversion: the conflict %q at seq %d is superseded by conflict %q at seq %d: %w",
 			conflict.ConflictID, ref.Seq, latestID, latestSeq, ErrApprovalStale)
 	}
+	if err := checkNoLiveChild(idx, recordInfo{Op: ref.Op, Step: ref.Step}, string(req.Operation)); err != nil {
+		return err
+	}
 	if state.Decision == "" {
 		return fmt.Errorf("fileversion: the conflict %q has no decision: %w", conflict.ConflictID, ErrPendingWork)
 	}
@@ -1134,13 +1137,10 @@ func (w *Workspace) saveSwitchSource(ctx context.Context, req SwitchRequest, sco
 	if req.ConflictRef != nil || req.Selection.Route == switchRouteHistory {
 		route = switchSaveHeld
 	}
-	// A conflict that adopts the observed head makes that head the source
-	// the save compares with: the copy is bound to the node it showed when
-	// the conflict was recorded, and the decision moves it to the head the
-	// other copy published.
-	if req.ConflictRef != nil && req.Selection.Route == switchRouteHead {
-		req.Base = VersionRef{LineID: req.Selection.TargetV.LineID, NodeID: req.Selection.TargetV.NodeID}
-	}
+	// A switch that answers a start conflict saves the opening the copy
+	// showed when the conflict was recorded, with the edits made since: the
+	// scan compared the tree with that opening. The competing head is only
+	// the confirmed destination of the switch, never part of the source.
 	source, tree, err := w.commitSwitchSource(ctx, req, scan, route)
 	if err != nil {
 		return SwitchPlan{}, err

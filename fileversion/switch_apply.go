@@ -197,6 +197,12 @@ func (w *Workspace) checkSwitchSavedSource(ctx context.Context, req SwitchApplyR
 		if switchThreadFrozen(idx, request.Base.Thread) {
 			return fmt.Errorf("fileversion: the thread %q is frozen: %w", request.Base.Thread.ThreadID, ErrPendingWork)
 		}
+		// An application of a switch that answers a start conflict names
+		// the decision the conflict holds now, before anything is staged or
+		// written: the approval of a superseded decision authorizes no effect.
+		if request.ConflictRef != nil {
+			return checkDecisionCurrent(idx, *request.ConflictRef, req.Consent.DecisionID)
+		}
 		return nil
 	})
 	if err != nil {

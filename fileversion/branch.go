@@ -769,6 +769,14 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 	}
 	var intent BranchIntent
 	err = w.withProject(ctx, func(idx *index) error {
+		// The approval of a branch that answers a start conflict names the
+		// decision the conflict holds now: a superseded decision registers
+		// nothing.
+		if plan.ConflictRef != nil {
+			if err := checkDecisionCurrent(idx, *plan.ConflictRef, consent.DecisionID); err != nil {
+				return err
+			}
+		}
 		if stored, done := idx.receipts[receiptKey{string(op), "dir_intent"}]; done {
 			if !bytes.Equal(stored.ask, askBytes) {
 				return fmt.Errorf("fileversion: the branch %q was already registered for another directory ask: %w",
@@ -1375,6 +1383,14 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 		if ask.Copy.CopyID != hint.sourceCopy || ask.NewCopyID != hint.newCopy {
 			return fmt.Errorf("fileversion: the locks were taken for the copies %q and %q, the intent names %q and %q: %w",
 				hint.sourceCopy, hint.newCopy, ask.Copy.CopyID, ask.NewCopyID, ErrInvalid)
+		}
+		// A decision superseded after the intent was registered authorizes
+		// no destination work: the materialization stops before it creates
+		// anything.
+		if ask.ConflictRef != nil {
+			if err := checkDecisionCurrent(idx, *ask.ConflictRef, ask.Consent.DecisionID); err != nil {
+				return err
+			}
 		}
 		state := idx.ext.dirs[string(op)]
 		if state == nil {

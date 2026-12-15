@@ -36,6 +36,10 @@ func (s *Session) ResolveStartConflict(ctx context.Context, req ConflictDecision
 	if !req.Operation.Valid() {
 		return OperationStatus{}, fmt.Errorf("fileversion/host: the decision names no operation: %w", fileversion.ErrInvalid)
 	}
+	if req.Thread != s.thread {
+		return OperationStatus{}, fmt.Errorf("fileversion/host: the decision names the thread %q, the session holds %q: %w",
+			req.Thread, s.thread, fileversion.ErrInvalid)
+	}
 	var ledger fileversion.LedgerState
 	if err := s.withProject(func() error {
 		var err error

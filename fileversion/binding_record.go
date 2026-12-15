@@ -115,20 +115,6 @@ func (idx *index) planBind(r record, ask *BindAsk, out *BindOut) (recordRefs, fu
 			return recordRefs{}, nil, err
 		}
 	}
-	// A binding that lands the decision of a start conflict closes it: the
-	// conflict has to still hold exactly the decision the binding names.
-	var closed *decisionClosure
-	if effect.DecisionFinish != nil {
-		if effect.DecisionID != effect.DecisionFinish.DecisionID {
-			return recordRefs{}, nil, fmt.Errorf("the binding completes the decision %q and names the decision %q",
-				effect.DecisionFinish.DecisionID, effect.DecisionID)
-		}
-		var err error
-		closed, err = idx.checkDecisionClosure(effect.DecisionFinish.Obligation, effect.DecisionFinish)
-		if err != nil {
-			return recordRefs{}, nil, err
-		}
-	}
 	refs := recordRefs{}
 	if effect.NewV.NodeID != 0 {
 		refs.Nodes = append(refs.Nodes, effect.NewV.NodeID)
@@ -152,9 +138,6 @@ func (idx *index) planBind(r record, ask *BindAsk, out *BindOut) (recordRefs, fu
 		// check it against the copy it is about to claim.
 		if effect.Thread.ThreadID != "" {
 			idx.ext.threads[threadKey(effect.Thread)] = effect.ExpectedAfter
-		}
-		if closed != nil {
-			idx.close(closed)
 		}
 	}, nil
 }
