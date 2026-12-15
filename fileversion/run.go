@@ -104,6 +104,13 @@ func (w *Workspace) BeginRun(ctx context.Context, req RunObligationRequest) (Run
 	}
 	var out RunObligation
 	err := w.withProject(ctx, func(idx *index) error {
+		if pending := pendingWorkOf(idx); len(pending) > 0 {
+			// Admission waits for the recovery: a holder the recovery did not
+			// settle is work the takeover has not finished, and a run over it
+			// would write past an operation nobody recovered.
+			return fmt.Errorf("fileversion: the project %q holds %d pending operations the recovery has not settled: %w",
+				w.project, len(pending), ErrRecoveryRequired)
+		}
 		if err := w.checkRunSeat(idx, req); err != nil {
 			return err
 		}

@@ -138,8 +138,12 @@ func TestSessionRefusesUnwiredEntries(t *testing.T) {
 	if _, err := session.ResumeThread(t.Context(), "th-1"); errors.Is(err, ErrNotWired) {
 		t.Fatalf("the managed resume returned %v, want the wired entry point", err)
 	}
-	if _, err := session.Recover(t.Context()); !errors.Is(err, ErrNotWired) {
-		t.Fatalf("the recovery returned %v, want ErrNotWired", err)
+	recovered, err := session.Recover(t.Context())
+	if err != nil {
+		t.Fatalf("the recovery returned %v, want the wired entry on a clean ledger", err)
+	}
+	if recovered.Blocking || len(recovered.Decisions) != 0 || len(recovered.Notices) != 0 {
+		t.Fatalf("the recovery of a clean session reported %+v, want nothing outstanding", recovered)
 	}
 	if _, err := session.CancelAndRedirect(t.Context(), RedirectRequest{Thread: "th-1"}); !errors.Is(err, ErrRedirectSubject) {
 		t.Fatalf("the redirect returned %v, want the wired entry refusing a thread without an open duty", err)

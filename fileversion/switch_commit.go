@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -1146,46 +1147,10 @@ func (idx *index) decisionFinishOfRequest(requestOp string, duty ObligationID, d
 // not read.
 func (idx *index) provedSwitchWrites(records *switchCommitRecords) ([]WriteReceipt, error) {
 	owner := switchPrepareOp(OperationID(records.requestOp))
-	proved := []WriteReceipt{}
-	changing := 0
-	for _, row := range records.rows {
-		if row.DesiredF == nil || sameFileState(row.ExpectedF, *row.DesiredF) {
-			continue
-		}
-		changing++
-		ordinal := uint64(changing)
-		ask, ok := receiptOf(idx, owner, ordinal)
-		if !ok {
-			return nil, fmt.Errorf("fileversion: the changing row %d (%q) of %q has no write receipt: %w",
-				ordinal, row.Path, records.requestOp, ErrSaveUnconfirmed)
-		}
-		if ask.Status != "verified" || ask.OwnerOp != owner || ask.Path != row.Path || ask.Ordinal != ordinal ||
-			ask.Copy.Generation != records.prepared.OldG || ask.NewF == nil ||
-			!sameFileState(*ask.NewF, *row.DesiredF) {
-			return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q is %q and does not prove the row: %w",
-				ask.Path, ordinal, records.requestOp, ask.Status, ErrSaveUnconfirmed)
-		}
-		// A model switch consumed its writes under the consent's grant: the
-		// intent of the write names the grant, and a write under another
-		// grant than the one the consent proves proves nothing for it.
-		if grant := records.prepared.Consent.ModelGrant; grant != nil && records.prepared.Consent.Principal == switchPrincipalModel {
-			stored, ok := idx.receipts[receiptKey{writeOpID(owner, writePurposeIntent, ask.Ordinal), writePurposeIntent}]
-			if !ok {
-				return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q holds no intent: %w",
-					ask.Path, ordinal, records.requestOp, ErrSaveUnconfirmed)
-			}
-			var intent WriteIntentAsk
-			if err := decodeCanonicalShape(stored.ask, &intent); err != nil {
-				return nil, err
-			}
-			if intent.GrantID != grant.GrantID {
-				return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q was consumed under the grant %q, the consent's grant is %q: %w",
-					ask.Path, ordinal, records.requestOp, intent.GrantID, grant.GrantID, ErrSaveUnconfirmed)
-			}
-		}
-		proved = append(proved, receiptFromAsk(ask))
-	}
-	// No write of the materialization may fall outside the changing rows.
+	// The receipt that proves a row is the newest one of its path: a
+	// recovery under a direction writes a row again at a new ordinal, and
+	// the latest write of the path is the one whose result the site holds.
+	newest := map[string]*ActualWriteAsk{}
 	for _, stored := range idx.receipts {
 		if stored.kind != writePurposeReceipt {
 			continue
@@ -1194,10 +1159,61 @@ func (idx *index) provedSwitchWrites(records *switchCommitRecords) ([]WriteRecei
 		if err := decodeCanonicalShape(stored.ask, &receipt); err != nil {
 			return nil, err
 		}
-		if receipt.OwnerOp == owner && receipt.Ordinal > uint64(changing) {
-			return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q is outside the changing rows of the sealed plan: %w",
-				receipt.Path, receipt.Ordinal, records.requestOp, ErrSaveUnconfirmed)
+		if receipt.OwnerOp != owner {
+			continue
 		}
+		if prior := newest[receipt.Path]; prior == nil || receipt.Ordinal > prior.Ordinal {
+			clone := receipt
+			newest[receipt.Path] = &clone
+		}
+	}
+	sealed := map[string]bool{}
+	for _, row := range records.rows {
+		sealed[row.Path] = true
+	}
+	for path := range newest {
+		if !sealed[path] {
+			return nil, fmt.Errorf("fileversion: the write of %q of %q is outside the sealed rows of the plan: %w",
+				path, records.requestOp, ErrSaveUnconfirmed)
+		}
+	}
+	proved := []WriteReceipt{}
+	changing := 0
+	for _, row := range records.rows {
+		if row.DesiredF == nil || sameFileState(row.ExpectedF, *row.DesiredF) {
+			continue
+		}
+		changing++
+		ask := newest[row.Path]
+		if ask == nil {
+			return nil, fmt.Errorf("fileversion: the changing row %d (%q) of %q has no write receipt: %w",
+				changing, row.Path, records.requestOp, ErrSaveUnconfirmed)
+		}
+		if ask.Status != "verified" || ask.OwnerOp != owner || ask.Ordinal == 0 ||
+			ask.Copy.Generation != records.prepared.OldG || ask.NewF == nil ||
+			!sameFileState(*ask.NewF, *row.DesiredF) {
+			return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q is %q and does not prove the row: %w",
+				ask.Path, ask.Ordinal, records.requestOp, ask.Status, ErrSaveUnconfirmed)
+		}
+		// A model switch consumed its writes under the consent's grant: the
+		// intent of the write names the grant, and a write under another
+		// grant than the one the consent proves proves nothing for it.
+		if grant := records.prepared.Consent.ModelGrant; grant != nil && records.prepared.Consent.Principal == switchPrincipalModel {
+			stored, ok := idx.receipts[receiptKey{writeOpID(owner, writePurposeIntent, ask.Ordinal), writePurposeIntent}]
+			if !ok {
+				return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q holds no intent: %w",
+					ask.Path, ask.Ordinal, records.requestOp, ErrSaveUnconfirmed)
+			}
+			var intent WriteIntentAsk
+			if err := decodeCanonicalShape(stored.ask, &intent); err != nil {
+				return nil, err
+			}
+			if intent.GrantID != grant.GrantID {
+				return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q was consumed under the grant %q, the consent's grant is %q: %w",
+					ask.Path, ask.Ordinal, records.requestOp, intent.GrantID, grant.GrantID, ErrSaveUnconfirmed)
+			}
+		}
+		proved = append(proved, receiptFromAsk(ask))
 	}
 	return proved, nil
 }
@@ -1858,6 +1874,12 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 func (idx *index) switchReleaseOps(records *switchCommitRecords, decisionOps []string, loads []ProgramLoad) []string {
 	released := []string{records.preparedOp, records.requestOp, records.preparedOp + ":stopped"}
 	released = append(released, decisionOps...)
+	// A recorded direction is spent with the switch it directed.
+	for op, holder := range idx.ext.holders {
+		if holder.Kind == "restore_direction" && strings.HasPrefix(op, records.preparedOp+":direction:") {
+			released = append(released, op)
+		}
+	}
 	for _, load := range loads {
 		released = append(released, load.IntentRef.Op, load.IntentRef.Op+":start")
 	}

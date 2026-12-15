@@ -129,6 +129,20 @@ type RecoveryReport struct {
 	// Recovered names the operations the recovery settled.
 	Recovered []string
 
-	// Decisions names the decisions the recovery still needs.
-	Decisions []string
+	// Decisions are the decisions the recovery still needs, each with its
+	// immutable identifier and the state it restates.
+	Decisions []RecoveryDecision
+
+	// Notices are the steps that stay pending under their own lane or wait
+	// for a prerequisite: a notification whose delivery is unconfirmed, a
+	// program load, a branch or a relocation that resumes through its lane.
+	Notices []RecoveryNotice
+
+	// Steps are the steps that remain in prerequisite order, as the lane
+	// listed them.
+	Steps []fileversion.RecoveryStep
+
+	// Blocking reports that the session stays recovery-only: ordinary work
+	// may not start while a step is outstanding.
+	Blocking bool
 }

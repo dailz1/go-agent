@@ -249,16 +249,24 @@ func (r *Run) commitSavepointWith(ctx context.Context, start StartResult, end en
 // completion. The scans read outside the lock of the session and commit
 // under it.
 func (r *Run) finishFiles(ctx context.Context, completion *fileversion.RedirectCompletion) (SavepointResult, error) {
-	start, err := r.barrier.wait(ctx)
+	// A duty an interrupted holder established keeps the opening it
+	// committed: the takeover reuses it and never commits a second one.
+	start, reused, err := r.reuseOpening(ctx)
 	if err != nil {
-		result, scanErr := scanWorkspace(ctx, r.session.workspace, r.seatOf(), r.scanRequest())
-		if scanErr != nil {
-			return SavepointResult{}, fmt.Errorf("fileversion/host: the opening scan of the duty %q: %w: %w",
-				r.obligationNow().Obligation, ErrStartScanFailed, scanErr)
-		}
-		start, err = r.publishOpening(ctx, result)
+		return SavepointResult{}, err
+	}
+	if !reused {
+		start, err = r.barrier.wait(ctx)
 		if err != nil {
-			return SavepointResult{}, err
+			result, scanErr := scanWorkspace(ctx, r.session.workspace, r.seatOf(), r.scanRequest())
+			if scanErr != nil {
+				return SavepointResult{}, fmt.Errorf("fileversion/host: the opening scan of the duty %q: %w: %w",
+					r.obligationNow().Obligation, ErrStartScanFailed, scanErr)
+			}
+			start, err = r.publishOpening(ctx, result)
+			if err != nil {
+				return SavepointResult{}, err
+			}
 		}
 	}
 	// A matched end scan the duty committed is reused: the ordinary finish

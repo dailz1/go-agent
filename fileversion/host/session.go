@@ -17,6 +17,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -119,6 +120,9 @@ type Session struct {
 	// records reached.
 	redirectMu sync.Mutex
 
+	// recoveryMu serializes the calls of the recovery entry.
+	recoveryMu sync.Mutex
+
 	// mu guards the fields below.
 	mu     sync.Mutex
 	closed bool
@@ -131,6 +135,11 @@ type Session struct {
 
 	// lastRedirect holds the confirmations of the last redirect call.
 	lastRedirect *RedirectFacts
+
+	// recovering reports that the session is recovery-only: the startup
+	// found pending work, the agent is built for the settlement of a frozen
+	// thread, and every execution entry is closed until Recover clears it.
+	recovering bool
 }
 
 // oweCapture records that the session still owes a prepared record.
@@ -157,9 +166,12 @@ func (s *Session) settleCapture() {
 // process does not own is refused. Then the root registry lock, the copy
 // locks in sorted copy order and the project lock are taken. Under the
 // project lock the registered physical root is verified and occupied, the
-// storage core takes over, the ledger is folded in log order and the
-// recovery runs in prerequisite order. Only then the executable agent is
-// built.
+// storage core takes over and the ledger is folded in log order. A ledger
+// without pending work opens as before. A ledger with pending work opens
+// the session as a recovery-only handle: the executable agent is built
+// because the settlement of a frozen thread is a kernel call, every
+// execution entry refuses until Recover settled what blocks, and the
+// agent is exposed for execution only then.
 //
 // The session borrows the owned store: the store keeps the lease and the
 // handle, and closing the session closes the workspace.
@@ -191,10 +203,11 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 		return nil, err
 	}
 	report, err := startSession(ctx, workspace)
-	if err != nil {
+	if err != nil && !errors.Is(err, fileversion.ErrRecoveryRequired) {
 		_ = workspace.Close()
 		return nil, err
 	}
+	recovering := err != nil
 	if err := workspace.RegisterControlProject(ctx); err != nil {
 		_ = workspace.Close()
 		return nil, err
@@ -248,6 +261,7 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 		return nil, err
 	}
 	session.managed = managed
+	session.recovering = recovering
 	return session, nil
 }
 

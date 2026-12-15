@@ -112,6 +112,11 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 		}
 		obligation.Finished = true
 		idx.releaseHolders("obligation_finish")
+		// The scans of the duty are evidence of a duty in flight: the finish
+		// frame roots the saved node, so the holders of its opening and end
+		// scan give way with it instead of keeping the duty pending forever.
+		idx.releaseHolder(string(ask.Obligation) + ":opening")
+		idx.releaseHolder(string(ask.Obligation) + ":end")
 		if completion != nil {
 			idx.completeRedirect(*completion)
 		}

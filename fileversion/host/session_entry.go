@@ -90,18 +90,6 @@ func (s *Session) Status(ctx context.Context) (SessionStatus, error) {
 	return status, nil
 }
 
-// Recover advances the recoverable work of the session.
-//
-// The recovery is wired by the recovery lane; until then the call
-// refuses instead of reporting a recovery it did not do.
-func (s *Session) Recover(ctx context.Context) (RecoveryReport, error) {
-	if err := s.checkOpen(); err != nil {
-		return RecoveryReport{}, err
-	}
-	return RecoveryReport{}, fmt.Errorf("fileversion/host: the recovery of the session is not wired yet: %w",
-		ErrNotWired)
-}
-
 // WaitOperation waits for one recorded operation.
 //
 // The delivery of the recorded operations is wired by the outbox lane;

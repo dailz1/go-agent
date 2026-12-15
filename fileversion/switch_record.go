@@ -124,7 +124,8 @@ func (idx *index) planRestoreObserved(r record, ask *RestoreObservedAsk, _ *Rest
 		return recordRefs{}, nil, fmt.Errorf("the observation owner is a %s record", owner.Kind)
 	}
 	switch ask.Side {
-	case "before", "after":
+	case "before", "after",
+		ObserveSideOld, ObserveSideNew, ObserveSideBoth, ObserveSideThird, ObserveSideUnsupported:
 	default:
 		return recordRefs{}, nil, fmt.Errorf("unknown observation side %q", ask.Side)
 	}
@@ -151,6 +152,14 @@ func (idx *index) planRestoreDirection(r record, ask *RestoreDirectionAsk, _ *Re
 	}
 	if ask.DecisionID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the direction has no decision ID")
+	}
+	if _, pending := idx.ext.holders[prepared.Op]; !pending {
+		return recordRefs{}, nil, fmt.Errorf("the preparation %q is not pending", prepared.Op)
+	}
+	if ask.PreviousDirectionRef != nil {
+		if _, err := idx.resolveRef(*ask.PreviousDirectionRef); err != nil {
+			return recordRefs{}, nil, err
+		}
 	}
 	return recordRefs{}, func() {
 		idx.addHolder(r.Op, "restore_direction", r.Seq, recordRefs{}, "the direction holds no reference")

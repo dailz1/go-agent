@@ -16,6 +16,10 @@ type heldLocks struct {
 	project  bool
 }
 
+// lockTrace observes the locks a handle takes, holds and releases. A test
+// records the order two processes keep.
+var lockTrace = func(event, what string) {}
+
 // startup takes the locks in the fixed order and verifies the registered
 // root under them.
 //
@@ -123,6 +127,7 @@ func (w *Workspace) acquireRegistry(ctx context.Context) (func(), error) {
 	w.held.registry = true
 	w.mu.Unlock()
 
+	lockTrace("take", "registry")
 	release, err := w.registry.lock(ctx)
 	if err != nil {
 		w.mu.Lock()
@@ -130,7 +135,9 @@ func (w *Workspace) acquireRegistry(ctx context.Context) (func(), error) {
 		w.mu.Unlock()
 		return nil, err
 	}
+	lockTrace("held", "registry")
 	return func() {
+		lockTrace("release", "registry")
 		w.mu.Lock()
 		w.held.registry = false
 		w.mu.Unlock()
@@ -171,6 +178,7 @@ func (w *Workspace) acquireCopy(ctx context.Context, copyID string) (func(), err
 	w.held.copies[copyID] = true
 	w.mu.Unlock()
 
+	lockTrace("take", "copy:"+copyID)
 	release, err := w.copyLock(ctx, copyID)
 	if err != nil {
 		w.mu.Lock()
@@ -178,7 +186,9 @@ func (w *Workspace) acquireCopy(ctx context.Context, copyID string) (func(), err
 		w.mu.Unlock()
 		return nil, err
 	}
+	lockTrace("held", "copy:"+copyID)
 	return func() {
+		lockTrace("release", "copy:"+copyID)
 		w.mu.Lock()
 		delete(w.held.copies, copyID)
 		w.mu.Unlock()
@@ -198,6 +208,7 @@ func (w *Workspace) acquireProject(ctx context.Context) (func(), error) {
 	w.held.project = true
 	w.mu.Unlock()
 
+	lockTrace("take", "project")
 	release, err := w.store.lockExclusive(ctx)
 	if err != nil {
 		w.mu.Lock()
@@ -205,9 +216,11 @@ func (w *Workspace) acquireProject(ctx context.Context) (func(), error) {
 		w.mu.Unlock()
 		return nil, err
 	}
+	lockTrace("held", "project")
 	w.store.projectMu.Lock()
 	return func() {
 		w.store.projectMu.Unlock()
+		lockTrace("release", "project")
 		w.mu.Lock()
 		w.held.project = false
 		w.mu.Unlock()

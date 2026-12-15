@@ -22,6 +22,9 @@ var scanWorkspace = func(ctx context.Context, w *fileversion.Workspace, seat *fi
 
 // claim reserves the one execution of the run.
 func (r *Run) claim() error {
+	if r.session.recoveringNow() {
+		return errRecovering()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.used {
