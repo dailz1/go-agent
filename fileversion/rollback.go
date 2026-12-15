@@ -142,6 +142,28 @@ type RollbackApproval struct {
 	Guard *RequestAttempt
 }
 
+// bindGuard copies the direct request of the approval into the grant and
+// the call of its consent when they name none, and refuses a consent that
+// names another request than its guard. The switch lane commits the guard
+// only as the tuple the consent names.
+func (approval *RollbackApproval) bindGuard() error {
+	guard := approval.Guard
+	if guard == nil {
+		return nil
+	}
+	if approval.Consent.ModelGrant == nil || approval.Consent.Call == nil {
+		return fmt.Errorf("fileversion: the model rollback carries a guard but its consent names no grant or no call: %w", ErrApprovalRequired)
+	}
+	granted, called := approval.Consent.ModelGrant.Request, approval.Consent.Call.Request
+	if (granted != (RequestAttempt{}) && granted != *guard) || (called != (RequestAttempt{}) && called != *guard) {
+		return fmt.Errorf("fileversion: the direct request of the rollback (round %d, attempt %d) is not the one its consent names (grant round %d, attempt %d; call round %d, attempt %d): %w",
+			guard.Round, guard.Attempt, granted.Round, granted.Attempt, called.Round, called.Attempt, ErrInvalid)
+	}
+	approval.Consent.ModelGrant.Request = *guard
+	approval.Consent.Call.Request = *guard
+	return nil
+}
+
 // RollbackResult is the receipt of a rollback.
 //
 // The receipt names the result N, the saved source P it hangs on, the
@@ -273,6 +295,14 @@ func (s *Seat) RollbackFile(ctx context.Context, req RollbackRequest,
 	}
 	approval, err := approve(plan)
 	if err != nil {
+		return RollbackResult{}, err
+	}
+	// The direct request of a model rollback rides in the consent the
+	// rollback applies and commits under: the grant and the call of the
+	// consent name the request the guard names. An approval front end
+	// that left them empty hands the request through the guard alone; a
+	// consent that names another request than its guard is refused.
+	if err := approval.bindGuard(); err != nil {
 		return RollbackResult{}, err
 	}
 	apply := SwitchApplyRequest{

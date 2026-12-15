@@ -1608,3 +1608,178 @@ func TestNoticeFactsMatchThePreparationAndTheModelRetryReplaysThem(t *testing.T)
 		}
 	})
 }
+
+// The tests below are the two inputs of the layer-2 round-2 gate (report
+// layer2-gate-review-st_01a276fe-round2.md), written as named tests: each
+// was red on 4174376 and is green after the third fix round.
+
+// TestAdoptionHonoursTheDurablePreparation checks that an adoption never
+// rides over a preparation the log holds: a caller that hides the applied
+// preparation (Apply zero, no receipts) is refused, the copy stays at its
+// generation, nothing is adopted, the plan stays for its commit or its
+// cancel, and the proper commit settles once at the next generation.
+//
+// Gate inputs: Gate41/hiddenPrep (a zero-write preparation hidden behind
+// an empty Apply, adopted at G1, then a second settle at G2 on resubmission)
+// and Gate41Extras/hiddenWrites (a return to the copy's node below a
+// competitor after a hand edit: one real write, hidden, adopted at G1 with
+// the request, the preparation and the write intent pending).
+func TestAdoptionHonoursTheDurablePreparation(t *testing.T) {
+	ctx := t.Context()
+	requireRefused := func(t *testing.T, f *switchFixture, plan SwitchPlan, consent Consent) {
+		t.Helper()
+		bindsBefore, _ := commitKinds(t, f)
+		result, err := f.seat.CommitSwitch(ctx, SwitchCommitRequest{Seat: f.seat, Plan: plan, Consent: consent})
+		if !errors.Is(err, ErrInvalid) || result.Adopted {
+			t.Fatalf("the commit over a hidden preparation returned %+v, %v; want ErrInvalid and no adoption", result, err)
+		}
+		if copy := copyOfLedger(t, f); copy.Generation != 1 {
+			t.Fatalf("the refused commit moved the copy to generation %d", copy.Generation)
+		}
+		if binds, _ := commitKinds(t, f); binds != bindsBefore {
+			t.Fatalf("the refused commit landed a bind record (%d before, %d after)", bindsBefore, binds)
+		}
+		if commits, _ := commitRecords(t, f); len(commits) != 0 {
+			t.Fatalf("the refused commit landed %d switch_commit records", len(commits))
+		}
+		ledger, err := f.workspace.ReadLedger(ctx)
+		requireOK(t, err)
+		var pending []string
+		for _, holder := range ledger.Pending {
+			pending = append(pending, holder.Kind)
+		}
+		if !slices.Contains(pending, "restore_prepared") || !slices.Contains(pending, "switch_request") {
+			t.Fatalf("the refused commit released the plan: pending %v", pending)
+		}
+	}
+
+	t.Run("a zero-write preparation hidden behind an empty Apply is not adopted", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		plan, outcome, apply := appliedSwitch(t, f, "op:hide", switchRouteHead, f.base, "ui")
+		if !outcome.Prepared || len(outcome.Writes) != 0 {
+			t.Fatalf("fixture: prepared=%t writes=%d, want a zero-write preparation", outcome.Prepared, len(outcome.Writes))
+		}
+		requireRefused(t, f, plan, apply.Consent)
+		// The proper commit settles once, and a retry does not settle again.
+		result, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply))
+		requireOK(t, err)
+		if result.Adopted || result.Generation != 2 || result.Commit.Step != "switch_commit" {
+			t.Fatalf("the commit returned %+v, want one switch_commit frame at generation 2", result)
+		}
+		if again, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply)); err != nil || again.Generation != 2 {
+			t.Fatalf("the retry returned %+v, %v", again, err)
+		}
+		commits, binds := commitRecords(t, f)
+		if len(commits) != 1 || binds != 1 {
+			t.Fatalf("the switch landed %d switch_commit records and %d bind records, want 1 and the one of the fixture", len(commits), binds)
+		}
+	})
+
+	t.Run("a one-write return below a competitor, hidden behind an empty Apply, is not adopted", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		// The managed tree changed, so the held save commits a node, and a
+		// competitor advanced the line: the return goes to the copy's own
+		// node, which is now below the head.
+		writeFile(t, f.root, "a.txt", "three")
+		conflict, target := f.recordHeadConflict(t, "returnOriginal", f.owner)
+		request := f.requestTo("op:return", target)
+		request.Selection.Route = switchRouteHistory
+		request.ConflictRef = &conflict
+		plan, err := f.seat.PlanSwitch(ctx, request)
+		requireOK(t, err)
+		apply := f.applyRequest(plan)
+		outcome, err := f.seat.ApplySwitch(ctx, apply)
+		requireOK(t, err)
+		if !outcome.Prepared || len(outcome.Writes) != 1 {
+			t.Fatalf("fixture: prepared=%t writes=%d, want a preparation with one write", outcome.Prepared, len(outcome.Writes))
+		}
+		if got := f.siteContent(t, "a.txt"); got != "two" {
+			t.Fatalf("fixture: the site holds %q, want the restored content", got)
+		}
+		requireRefused(t, f, plan, apply.Consent)
+		ledger, err := f.workspace.ReadLedger(ctx)
+		requireOK(t, err)
+		if len(ledger.Conflicts) != 1 {
+			t.Fatalf("the refused commit closed the conflict: %v", ledger.Conflicts)
+		}
+		// The proper commit settles once and finishes the decision.
+		result, err := f.seat.CommitSwitch(ctx, commitRequest(f, plan, outcome, apply))
+		requireOK(t, err)
+		if result.Adopted || result.Generation != 2 || result.Node != f.node {
+			t.Fatalf("the commit returned %+v, want one frame at generation 2 on %v", result, f.node)
+		}
+		ledger, err = f.workspace.ReadLedger(ctx)
+		requireOK(t, err)
+		if len(ledger.Conflicts) != 0 {
+			t.Fatalf("the conflict is still open after the commit: %v", ledger.Conflicts)
+		}
+		requireSwitchHoldersReleased(t, ledger)
+	})
+}
+
+// commitKinds counts the bind records and the switch_commit records of the
+// fixture's log.
+func commitKinds(t *testing.T, f *switchFixture) (int, int) {
+	t.Helper()
+	commits, binds := commitRecords(t, f)
+	return binds, len(commits)
+}
+
+// TestGuardRequiresTheExactTuple checks that the direct request a model
+// switch binds is exactly the tuple its consent's grant and call name, with
+// no exception for a consent that names none: a consent with empty tuples
+// is refused whatever the guard says, and a populated consent refuses a
+// guard of another round or attempt.
+//
+// Gate input: Gate41/round#01 (apply grant 5/3, model consent with an empty
+// grant request and an empty call request, guard 3/1 for the same run and
+// thread, accepted at G2) and Gate41/round (populated 5/3 against 3/1).
+func TestGuardRequiresTheExactTuple(t *testing.T) {
+	ctx := t.Context()
+	applied := func(t *testing.T, f *switchFixture, granted RequestAttempt) (SwitchPlan, SwitchApplyOutcome, SwitchApplyRequest) {
+		t.Helper()
+		request := f.requestTo("op:switch", f.target)
+		request.Selection.Route = switchRouteHistory
+		plan, err := f.seat.PlanSwitch(ctx, request)
+		requireOK(t, err)
+		apply := f.applyRequest(plan)
+		apply.Grant.Request = RequestAttempt{HostRunNo: 1, Thread: plan.Thread, Round: 5, Attempt: 3}
+		apply.Consent.Principal = "model"
+		grant := apply.Grant
+		grant.Request = granted
+		apply.Consent.ModelGrant = &grant
+		apply.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "switch", ToolName: "switch", Request: granted}
+		outcome, err := f.seat.ApplySwitch(ctx, apply)
+		requireOK(t, err)
+		return plan, outcome, apply
+	}
+	t.Run("a consent with empty tuples admits no guard", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		plan, outcome, apply := applied(t, f, RequestAttempt{})
+		for _, guard := range []*RequestAttempt{
+			{HostRunNo: 1, Thread: plan.Thread, Round: 3, Attempt: 1},
+			{HostRunNo: 1, Thread: plan.Thread, Round: 5, Attempt: 3},
+		} {
+			request := commitRequest(f, plan, outcome, apply)
+			request.Guard = guard
+			if _, err := f.seat.CommitSwitch(ctx, request); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("the commit with an empty consent tuple and guard %d/%d returned %v, want ErrInvalid", guard.Round, guard.Attempt, err)
+			}
+			requireNoCommit(t, f)
+		}
+	})
+	t.Run("a populated consent refuses a guard of another round or attempt", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		plan, outcome, apply := applied(t, f, RequestAttempt{HostRunNo: 1, Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Round: 5, Attempt: 3})
+		request := commitRequest(f, plan, outcome, apply)
+		request.Guard = &RequestAttempt{HostRunNo: 1, Thread: plan.Thread, Round: 3, Attempt: 1}
+		if _, err := f.seat.CommitSwitch(ctx, request); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("the commit of a stale guard returned %v, want ErrInvalid", err)
+		}
+		requireNoCommit(t, f)
+		request.Guard = &RequestAttempt{HostRunNo: 1, Thread: plan.Thread, Round: 5, Attempt: 3}
+		if _, err := f.seat.CommitSwitch(ctx, request); err != nil {
+			t.Fatalf("the commit of the granted guard returned %v", err)
+		}
+	})
+}

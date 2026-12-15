@@ -192,9 +192,16 @@ func (s *Seat) CommitSwitch(ctx context.Context, req SwitchCommitRequest) (Switc
 	}
 	var result SwitchCommitResult
 	// A target the copy already shows needs no preparation: the adoption
-	// is decided under the project lock, before anything is staged.
+	// is decided under the project lock, before anything is staged. The
+	// log decides whether the switch was prepared, not the caller's
+	// fields: a preparation on record makes the switch a restore that
+	// commits through its frame, and a call that hides it is refused.
 	if !req.Apply.Prepared {
 		err := w.withProject(ctx, func(idx *index) error {
+			if _, prepared := idx.ext.records[recordKey(string(switchPrepareOp(req.Plan.Operation)), "restore_prepared")]; prepared {
+				return fmt.Errorf("fileversion: the switch %q holds a durable preparation; commit it through that preparation or cancel it: %w",
+					req.Plan.Operation, ErrInvalid)
+			}
 			return w.adoptSwitchIfCurrent(idx, req, &result)
 		})
 		if err != nil {
@@ -374,15 +381,11 @@ func checkSwitchCommitGuard(req SwitchCommitRequest) error {
 	return checkGuardTuple(*req.Guard, req.Consent.ModelGrant.Request, req.Consent.Call.Request)
 }
 
-// checkGuardTuple checks that a direct request is the one the grant and the
-// call of the consent name. A consent whose grant and call both name no
-// request pins nothing to compare: its switch is admitted on the run and
-// the thread of the request alone (the rollback lane's consents are shaped
-// that way today).
+// checkGuardTuple checks that a direct request is the one the grant and
+// the call of the consent name, tuple for tuple. A consent whose grant and
+// call name no request proves nothing and admits no guard: a direct
+// request is never missing (capture contract: BlockMissing).
 func checkGuardTuple(guard, granted, called RequestAttempt) error {
-	if granted == called && granted == (RequestAttempt{}) {
-		return nil
-	}
 	if guard != granted || guard != called {
 		return fmt.Errorf("fileversion: the direct request (round %d, attempt %d) is not the one the grant (round %d, attempt %d) and the call (round %d, attempt %d) name: %w",
 			guard.Round, guard.Attempt, granted.Round, granted.Attempt, called.Round, called.Attempt, ErrInvalid)
