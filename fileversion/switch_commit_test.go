@@ -31,10 +31,10 @@ func appliedSwitch(t *testing.T, f *switchFixture, op OperationID, route string,
 	apply := f.applyRequest(plan)
 	apply.Consent.Principal = principal
 	if principal == "model" {
-		// The consent of a model switch names the direct request its
-		// grant and its call answer; the commit binds exactly that tuple.
+		// The write grant and the consent of a model switch name the same
+		// direct request; the commit binds exactly that tuple.
+		apply.Grant.Request = *modelGuard(plan)
 		grant := apply.Grant
-		grant.Request = *modelGuard(plan)
 		apply.Consent.ModelGrant = &grant
 		apply.Consent.Call = &ToolCall{
 			CallID: "call-1", RegistrationID: "switch", ToolName: "switch", Request: grant.Request,
@@ -1753,19 +1753,30 @@ func TestGuardRequiresTheExactTuple(t *testing.T) {
 		requireOK(t, err)
 		return plan, outcome, apply
 	}
-	t.Run("a consent with empty tuples admits no guard", func(t *testing.T) {
+	t.Run("a consent with empty tuples is refused before any write", func(t *testing.T) {
 		f := newSwitchFixture(t)
-		plan, outcome, apply := applied(t, f, RequestAttempt{})
-		for _, guard := range []*RequestAttempt{
-			{HostRunNo: 1, Thread: plan.Thread, Round: 3, Attempt: 1},
-			{HostRunNo: 1, Thread: plan.Thread, Round: 5, Attempt: 3},
-		} {
-			request := commitRequest(f, plan, outcome, apply)
-			request.Guard = guard
-			if _, err := f.seat.CommitSwitch(ctx, request); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("the commit with an empty consent tuple and guard %d/%d returned %v, want ErrInvalid", guard.Round, guard.Attempt, err)
-			}
-			requireNoCommit(t, f)
+		// The apply refuses a model consent whose grant and call name no
+		// request against the write grant; nothing is prepared, so no
+		// guard reaches the commit. The commit's own refusal covers a
+		// preparation the log already holds (the fold reads the same
+		// tuples from the preparation's consent).
+		request := f.requestTo("op:switch", f.target)
+		request.Selection.Route = switchRouteHistory
+		plan, err := f.seat.PlanSwitch(ctx, request)
+		requireOK(t, err)
+		apply := f.applyRequest(plan)
+		apply.Grant.Request = RequestAttempt{HostRunNo: 1, Thread: plan.Thread, Round: 5, Attempt: 3}
+		apply.Consent.Principal = "model"
+		grant := apply.Grant
+		grant.Request = RequestAttempt{}
+		apply.Consent.ModelGrant = &grant
+		apply.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "switch", ToolName: "switch"}
+		if _, err := f.seat.ApplySwitch(ctx, apply); !errors.Is(err, ErrApprovalStale) {
+			t.Fatalf("the apply of a model consent without a direct request returned %v, want ErrApprovalStale", err)
+		}
+		requireNoCommit(t, f)
+		if got := f.siteContent(t, "a.txt"); got != "two" {
+			t.Fatalf("the refused apply changed the site to %q", got)
 		}
 	})
 	t.Run("a populated consent refuses a guard of another round or attempt", func(t *testing.T) {
@@ -1780,6 +1791,294 @@ func TestGuardRequiresTheExactTuple(t *testing.T) {
 		request.Guard = &RequestAttempt{HostRunNo: 1, Thread: plan.Thread, Round: 5, Attempt: 3}
 		if _, err := f.seat.CommitSwitch(ctx, request); err != nil {
 			t.Fatalf("the commit of the granted guard returned %v", err)
+		}
+	})
+}
+
+// The tests below are the two inputs of the layer-2 round-3 gate (report
+// layer2-gate-review-st_01a276fe-round3.md) and their next-level variants,
+// written as named tests: each gate input was red on df62df0 and is green
+// after the fourth fix round.
+
+// rollbackTuple is the direct request a rollback's grants and guard name in
+// the tests of the rollback lane.
+var rollbackTuple = RequestAttempt{HostRunNo: 1, Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Round: 5, Attempt: 3}
+
+// modelRollback runs one model rollback of a.txt under an approval whose
+// write grant names writeRequest under writeGrantID (the fixture's grant
+// otherwise), whose consent's grant is consentGrant and whose call and
+// guard name callRequest and guard.
+func modelRollback(t *testing.T, f *rollbackFixture, writeGrantID string, writeRequest RequestAttempt,
+	consentGrant Grant, callRequest, guard RequestAttempt) (RollbackResult, error) {
+	t.Helper()
+	req := f.request("op:rb", f.donor, "a.txt")
+	req.FrontEnd = "model"
+	return f.seat.RollbackFile(t.Context(), req, func(plan SwitchPlan) (RollbackApproval, error) {
+		approval, err := f.approve(plan)
+		if err != nil {
+			return approval, err
+		}
+		approval.Grant.Request = writeRequest
+		if writeGrantID != "" {
+			approval.Grant.GrantID = writeGrantID
+		}
+		consentGrant := consentGrant
+		consentGrant.RegistrationID = approval.Grant.RegistrationID
+		approval.Consent.Principal = "model"
+		approval.Consent.ModelGrant = &consentGrant
+		approval.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "rollback", ToolName: "rollback", Request: callRequest}
+		approval.Guard = &guard
+		return approval, nil
+	})
+}
+
+// TestRollbackGuardNeverOverridesTheWriteGrant checks that the rollback
+// lane never lets its guard override the grant the writer consumes: the
+// direct request is proved by the write grant, the consent's grant and
+// call and the guard naming the same tuple, and the consent's grant is
+// the consumed grant.
+//
+// Gate input: delta41/rollback_empty (write grant 5/3, consent with an
+// empty grant request and an empty call request, guard 3/1, committed at
+// G2). Variants: the same request under another grant ID; a write grant
+// that names no request (rollback_guardOnly); the exact tuple.
+func TestRollbackGuardNeverOverridesTheWriteGrant(t *testing.T) {
+	granted := Grant{GrantID: "grant-1", RegistrationID: "reg-1", PlanOrScopeDigest: "digest-1", Request: rollbackTuple}
+	refused := func(t *testing.T, f *rollbackFixture, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrInvalid) && !errors.Is(err, ErrApprovalRequired) {
+			t.Fatalf("the rollback returned %v, want ErrInvalid or ErrApprovalRequired", err)
+		}
+		if copy := copyOfLedger(t, f.switchFixture); copy.Generation != 1 {
+			t.Fatalf("the refused rollback moved the copy to generation %d", copy.Generation)
+		}
+		requireNoCommit(t, f.switchFixture)
+		if got := f.siteContent(t, "a.txt"); got != "three" {
+			t.Fatalf("the refused rollback changed the site to %q", got)
+		}
+	}
+	staleGuard := RequestAttempt{HostRunNo: 1, Thread: rollbackTuple.Thread, Round: 3, Attempt: 1}
+	t.Run("a guard never overrides the write grant", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		empty := granted
+		empty.Request = RequestAttempt{}
+		_, err := modelRollback(t, f, "", rollbackTuple, empty, RequestAttempt{}, staleGuard)
+		refused(t, f, err)
+	})
+	t.Run("the consent's grant is the consumed grant", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		other := granted
+		other.GrantID = "grant-9"
+		_, err := modelRollback(t, f, "", rollbackTuple, other, rollbackTuple, rollbackTuple)
+		refused(t, f, err)
+	})
+	t.Run("a write grant that names no request proves no direct request", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		none := granted
+		none.Request = RequestAttempt{}
+		_, err := modelRollback(t, f, "", RequestAttempt{}, none, RequestAttempt{}, staleGuard)
+		refused(t, f, err)
+	})
+	t.Run("the exact tuple commits", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		result, err := modelRollback(t, f, "", rollbackTuple, granted, rollbackTuple, rollbackTuple)
+		requireOK(t, err)
+		if result.Generation != 2 {
+			t.Fatalf("the rollback returned %+v", result)
+		}
+		commits, _ := commitRecords(t, f.switchFixture)
+		if ask := commits["op:rb:commit"]; ask.Bind.GuardQ == nil || *ask.Bind.GuardQ != rollbackTuple {
+			t.Fatalf("the frame binds %+v, want %v", ask.Bind.GuardQ, rollbackTuple)
+		}
+	})
+}
+
+// TestApplyBindsTheConsentToTheWriteGrant checks that a model switch is
+// applied only when its consent's grant and call name the direct request
+// the write grant names, under the same grant ID: a consent that agrees
+// with itself but not with the grant the writer consumes is stale.
+//
+// Gate input: delta41/selfConsistentStale (write grant 5/3, consent grant
+// and call 3/1, guard 3/1, committed at G2). Variants: the same request
+// under another grant ID; a model consent and grant that name no request;
+// the exact tuple.
+func TestApplyBindsTheConsentToTheWriteGrant(t *testing.T) {
+	ctx := t.Context()
+	stale := RequestAttempt{HostRunNo: 1, Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Round: 3, Attempt: 1}
+	exact := rollbackTuple
+	apply := func(t *testing.T, f *switchFixture, writeRequest RequestAttempt, consentGrant Grant, callRequest RequestAttempt) (SwitchPlan, SwitchApplyOutcome, SwitchApplyRequest, error) {
+		t.Helper()
+		request := f.requestTo("op:switch", f.target)
+		request.Selection.Route = switchRouteHistory
+		plan, err := f.seat.PlanSwitch(ctx, request)
+		requireOK(t, err)
+		req := f.applyRequest(plan)
+		req.Grant.Request = writeRequest
+		req.Consent.Principal = "model"
+		req.Consent.ModelGrant = &consentGrant
+		req.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "switch", ToolName: "switch", Request: callRequest}
+		outcome, err := f.seat.ApplySwitch(ctx, req)
+		return plan, outcome, req, err
+	}
+	t.Run("a self-consistent stale consent is refused against the actual grant", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		consent := f.applyRequest(SwitchPlan{}).Grant
+		consent.Request = stale
+		plan, outcome, req, err := apply(t, f, exact, consent, stale)
+		if !errors.Is(err, ErrApprovalStale) {
+			if err == nil {
+				// The apply admitted it: the commit must still refuse.
+				_, err = f.seat.CommitSwitch(ctx, SwitchCommitRequest{Seat: f.seat, Plan: plan, Apply: outcome, Consent: req.Consent, Writes: outcome.Writes, Guard: &stale})
+			}
+			t.Fatalf("the apply of a stale consent returned %v, want ErrApprovalStale", err)
+		}
+		requireNoCommit(t, f)
+		if got := f.siteContent(t, "a.txt"); got != "two" {
+			t.Fatalf("the refused apply changed the site to %q", got)
+		}
+	})
+	t.Run("the consent's grant is the consumed grant", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		consent := f.applyRequest(SwitchPlan{}).Grant
+		consent.Request = exact
+		consent.GrantID = "grant-9"
+		_, _, _, err := apply(t, f, exact, consent, exact)
+		if !errors.Is(err, ErrApprovalStale) {
+			t.Fatalf("the apply under another grant ID returned %v, want ErrApprovalStale", err)
+		}
+		requireNoCommit(t, f)
+	})
+	t.Run("a model switch whose grant names no request is refused", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		consent := f.applyRequest(SwitchPlan{}).Grant
+		consent.Request = RequestAttempt{}
+		_, _, _, err := apply(t, f, RequestAttempt{}, consent, RequestAttempt{})
+		if !errors.Is(err, ErrApprovalStale) && !errors.Is(err, ErrApprovalRequired) {
+			t.Fatalf("the apply without a direct request returned %v, want a refusal", err)
+		}
+		requireNoCommit(t, f)
+	})
+	t.Run("the exact tuple applies and commits", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		consent := f.applyRequest(SwitchPlan{}).Grant
+		consent.Request = exact
+		plan, outcome, req, err := apply(t, f, exact, consent, exact)
+		requireOK(t, err)
+		result, err := f.seat.CommitSwitch(ctx, SwitchCommitRequest{Seat: f.seat, Plan: plan, Apply: outcome, Consent: req.Consent, Writes: outcome.Writes, Guard: &exact})
+		requireOK(t, err)
+		if result.Generation != 2 || result.Notice != nil {
+			t.Fatalf("the commit returned %+v", result)
+		}
+	})
+}
+
+// TestCommitBindsTheWritesToTheConsentsGrant checks the durable side: the
+// writes the commit proves were consumed under the consent's grant, as the
+// write intents record it. A frame over writes made under another grant
+// is refused by the fold, and the service refuses the commit.
+//
+// Variant constructed for round 3: a self-consistent consent and guard
+// whose writes were consumed under a grant of another ID.
+func TestCommitBindsTheWritesToTheConsentsGrant(t *testing.T) {
+	ctx := t.Context()
+	tuple := rollbackTuple
+	// chain builds the records of a model switch whose one write was
+	// consumed under the grant named by intentGrant, and returns the
+	// commit frame over it.
+	chain := func(t *testing.T, intentGrant string) (*operationFixture, *SwitchCommitAsk, *SwitchCommitOut) {
+		t.Helper()
+		f := newOperationFixture(t)
+		f.switchRequest(t, "op:switch", f.first.ID)
+		window := ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1}
+		rows := []PlanRow{{
+			Path: "a.txt", AllowedActions: []string{"replace"},
+			ExpectedF:   FileState{Type: fileTypeRegular, Blob: blobPtr(contentHash([]byte("two")).String()), Size: 3, Mode: 0o644},
+			DesiredF:    &FileState{Type: fileTypeRegular, Blob: blobPtr(contentHash([]byte("one")).String()), Size: 3, Mode: 0o644},
+			MaxNewBytes: 1024,
+		}}
+		appendRecord(t, f.store, "op:switch:plan", &PlanPartAsk{
+			Project: operationProject, OwnerOp: "op:switch", PlanID: string(switchPlanOp("op:switch")), Index: 0,
+			Rows: rows,
+		}, &PlanPartOut{AtUTCns: 5, Digest: planPartDigest(rows), RowCount: 1})
+		seal, err := SealPlanRows(string(switchPlanOp("op:switch")), rows)
+		requireOK(t, err)
+		appendRecord(t, f.store, "op:switch:source", &BoundarySavedAsk{
+			Project: operationProject, Obligation: f.obligation, Owner: Owner{HolderID: "holder-1", ClaimEpoch: 1},
+			Copy: f.copyState(), SaveOp: "op:save", Route: "sourceHead",
+			SourceV:      VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+			ExpectedHead: f.second.ID, ScanWindows: []ScanWindow{window}, Window: window,
+			Image:      &NodeImage{Kind: "existing", NodeID: f.second.ID, Tree: f.treeSecond},
+			RequestRef: refPtr(holderRef(t, f.store, "op:switch", "switch_request")),
+		}, &BoundarySavedOut{AtUTCns: 6, Node: f.second.ID, Line: f.second.Line})
+		target := VersionRef{LineID: f.second.Line, NodeID: f.first.ID}
+		consent := Consent{
+			Principal: "model", DecisionID: "decision-1", ActorT: f.thread(),
+			SourceR: Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
+			SourceC: f.copyState(), SourceV: VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+			SourceTree: f.treeSecond, TargetV: target,
+			SelectionDigest: "digest-1", ScopeHash: "scope-1", SealDigest: seal.Digest, ExpiresUTCns: 1000,
+			ModelGrant: &Grant{GrantID: "grant-consent", RegistrationID: "reg-1", Request: tuple},
+			Call:       &ToolCall{CallID: "call-1", RegistrationID: "switch", ToolName: "switch", DispatchOrdinal: 1, Request: tuple},
+		}
+		appendRecord(t, f.store, string(switchPrepareOp("op:switch")), &RestorePreparedAsk{
+			Project:   operationProject,
+			SourceRef: holderRef(t, f.store, "op:switch:source", "boundary_saved"),
+			SourceC:   f.copyState(), OldG: 1, NewG: 2, P: f.second.ID, TargetV: target,
+			Selection:   Selection{Action: "whole", TargetV: target, Route: switchRouteHistory},
+			SourceScope: Scope{RuleVersion: 1}, TargetScope: Scope{RuleVersion: 1},
+			Seal: seal, SiteBeforeTree: f.treeSecond, Consent: consent, ReservationIDs: []string{"res-2"},
+		}, &RestorePreparedOut{AtUTCns: 7, PrivateNode: f.second.ID, SpareLine: 902, NewLine: 903})
+		// The write of the one changing row, consumed under intentGrant.
+		prepare := switchPrepareOp("op:switch")
+		oldF, newF := rows[0].ExpectedF, *rows[0].DesiredF
+		appendRecord(t, f.store, writeOpID(prepare, writePurposeIntent, 1), &WriteIntentAsk{
+			Project: operationProject, OwnerOp: prepare, Copy: f.copyState(), Ordinal: 1, Path: "a.txt", Action: "replace",
+			GrantID: intentGrant, ExpectedOld: oldF, CandidateNew: newF,
+		}, &WriteIntentOut{AtUTCns: 8})
+		appendRecord(t, f.store, writeOpID(prepare, writePurposeReceipt, 1), &ActualWriteAsk{
+			Project: operationProject, OwnerOp: prepare, Copy: f.copyState(), Ordinal: 1, Path: "a.txt", Action: "replace",
+			OldF: oldF, NewF: &newF, CheckOld: "matched", MutationResult: "ok", ReadbackResult: "verified", DirSyncResult: "ok",
+			Status: "verified",
+		}, &ActualWriteOut{AtUTCns: 9})
+		registration := Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"}
+		shown := VersionRef{LineID: f.second.Line, NodeID: f.second.ID}
+		oldGeneration, saveOp := uint64(1), OperationID("op:save")
+		proved := []WriteReceipt{receiptFromAsk(&ActualWriteAsk{OwnerOp: prepare, Ordinal: 1, Path: "a.txt", Action: "replace", Status: "verified", NewF: &newF})}
+		ask := &SwitchCommitAsk{
+			Project:     operationProject,
+			PreparedRef: holderRef(t, f.store, string(switchPrepareOp("op:switch")), "restore_prepared"),
+			EndCheck: EndCheck{
+				Direction: "forward", ScopeHash: "scope-1", Seal: seal, ObservationTree: f.treeFirst,
+				ReceiptSetDigest: switchReceiptSetDigest(proved), ControlSetDigest: "controls-1", Window: window,
+				RootRegistrationID: "reg-1",
+			},
+			ResultNode: f.first.ID,
+			VisibleI:   NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst, Role: "restoreResult"},
+			LineEffect: LineEffect{Kind: switchLineUnchanged},
+			Bind: BindPlus{
+				Reason: "switch", CopyID: f.copyID, OldR: &registration, NewR: registration,
+				OldGeneration: &oldGeneration, NewGeneration: 2, OldV: &shown, NewV: target,
+				Thread:         f.thread(),
+				ExpectedBefore: &Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 1, AnchorNode: f.second.ID},
+				ExpectedAfter:  Expectation{CopyID: f.copyID, ExpectedLine: f.second.Line, ExpectedGeneration: 2, AnchorNode: f.first.ID},
+				DecisionID:     "decision-1", OldAttachment: "lineHead", NewAttachment: "history", GuardQ: &tuple,
+				DutyEffect: &DutyEffect{Obligation: f.obligation,
+					OldC: CopyState{CopyID: f.copyID, RegistrationID: "reg-1", Generation: 1},
+					NewC: CopyState{CopyID: f.copyID, RegistrationID: "reg-1", Generation: 2}, OldSaveOp: &saveOp},
+			},
+		}
+		return f, ask, &SwitchCommitOut{AtUTCns: 22, Generation: 2, Node: f.first.ID, Line: f.second.Line}
+	}
+	t.Run("writes consumed under another grant than the consent's are refused", func(t *testing.T) {
+		f, ask, out := chain(t, "grant-writer")
+		if _, _, err := f.store.AppendOperation(ctx, "op:switch:commit", ask, out); !errors.Is(err, ErrCorruptLog) {
+			t.Fatalf("the frame over writes of another grant was accepted: %v", err)
+		}
+	})
+	t.Run("writes consumed under the consent's grant fold", func(t *testing.T) {
+		f, ask, out := chain(t, "grant-consent")
+		if _, _, err := f.store.AppendOperation(ctx, "op:switch:commit", ask, out); err != nil {
+			t.Fatalf("the frame over writes of the consent's grant was refused: %v", err)
 		}
 	})
 }

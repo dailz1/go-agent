@@ -142,25 +142,31 @@ type RollbackApproval struct {
 	Guard *RequestAttempt
 }
 
-// bindGuard copies the direct request of the approval into the grant and
-// the call of its consent when they name none, and refuses a consent that
-// names another request than its guard. The switch lane commits the guard
-// only as the tuple the consent names.
-func (approval *RollbackApproval) bindGuard() error {
+// checkGuard verifies the direct request of a model rollback before
+// anything is applied: the write grant the materialization consumes, the
+// grant and the call of the consent and the guard all name the same
+// request, and the consent's grant is the consumed grant. Nothing is
+// copied: an approval that names no request, or another one than its
+// guard, is refused.
+func (approval *RollbackApproval) checkGuard() error {
 	guard := approval.Guard
 	if guard == nil {
+		if approval.Consent.Principal == "model" {
+			return fmt.Errorf("fileversion: the model rollback carries no direct request: %w", ErrApprovalRequired)
+		}
 		return nil
 	}
-	if approval.Consent.ModelGrant == nil || approval.Consent.Call == nil {
+	grant := approval.Consent.ModelGrant
+	if grant == nil || approval.Consent.Call == nil {
 		return fmt.Errorf("fileversion: the model rollback carries a guard but its consent names no grant or no call: %w", ErrApprovalRequired)
 	}
-	granted, called := approval.Consent.ModelGrant.Request, approval.Consent.Call.Request
-	if (granted != (RequestAttempt{}) && granted != *guard) || (called != (RequestAttempt{}) && called != *guard) {
-		return fmt.Errorf("fileversion: the direct request of the rollback (round %d, attempt %d) is not the one its consent names (grant round %d, attempt %d; call round %d, attempt %d): %w",
-			guard.Round, guard.Attempt, granted.Round, granted.Attempt, called.Round, called.Attempt, ErrInvalid)
+	called := approval.Consent.Call.Request
+	if guard.HostRunNo == 0 || guard.Attempt == 0 || approval.Grant.Request != *guard || grant.Request != *guard ||
+		called != *guard || grant.GrantID != approval.Grant.GrantID {
+		return fmt.Errorf("fileversion: the direct request of the rollback (round %d, attempt %d) is not the one the write grant (round %d, attempt %d, grant %q), the consent's grant (round %d, attempt %d, grant %q) and the call (round %d, attempt %d) name: %w",
+			guard.Round, guard.Attempt, approval.Grant.Request.Round, approval.Grant.Request.Attempt, approval.Grant.GrantID,
+			grant.Request.Round, grant.Request.Attempt, grant.GrantID, called.Round, called.Attempt, ErrInvalid)
 	}
-	approval.Consent.ModelGrant.Request = *guard
-	approval.Consent.Call.Request = *guard
 	return nil
 }
 
@@ -297,12 +303,10 @@ func (s *Seat) RollbackFile(ctx context.Context, req RollbackRequest,
 	if err != nil {
 		return RollbackResult{}, err
 	}
-	// The direct request of a model rollback rides in the consent the
-	// rollback applies and commits under: the grant and the call of the
-	// consent name the request the guard names. An approval front end
-	// that left them empty hands the request through the guard alone; a
-	// consent that names another request than its guard is refused.
-	if err := approval.bindGuard(); err != nil {
+	// The direct request of a model rollback is proved before anything
+	// is applied: the write grant, the consent's grant and call and the
+	// guard name the same request under the same grant.
+	if err := approval.checkGuard(); err != nil {
 		return RollbackResult{}, err
 	}
 	apply := SwitchApplyRequest{

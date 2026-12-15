@@ -94,10 +94,13 @@ func (f *rollbackFixture) rollbackAsModel(op OperationID, donor VersionRef, path
 		if err != nil {
 			return approval, err
 		}
+		// The direct request rides in the write grant, the consent's
+		// grant and the call: the guard only repeats it.
+		approval.Grant.Request = guard
 		grant := approval.Grant
 		approval.Consent.Principal = "model"
 		approval.Consent.ModelGrant = &grant
-		approval.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "rollback", ToolName: "rollback"}
+		approval.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "rollback", ToolName: "rollback", Request: guard}
 		approval.Guard = &guard
 		return approval, nil
 	})
@@ -236,10 +239,13 @@ func TestRollbackParentPDonorSAndOnlySelectedPath(t *testing.T) {
 			if err != nil {
 				return approval, err
 			}
+			// The direct request rides in the write grant, the consent's
+			// grant and the call: the guard only repeats it.
+			approval.Grant.Request = guard
 			grant := approval.Grant
 			approval.Consent.Principal = "model"
 			approval.Consent.ModelGrant = &grant
-			approval.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "rollback", ToolName: "rollback"}
+			approval.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "rollback", ToolName: "rollback", Request: guard}
 			approval.Guard = &guard
 			return approval, nil
 		})

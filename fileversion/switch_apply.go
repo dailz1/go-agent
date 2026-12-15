@@ -729,6 +729,18 @@ func checkSwitchApproval(req SwitchApplyRequest) error {
 			consent.Call.DispatchOrdinal == 0 && consent.Call.CallID == "" {
 			return fmt.Errorf("fileversion: the model consent carries no grant or no call: %w", ErrApprovalRequired)
 		}
+		// The direct request the consent proves is the one the write grant
+		// names, under the same grant: a consent that agrees with itself
+		// and not with the grant the writer consumes is stale.
+		if req.Grant.Request.HostRunNo == 0 || req.Grant.Request.Attempt == 0 {
+			return fmt.Errorf("fileversion: the write grant of the model switch names no direct request: %w", ErrApprovalRequired)
+		}
+		if consent.ModelGrant.GrantID != req.Grant.GrantID || consent.ModelGrant.Request != req.Grant.Request ||
+			consent.Call.Request != req.Grant.Request {
+			return fmt.Errorf("fileversion: the model consent names the direct request %d/%d under the grant %q, the write grant names %d/%d under %q: %w",
+				consent.ModelGrant.Request.Round, consent.ModelGrant.Request.Attempt, consent.ModelGrant.GrantID,
+				req.Grant.Request.Round, req.Grant.Request.Attempt, req.Grant.GrantID, ErrApprovalStale)
+		}
 	default:
 		return fmt.Errorf("fileversion: the consent names the unknown principal %q: %w", consent.Principal, ErrApprovalRequired)
 	}

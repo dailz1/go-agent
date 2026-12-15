@@ -1155,6 +1155,24 @@ func (idx *index) provedSwitchWrites(records *switchCommitRecords) ([]WriteRecei
 			return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q is %q and does not prove the row: %w",
 				ask.Path, ordinal, records.requestOp, ask.Status, ErrSaveUnconfirmed)
 		}
+		// A model switch consumed its writes under the consent's grant: the
+		// intent of the write names the grant, and a write under another
+		// grant than the one the consent proves proves nothing for it.
+		if grant := records.prepared.Consent.ModelGrant; grant != nil && records.prepared.Consent.Principal == switchPrincipalModel {
+			stored, ok := idx.receipts[receiptKey{writeOpID(owner, writePurposeIntent, ask.Ordinal), writePurposeIntent}]
+			if !ok {
+				return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q holds no intent: %w",
+					ask.Path, ordinal, records.requestOp, ErrSaveUnconfirmed)
+			}
+			var intent WriteIntentAsk
+			if err := decodeCanonicalShape(stored.ask, &intent); err != nil {
+				return nil, err
+			}
+			if intent.GrantID != grant.GrantID {
+				return nil, fmt.Errorf("fileversion: the write of %q at the ordinal %d of %q was consumed under the grant %q, the consent's grant is %q: %w",
+					ask.Path, ordinal, records.requestOp, intent.GrantID, grant.GrantID, ErrSaveUnconfirmed)
+			}
+		}
 		proved = append(proved, receiptFromAsk(ask))
 	}
 	// No write of the materialization may fall outside the changing rows.
