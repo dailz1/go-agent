@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/dailz1/go-agent/fileversion"
 )
 
 // TestCleanupCommandsReadAndRefuse checks the commands of the owner over
@@ -42,6 +45,50 @@ func TestCleanupCommandsReadAndRefuse(t *testing.T) {
 	// The protection rules refused the line head: nothing was deleted.
 	if got := versions(t, handle); len(got) != 1 {
 		t.Fatalf("the commands deleted a version: %v", got)
+	}
+}
+
+// TestCleanupRefusesANamedNode checks the protection the owner reads: a
+// named version that is not a line head is refused by /estimate and by
+// /delete alike, and the example supplies no explicit selection that
+// would override the rule.
+func TestCleanupRefusesANamedNode(t *testing.T) {
+	f := newFixture(t, 0)
+	handle := f.repository(t)
+	addDeletableVersion(t, handle)
+	// v4 opens a line as a named point and v5 advances the line, so the
+	// named version is no line head: only the named rule protects it.
+	named, err := handle.CommitNode(t.Context(), "test:named", fileversion.NodeRequest{
+		NewLine: "named", Parent: 1, Named: true,
+		Changes: []fileversion.Change{inlineChange("e.txt", "five")},
+	})
+	if err != nil {
+		t.Fatalf("CommitNode named: %v", err)
+	}
+	if _, err := handle.CommitNode(t.Context(), "test:named-child", fileversion.NodeRequest{
+		Line: named.Line, Parent: named.ID,
+		Changes: []fileversion.Change{inlineChange("f.txt", "six")},
+	}); err != nil {
+		t.Fatalf("CommitNode named child: %v", err)
+	}
+	namedID := named.ID
+	before := versions(t, handle)
+	var out bytes.Buffer
+	c := newConsole(strings.NewReader(""), &out)
+	for _, line := range []string{"/estimate " + namedID.String(), "/delete " + namedID.String()} {
+		if handled, err := runCleanupCommand(t.Context(), c, handle, line); err != nil || !handled {
+			t.Fatalf("%s: handled %v, err %v", line, handled, err)
+		}
+	}
+	if !strings.Contains(out.String(), namedID.String()+": refused: fileversion: named node ") ||
+		!strings.Contains(out.String(), namedID.String()+": refused: fileversion: delete refused") {
+		t.Fatalf("the named version was not refused by both commands:\n%s", out.String())
+	}
+	if after := versions(t, handle); !slices.Equal(after, before) {
+		t.Fatalf("the named version was deleted: %v -> %v", before, after)
+	}
+	if info, err := handle.Node(t.Context(), namedID); err != nil || !info.Named {
+		t.Fatalf("the named version is gone or no longer named: %+v, %v", info, err)
 	}
 }
 

@@ -1,9 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -13,20 +13,55 @@ import (
 	"github.com/dailz1/go-agent/tool"
 )
 
+// recordingPlan is the plan source of a test: the trusted reads and the
+// file lists the test hands the approval flow.
+type recordingPlan struct {
+	// reads are the trusted reads by path.
+	reads map[string]fileversion.UpdateRead
+
+	// manifests are the file lists by node.
+	manifests map[fileversion.NodeID][]fileversion.ManifestEntry
+
+	// asked records the paths that were read.
+	asked []string
+}
+
+// readPath answers the trusted read of a path.
+func (p *recordingPlan) readPath(_ context.Context, path string) (fileversion.UpdateRead, error) {
+	p.asked = append(p.asked, path)
+	read, ok := p.reads[path]
+	if !ok {
+		return fileversion.UpdateRead{}, errors.New("the path was not read")
+	}
+	return read, nil
+}
+
+// manifest answers the file list of a version.
+func (p *recordingPlan) manifest(_ context.Context, node fileversion.NodeID) ([]fileversion.ManifestEntry, error) {
+	return p.manifests[node], nil
+}
+
+// presentRead is the trusted read of a regular file of the given size.
+func presentRead(size uint64) fileversion.UpdateRead {
+	return fileversion.UpdateRead{Credential: fileversion.ReadCredential{
+		State: fileversion.FileState{Type: "regular", Size: size, Mode: 0o644},
+	}}
+}
+
 // TestApprovalPlanShowsTheExactPlan checks the plan the owner reads: the
 // tool, the copy, the generation, the source version, the plan digest,
-// every approved path with its action and the size of the old and the
-// new state, the escaped arguments, and the captured manual edits shown
-// before the question. "y" approves.
+// every approved path with its action and the size of its old state from
+// the trusted read and of its new state from the content, the escaped
+// arguments, and the captured manual edits shown before the question.
+// "y" approves.
 func TestApprovalPlanShowsTheExactPlan(t *testing.T) {
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "b.txt"), []byte("one"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	c := newConsole(strings.NewReader("y\n"), nil)
 	var out strings.Builder
-	c.out = &out
-	a := newApprover(c, root)
+	c := newConsole(strings.NewReader("y\n"), &out)
+	a := newApprover(c)
+	a.bind(&recordingPlan{reads: map[string]fileversion.UpdateRead{
+		"b.txt": presentRead(3),
+		"c.txt": {Absent: true},
+	}})
 	expires := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	a.Preview(host.Preview{
 		Tool: "edit_file", Registration: "edit", Copy: "copy", Generation: 3,
@@ -68,26 +103,78 @@ func TestApprovalPlanShowsTheExactPlan(t *testing.T) {
 	}
 }
 
-// TestApprovalRefusesWithoutAPreviewOrAnAnswer checks the refusals: a
-// call whose preview never arrived, an answer that is not y and an input
-// that ended all refuse.
-func TestApprovalRefusesWithoutAPreviewOrAnAnswer(t *testing.T) {
-	root := t.TempDir()
+// TestApprovalPlanShowsASwitchTargetSizes is the reviewer's case: the
+// owner changed a file by hand to six bytes and the model rolls the file
+// back from a version that holds three. The plan reads the old state
+// through the trusted read of the run and the new state from the file
+// list of the target version: a replacement six to three, never a create
+// of zero to zero.
+func TestApprovalPlanShowsASwitchTargetSizes(t *testing.T) {
+	// The host renders a sealed row of a switch as the path, two spaces
+	// and the actions the row admits; a rollback names its path in the
+	// arguments alone.
+	for name, previewArgs := range map[string]struct {
+		targets []string
+		args    string
+	}{
+		"sealed row":    {targets: []string{"a.txt  replace"}, args: `{"mode":"switch","node":"v1"}`},
+		"rollback path": {targets: nil, args: `{"mode":"rollback","node":"v1","path":"a.txt"}`},
+	} {
+		var out strings.Builder
+		c := newConsole(strings.NewReader("y\n"), &out)
+		a := newApprover(c)
+		plan := &recordingPlan{reads: map[string]fileversion.UpdateRead{"a.txt": presentRead(6)}, manifests: map[fileversion.NodeID][]fileversion.ManifestEntry{
+			1: {{Path: "a.txt", Entry: fileversion.Entry{Size: 3, Mode: 0o644}}},
+		}}
+		a.bind(plan)
+		a.Preview(host.Preview{Tool: "switch_version", Registration: "switch", Copy: "copy", Generation: 1,
+			Source: fileversion.VersionRef{LineID: 1, NodeID: 2}, Targets: previewArgs.targets, Args: previewArgs.args})
+		if !a.Approval(tool.ToolInfo{Name: "switch_version"}, json.RawMessage(previewArgs.args)) {
+			t.Fatalf("%s: the owner's y did not approve:\n%s", name, out.String())
+		}
+		if !strings.Contains(out.String(), "  a.txt: replace  old 6 bytes  new 3 bytes\n") {
+			t.Fatalf("%s: the plan does not show the replacement six to three:\n%s", name, out.String())
+		}
+		if len(plan.asked) != 1 || plan.asked[0] != "a.txt" {
+			t.Fatalf("%s: the plan did not read the old state of a.txt through the run: %v", name, plan.asked)
+		}
+	}
+}
+
+// TestApprovalPlanNamesWhatItCannotRead checks that a plan without a
+// bound run, or with a read that fails, says so instead of inventing a
+// size.
+func TestApprovalPlanNamesWhatItCannotRead(t *testing.T) {
 	var out strings.Builder
-	c := newConsole(strings.NewReader("n\n"), &out)
-	a := newApprover(c, root)
+	a := newApprover(newConsole(strings.NewReader("n\n"), &out))
+	a.Preview(host.Preview{Tool: "edit_file", Targets: []string{"b.txt"}, Args: `{"path":"b.txt","content":"two"}`})
+	if a.Approval(tool.ToolInfo{Name: "edit_file"}, json.RawMessage(`{"path":"b.txt","content":"two"}`)) {
+		t.Fatal("an answer of n approved the call")
+	}
+	if !strings.Contains(out.String(), "  b.txt: replace  old ? bytes  new 3 bytes\n") {
+		t.Fatalf("a plan without a run does not say that the old state is unknown:\n%s", out.String())
+	}
+	var second strings.Builder
+	failing := newApprover(newConsole(strings.NewReader("n\n"), &second))
+	failing.bind(&recordingPlan{reads: map[string]fileversion.UpdateRead{}})
+	failing.Preview(host.Preview{Tool: "edit_file", Targets: []string{"c.txt"}})
+	failing.Approval(tool.ToolInfo{Name: "edit_file"}, json.RawMessage(`{"code":"return 1;"}`))
+	if !strings.Contains(second.String(), "  c.txt: replace (unreadable: the path was not read)  old ? bytes  new ? bytes\n") {
+		t.Fatalf("a failed read does not say so:\n%s", second.String())
+	}
+}
+
+// TestApprovalRefusesWithoutAPreviewOrAnAnswer checks the refusals: a
+// call whose preview never arrived and an input that ended refuse.
+func TestApprovalRefusesWithoutAPreviewOrAnAnswer(t *testing.T) {
+	var out strings.Builder
+	a := newApprover(newConsole(strings.NewReader(""), &out))
 	if a.Approval(tool.ToolInfo{Name: "edit_file"}, json.RawMessage(`{}`)) {
 		t.Fatal("a call without a preview was approved")
 	}
-	preview := host.Preview{Tool: "edit_file", Targets: []string{"b.txt"}}
-	a.Preview(preview)
+	a.Preview(host.Preview{Tool: "edit_file", Targets: []string{"b.txt"}})
 	if a.Approval(tool.ToolInfo{Name: "edit_file"}, json.RawMessage(`{}`)) {
-		t.Fatalf("an answer of n approved the call:\n%s", out.String())
-	}
-	ended := newApprover(newConsole(strings.NewReader(""), &out), root)
-	ended.Preview(preview)
-	if ended.Approval(tool.ToolInfo{Name: "edit_file"}, json.RawMessage(`{}`)) {
-		t.Fatal("an input that ended approved the call")
+		t.Fatalf("an input that ended approved the call:\n%s", out.String())
 	}
 }
 
@@ -95,7 +182,7 @@ func TestApprovalRefusesWithoutAPreviewOrAnAnswer(t *testing.T) {
 // decision: the plan is printed escaped and "y" approves it.
 func TestWritebackPlanIsAskedOnTheHostsChannel(t *testing.T) {
 	var out strings.Builder
-	a := newApprover(newConsole(strings.NewReader("Y\n"), &out), t.TempDir())
+	a := newApprover(newConsole(strings.NewReader("Y\n"), &out))
 	plan := host.WritebackPlan{Paths: []string{"a\x1b.txt"}, Digest: "d", Copy: "copy", Generation: 1, Scope: "s"}
 	if !a.Writeback(plan) {
 		t.Fatalf("the owner's Y did not approve the write-back:\n%s", out.String())
@@ -108,12 +195,24 @@ func TestWritebackPlanIsAskedOnTheHostsChannel(t *testing.T) {
 	}
 }
 
-// TestNewSizeOfArgsReadsOnlyEditCalls checks the new state sizes.
-func TestNewSizeOfArgsReadsOnlyEditCalls(t *testing.T) {
-	if sizes := newSizeOfArgs(json.RawMessage(`{"path":"b.txt","content":"two"}`)); sizes["b.txt"] != 3 || len(sizes) != 1 {
-		t.Fatalf("the new sizes of an edit call are %v", sizes)
+// TestRunPlanReadsThroughTheRunAndTheRepository checks the production
+// plan source: the old state is the trusted read of the run, and the
+// new state of a switch is read from the repository the loop opens.
+func TestRunPlanReadsThroughTheRunAndTheRepository(t *testing.T) {
+	f := newFixture(t, 0)
+	example, _ := f.open(t, "")
+	run, err := example.session.NewRun(host.RunRequest{ThreadID: "th", Input: "hello"})
+	if err != nil {
+		t.Fatalf("NewRun: %v", err)
 	}
-	if sizes := newSizeOfArgs(json.RawMessage(`{"code":"return 1;"}`)); len(sizes) != 0 {
-		t.Fatalf("a call that is not an edit named sizes: %v", sizes)
+	plan := runPlan{run: run, repository: example.handle.repository}
+	entries, err := plan.manifest(t.Context(), 1)
+	if err != nil || len(entries) != 1 || entries[0].Path != "a.txt" || entries[0].Size != 3 {
+		t.Fatalf("the manifest of v1 through the repository: %v, %v", entries, err)
+	}
+	// Before the round starts the run holds no seat: the trusted read
+	// says so instead of answering a state.
+	if _, err := plan.readPath(t.Context(), "a.txt"); err == nil {
+		t.Fatal("the trusted read answered before the run held its seat")
 	}
 }

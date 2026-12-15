@@ -138,10 +138,16 @@ func (s runSettings) project() projectSettings {
 	}
 }
 
+// stageControl is the directory the durable records of an operation of
+// the staging area live in, beside the session store.
+func (s runSettings) stageControl() string {
+	return filepath.Join(s.Store, "stage-control")
+}
+
 // prepare creates the managed directory and the directories the session
 // writes outside it.
 func (s runSettings) prepare() error {
-	for _, dir := range []string{s.Workspace, s.Repository, s.Store, filepath.Dir(s.Registry)} {
+	for _, dir := range []string{s.Workspace, s.Repository, s.Store, s.stageControl(), filepath.Dir(s.Registry)} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create %s: %w", dir, err)
 		}

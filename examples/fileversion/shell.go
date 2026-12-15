@@ -56,6 +56,10 @@ type shellSettings struct {
 
 	// StageSlot is the bounded persistent slot a writable copy lives on.
 	StageSlot string
+
+	// ControlDir is the directory the durable records of an operation of
+	// the staging area live in; empty keeps them in a private directory.
+	ControlDir string
 }
 
 // shellScope names the scope of one shell call: the operation, the copy
@@ -137,16 +141,15 @@ func (s *shellStager) scopeNow() shellScope {
 // reason saying why.
 func (s *shellStager) Probe(ctx context.Context, req fileversion.Requirements) fileversion.Capability {
 	scope := s.scopeNow()
+	cfg, err := stageConfig(s.settings.Executable, s.settings, scope.Root)
+	if err != nil {
+		return fileversion.Capability{Mode: fileversion.ModeNeither, Reasons: []fileversion.Reason{{
+			Code: fileversion.ReasonUnsupportedPlatform, Step: fileversion.ProbeStepPreconditions, Detail: err.Error(),
+		}}}
+	}
 	stager, err := fileversion.NewStager(fileversion.StageScope{
 		Operation: scope.Operation, Copy: scope.Copy, Root: scope.Root,
-	}, fileversion.Config{
-		Executable:   s.settings.Executable,
-		ServiceUID:   s.settings.ServiceUID,
-		ServiceGID:   s.settings.ServiceGID,
-		Root:         scope.Root,
-		VisiblePaths: s.settings.VisiblePaths,
-		StageSlot:    s.settings.StageSlot,
-	})
+	}, cfg)
 	if err != nil {
 		return fileversion.Capability{Mode: fileversion.ModeNeither, Reasons: []fileversion.Reason{{
 			Code: fileversion.ReasonUnsupportedPlatform, Step: fileversion.ProbeStepPreconditions, Detail: err.Error(),
@@ -155,10 +158,10 @@ func (s *shellStager) Probe(ctx context.Context, req fileversion.Requirements) f
 	return stager.Probe(ctx, req)
 }
 
-// Create creates no stage: the pinned pre-image of a call belongs to the
-// managed run, which hands it to no tool.
+// Create creates no stage: the pinned pre-image of a call is the tree of
+// its head node, which the managed run reads and hands to no tool.
 func (s *shellStager) Create(_ context.Context, _ fileversion.Preimage, _ fileversion.Mode) (*fileversion.Stage, error) {
-	return nil, fmt.Errorf("the stage of the shell call %q needs the pinned pre-image the managed run owns: %w",
+	return nil, fmt.Errorf("the stage of the shell call %q needs the pinned pre-image of the call, the tree of its head node, which the managed run owns: %w",
 		s.scopeNow().Operation, host.ErrConfinementUnavailable)
 }
 
@@ -230,7 +233,7 @@ func (t shellTool) Execute(ctx context.Context, args json.RawMessage) (*tool.Too
 	if capability.Mode == fileversion.ModeNeither {
 		return tool.NewErrorResult("%s", shellRefusal(capability)), nil
 	}
-	return tool.NewErrorResult("the %s call found a %s stage, but the import of its net change needs the seat and the capture handle of the call, which the managed run owns: nothing was staged and nothing was written",
+	return tool.NewErrorResult("the %s call found a %s stage, but the stage of a call is materialized from the pinned pre-image of its head node, which the managed run owns and hands to no tool, and the import of its net change needs the seat of the call: nothing was staged and nothing was written",
 		shellToolName, capability.Mode), nil
 }
 

@@ -7,9 +7,11 @@ package main
 // under a credential, answered with the hash the program has open. The
 // user changes one file of the project: the changed bytes land in the
 // resident directory the program holds. The program saves: an export
-// into a private directory whose file list is the receipt, and the
-// status of the program after it. The fake is deterministic, so the
-// printed lines are the same on every run.
+// into a private directory whose file list is the receipt, and the walk
+// reads the exported bytes back and checks that they are the changed
+// state. The status of the program after the save closes the scenario.
+// The fake is deterministic, so the printed lines are the same on every
+// run.
 
 import (
 	"context"
@@ -81,6 +83,14 @@ func programDemo(ctx context.Context, dir string, out io.Writer) error {
 		return fmt.Errorf("save the project: %w", err)
 	}
 	fmt.Fprintf(out, "saved: %s %s, files tree %s\n", save.Action, save.Outcome, save.FilesTree)
+	exported, err := os.ReadFile(filepath.Join(export, filepath.FromSlash(demoFile)))
+	if err != nil {
+		return fmt.Errorf("read the exported %s: %w", demoFile, err)
+	}
+	if string(exported) != "changed\n" {
+		return fmt.Errorf("the export holds %q, not the changed state of %s", exported, demoFile)
+	}
+	fmt.Fprintf(out, "verified: the exported %s holds the changed state\n", demoFile)
 	status, err := program.Status(ctx, fileversion.ProgramQuery{})
 	if err != nil {
 		return err

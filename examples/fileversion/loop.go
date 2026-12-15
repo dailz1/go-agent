@@ -84,6 +84,11 @@ type sessionHandle struct {
 	// session is the managed session.
 	session *host.Session
 
+	// approver is the approval flow of the owner; the run in flight is
+	// bound to it before the round starts, so a plan is read through the
+	// trusted read of that run.
+	approver *approver
+
 	// thread is the durable thread the prompts run on.
 	thread string
 
@@ -148,10 +153,12 @@ func (h *sessionHandle) serve(ctx context.Context, c *console, prompt string) er
 	if err != nil {
 		return err
 	}
+	h.approver.bind(runPlan{run: run, repository: h.repository})
 	h.records.take()
 	var reply *agent.DoneEvent
 	var failure error
 	quotaRefused := false
+	switched := false
 	for event, err := range run.Stream(ctx) {
 		if err != nil && failure == nil {
 			failure = err
@@ -163,6 +170,7 @@ func (h *sessionHandle) serve(ctx context.Context, c *console, prompt string) er
 			c.printf("\n[tool] %s\n", event.Name)
 		case agent.ToolResultEvent:
 			quotaRefused = quotaRefused || (event.Result != nil && strings.Contains(event.Result.Content, fileversion.ErrQuotaExceeded.Error()))
+			switched = switched || (event.Result != nil && strings.Contains(event.Result.Content, host.ErrReplan.Error()))
 			c.printf("[tool result] %s\n", toolResultText(event.Result))
 		case agent.DoneEvent:
 			c.printf("\n")
@@ -175,7 +183,7 @@ func (h *sessionHandle) serve(ctx context.Context, c *console, prompt string) er
 	if saveErr != nil && failure == nil {
 		failure = saveErr
 	}
-	h.report(c, run, reply, prompt, saved, h.records.take())
+	h.report(c, run, reply, prompt, saved, switched, h.records.take())
 	if quotaRefused || errors.Is(saveErr, fileversion.ErrQuotaExceeded) {
 		c.printf("%s\n", cleanupHelp)
 	}
@@ -184,9 +192,14 @@ func (h *sessionHandle) serve(ctx context.Context, c *console, prompt string) er
 
 // report prints the wrap-up of one run: the three facts, each on its own
 // line, then the savepoint.
+//
+// The switched fact is read from three places that see the same commit:
+// the sticky flag of the round (which the next direct request of the
+// kernel clears), the text of the switch tool the model read, and the
+// reason the savepoint gives for committing nothing on a switched reply.
 func (h *sessionHandle) report(c *console, run *host.Run, reply *agent.DoneEvent, prompt string,
-	saved host.SavepointResult, kinds []string) {
-	if run.Switched() {
+	saved host.SavepointResult, switched bool, kinds []string) {
+	if switched || run.Switched() || strings.Contains(saved.Reason, "switched lines") {
 		c.printf("%s\n", host.ErrReplan.Error())
 	} else {
 		c.printf("no line switch in this reply\n")
@@ -232,6 +245,32 @@ func enteredHistory(reply *agent.DoneEvent, prompt string) bool {
 		}
 	}
 	return false
+}
+
+// runPlan reads the exact plan of a call from the run in flight and from
+// the repository: the old state of a path is the trusted read of the run,
+// and the new state of a switch is the file list of its target version.
+type runPlan struct {
+	// run is the run in flight.
+	run *host.Run
+
+	// repository opens the version repository.
+	repository func(ctx context.Context) (*fileversion.Store, error)
+}
+
+// readPath is the trusted read of the run.
+func (p runPlan) readPath(ctx context.Context, path string) (fileversion.UpdateRead, error) {
+	return p.run.ReadPath(ctx, path)
+}
+
+// manifest is the file list of a version of the repository.
+func (p runPlan) manifest(ctx context.Context, node fileversion.NodeID) ([]fileversion.ManifestEntry, error) {
+	handle, err := p.repository(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer handle.Close()
+	return handle.Manifest(ctx, node)
 }
 
 // toolResultText renders one tool result for the owner, bounded.

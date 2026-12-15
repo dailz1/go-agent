@@ -5,6 +5,7 @@ package main
 // attempts apart.
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -153,5 +154,47 @@ func TestFakeProgramExportsTheFileList(t *testing.T) {
 		if string(content) != string(programContent(file.Path)) {
 			t.Fatalf("the export holds %q for %s", content, file.Path)
 		}
+	}
+}
+
+// TestFakeProgramExportsTheResidentBytes checks that the export and the
+// edit agree: a file the user changed in the resident directory is
+// exported with the changed bytes, and the file list of the receipt
+// names the size and the content ID of those bytes; a file the resident
+// directory does not hold is exported with its scripted content.
+func TestFakeProgramExportsTheResidentBytes(t *testing.T) {
+	f := newProgramFixture(t, "", FaultNone, nil)
+	changed := []byte("the user's edit\n")
+	if err := os.MkdirAll(filepath.Join(f.resident, "asm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.resident, "part.asm"), changed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := f.program.Save(t.Context(), fileversion.SaveRequest{
+		Credential: saveCredential("op:save"),
+		Mode:       "export",
+		ExportDir:  f.export,
+	})
+	if err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	exported, err := os.ReadFile(filepath.Join(f.export, "part.asm"))
+	if err != nil || !bytes.Equal(exported, changed) {
+		t.Fatalf("the export holds %q, %v; want the changed bytes %q", exported, err, changed)
+	}
+	other, err := os.ReadFile(filepath.Join(f.export, "asm", "part.asm"))
+	if err != nil || string(other) != string(programContent("asm/part.asm")) {
+		t.Fatalf("the export of the unchanged file holds %q, %v", other, err)
+	}
+	want, err := fileversion.ProgramFileTree([]fileversion.ProgramFile{
+		{Path: "part.asm", Size: uint64(len(changed)), Mode: 0o644, ContentID: fileversion.ContentID(changed)},
+		{Path: "asm/part.asm", Size: uint64(len(programContent("asm/part.asm"))), Mode: 0o644, ContentID: fileversion.ContentID(programContent("asm/part.asm"))},
+	})
+	if err != nil {
+		t.Fatalf("ProgramFileTree: %v", err)
+	}
+	if receipt.FilesTree != want {
+		t.Fatalf("the receipt names the tree %q, not the tree of the changed bytes %q", receipt.FilesTree, want)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -169,15 +170,23 @@ func TestExampleQuotaRefusalPointsToUserCleanup(t *testing.T) {
 	// second line: an example that deleted anything on the refusal would
 	// change the list.
 	addDeletableVersion(t, handle)
+	// The owner deleted the old version before the round: its bytes are
+	// reclaimable, and a sweep nobody asked for would take them.
+	if _, err := handle.Delete(t.Context(), "test:delete-old", fileversion.DeleteRequest{Nodes: []fileversion.NodeID{2}}); err != nil {
+		t.Fatalf("Delete the old version: %v", err)
+	}
 	before := versions(t, handle)
 	// The timeline of the second line walks back to the first version of
-	// the main line, so the list names v1 twice.
-	if strings.Join(before, " ") != "v1 v3 v2 v1" {
-		t.Fatalf("the fixture holds %v; want v1 on main and v3, v2 above v1 on the second line", before)
+	// the main line, and the deleted version left it.
+	if strings.Join(before, " ") != "v1 v3 v1" {
+		t.Fatalf("the fixture holds %v; want v1 on main and v3 above v1 on the second line", before)
 	}
 	usageBefore, err := handle.Usage(t.Context())
 	if err != nil {
 		t.Fatalf("Usage: %v", err)
+	}
+	if usageBefore.Reclaimable == 0 {
+		t.Fatalf("the deleted version left nothing reclaimable; a sweep could not be detected: %+v", usageBefore)
 	}
 	code, out := f.serve(t, "write big\ny\n/quit\n")
 	if code != 0 {
@@ -200,6 +209,62 @@ func TestExampleQuotaRefusalPointsToUserCleanup(t *testing.T) {
 	}
 	if content, err := os.ReadFile(filepath.Join(f.settings.Workspace, "a.txt")); err != nil || string(content) != "one" {
 		t.Fatalf("the refused write reached the live tree: %q, %v", content, err)
+	}
+}
+
+// TestExampleReportsTheCommittedSwitch is the reviewer's case: the owner
+// changed a file by hand, the round-start scan committed the change
+// above the first version, and the model switched the copy back to the
+// first version. The tool result carries the switch text, and the
+// wrap-up reports the committed switch as its own fact, in order before
+// the queue fact; the live file shows the first version again.
+func TestExampleReportsTheCommittedSwitch(t *testing.T) {
+	f := newFixture(t, 0, toolCall("c1", "switch_version", `{"mode":"switch","node":"v1"}`), llm.AssistantMessage("done"))
+	if err := os.WriteFile(filepath.Join(f.settings.Workspace, "a.txt"), []byte("longer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out := f.serve(t, "switch back to v1\ny\n/quit\n")
+	if code != 0 {
+		t.Fatalf("the exit code is %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, host.ErrReplan.Error()+"\nno queued input record in this run\n") {
+		t.Fatalf("the wrap-up does not report the committed switch as the first fact:\n%s", out)
+	}
+	if strings.Count(out, "已换线，请重新规划") < 2 {
+		t.Fatalf("the switch is neither in the tool result nor in the wrap-up:\n%s", out)
+	}
+	if content, err := os.ReadFile(filepath.Join(f.settings.Workspace, "a.txt")); err != nil || string(content) != "one" {
+		t.Fatalf("the live file holds %q, %v; want the first version %q", content, err, "one")
+	}
+}
+
+// TestExampleShellShowsTheProbeReasonsOnTheManagedPath reaches the
+// shell the way the landed host admits an unknown write set: a codemode
+// script calls it under the operation of the codemode call, with the
+// owner's inner approval. The answer the model reads names the probe's
+// reasons of this machine, and none of the reasons is an omission of
+// the example (no command to measure with, no runtime manifest).
+func TestExampleShellShowsTheProbeReasonsOnTheManagedPath(t *testing.T) {
+	script := `try { return JSON.stringify(await tools["shell"]({"command":"echo hi"})); } catch (e) { return "the shell refused: " + JSON.stringify(e); }`
+	f := newFixture(t, 0,
+		toolCall("c1", "codemode", `{"code":`+strconv.Quote(script)+`}`),
+		llm.AssistantMessage("done"))
+	code, out := f.serve(t, "run a command\ny\ny\n/quit\n")
+	if code != 0 {
+		t.Fatalf("the exit code is %d:\n%s", code, out)
+	}
+	for _, want := range []string{"[tool] codemode", "approve codemode? [y/N]", "approve shell? [y/N]"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the managed path did not reach the shell with the owner's approvals; the output lacks %q:\n%s", want, out)
+		}
+	}
+	for _, omission := range []string{"provides no command to measure the confinement with", "provides no runtime manifest"} {
+		if strings.Contains(out, omission) {
+			t.Fatalf("the shell's answer carries the example's own omission %q:\n%s", omission, out)
+		}
+	}
+	if !strings.Contains(out, "the shell is closed on this machine: the probe answered Neither") {
+		t.Fatalf("the shell's answer on the managed path names neither the mode nor its reasons:\n%s", out)
 	}
 }
 

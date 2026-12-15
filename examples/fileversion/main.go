@@ -21,11 +21,13 @@ import (
 	"strings"
 
 	"github.com/dailz1/go-agent/fileversion"
-	"github.com/dailz1/go-agent/fileversion/host"
 )
 
 func main() {
-	role, err := host.DispatchRole()
+	if handled, code := runStageArgs(os.Args[1:]); handled {
+		os.Exit(code)
+	}
+	role, err := stageRole()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fileversion:", err)
 		os.Exit(2)
@@ -36,21 +38,55 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
+// stageRole is the role the sandbox re-executed this process as, read
+// from the role marker alone.
+//
+// The body of each role authorizes the operation itself: it consumes the
+// one-shot control record the launcher wrote for this process, so a
+// process that reads the record before the body runs leaves the body
+// nothing to authorize with. host.DispatchRole is for a host program
+// without bodies; this program has them.
+func stageRole() (fileversion.Role, error) {
+	marker := os.Getenv(fileversion.EnvRoleMarker)
+	if marker == "" {
+		return "", nil
+	}
+	return fileversion.ParseRole(marker)
+}
+
+// runStageArgs runs the measure payload of the capability probe when the
+// program was started as the command of the measurement: the request is
+// on the standard input and the result on the standard output, so the
+// dispatch comes before any ordinary initialization.
+func runStageArgs(args []string) (handled bool, code int) {
+	if len(args) == 0 || args[0] != stageMeasureArgument {
+		return false, 0
+	}
+	if err := serveStageMeasure(); err != nil {
+		fmt.Fprintf(os.Stderr, "fileversion: the measure payload failed: %v\n", err)
+		return true, 72
+	}
+	return true, 0
+}
+
 // runRole runs the body of a re-exec role.
 //
-// The launcher and the wrapper belong to the confined staging area and
-// are not part of this build. A selected role therefore fails closed: it
-// must not continue as an ordinary host, because the ordinary host would
-// run outside the confinement the role was started for.
+// The launcher and the wrapper are the host program under their role
+// marker, and the library owns their bodies. The payload is the command
+// itself and has no body here, so it fails closed: it must not continue
+// as an ordinary host, because the ordinary host would run outside the
+// confinement the role was started for.
 func runRole(role fileversion.Role, args []string) int {
-	switch role {
-	case fileversion.RoleLauncher, fileversion.RoleWrapper, fileversion.RolePayload:
+	serve, exit, ok := stageRoleBody(role)
+	if !ok {
 		fmt.Fprintf(os.Stderr, "fileversion: role %q has no body in this build\n", role)
 		return 2
-	default:
-		fmt.Fprintf(os.Stderr, "fileversion: unknown role %q\n", role)
-		return 2
 	}
+	if err := serve(); err != nil {
+		fmt.Fprintf(os.Stderr, "fileversion: the %s role failed: %v\n", role, err)
+		return exit
+	}
+	return 0
 }
 
 // run runs the ordinary subcommands.
@@ -126,15 +162,27 @@ func runProbe(args []string) int {
 	return 0
 }
 
-// probeReport builds the probe's report for this machine.
-//
-// The scope is a stand-in: the probe looks at the executable, the
-// identity and the paths the sandbox would show, and none of those
-// belong to a real operation.
+// probeReport builds the probe's report for this machine over the
+// executable of this process.
 func probeReport(writable bool) (string, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return "", fmt.Errorf("the executable of this process cannot be named: %w", err)
+	}
+	return probeReportOf(executable, writable)
+}
+
+// probeReportOf builds the probe's report for this machine over the host
+// program named.
+//
+// The scope is a stand-in: the probe looks at the executable, the
+// identity and the paths the sandbox would show, and none of those
+// belong to a real operation. The measurement is real: the host program
+// is re-executed into the sandbox as the launcher, the wrapper and the
+// command of the measurement.
+func probeReportOf(executable string, writable bool) (string, error) {
+	if executable == "" {
+		return "", fmt.Errorf("the executable of this process cannot be named")
 	}
 	root, err := os.Getwd()
 	if err != nil {
@@ -153,13 +201,13 @@ func probeReport(writable bool) (string, error) {
 		},
 		Root: root,
 	}
-	stager, err := fileversion.NewStager(scope, fileversion.Config{
-		Executable:   executable,
-		ServiceUID:   os.Getuid(),
-		ServiceGID:   os.Getgid(),
-		Root:         root,
-		VisiblePaths: []string{root, os.TempDir()},
-	})
+	cfg, err := stageConfig(executable, shellSettings{
+		ServiceUID: os.Getuid(), ServiceGID: os.Getgid(), VisiblePaths: []string{root, os.TempDir()},
+	}, root)
+	if err != nil {
+		return "", err
+	}
+	stager, err := fileversion.NewStager(scope, cfg)
 	if err != nil {
 		return "", err
 	}

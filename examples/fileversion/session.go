@@ -105,13 +105,14 @@ func assemble(ctx context.Context, settings runSettings, provider llm.Provider, 
 		_ = owned.Release()
 		return nil, err
 	}
-	approver := newApprover(c, settings.Workspace)
+	approver := newApprover(c)
 	edit := newEditLane()
 	var session *host.Session
 	scope := func(ctx context.Context) (host.SessionStatus, error) { return session.Status(ctx) }
 	shell := newShellLane(shellSettings{
 		Executable: executable, ServiceUID: os.Getuid(), ServiceGID: os.Getgid(),
 		VisiblePaths: []string{settings.Workspace, os.TempDir()}, StageSlot: settings.Slot,
+		ControlDir: settings.stageControl(),
 	}, scope)
 	codemodeLane, codemodePolicy, err := newCodemodeLane(edit.stopper, settings.CodemodePaths)
 	if err != nil {
@@ -140,7 +141,7 @@ func assemble(ctx context.Context, settings runSettings, provider llm.Provider, 
 	return &example{
 		session: session, approver: approver, records: records, owned: owned, program: program, shell: shell, edit: edit,
 		handle: &sessionHandle{
-			session: session, thread: settings.Thread, maxIterations: settings.MaxIterations, records: records,
+			session: session, approver: approver, thread: settings.Thread, maxIterations: settings.MaxIterations, records: records,
 			repository: func(ctx context.Context) (*fileversion.Store, error) {
 				return fileversion.Open(ctx, settings.Repository)
 			},
@@ -223,6 +224,9 @@ func (s *confirmingStore) SyncThreadRecord(ctx context.Context, thread string, r
 // the stopping capability is the one of the edit tool, which records
 // the receipts of the writes a script made through it.
 func newCodemodeLane(stopper *editStopper, paths []string) (*host.Codemode, host.Policy, error) {
+	if len(paths) == 0 {
+		paths = []string{"codemode.out"}
+	}
 	adapter, err := host.NewCodemode(codemode.Config{})
 	if err != nil {
 		return nil, host.Policy{}, err

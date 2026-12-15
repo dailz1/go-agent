@@ -9,8 +9,8 @@ package main
 // /usage prints the usage, the quota and the versions of every line;
 // /estimate vN prints what deleting one version would reclaim; /delete vN
 // deletes it under the protection rules, which refuse a line head and a
-// named version the owner did not select; /sweep reclaims the versions
-// that were deleted already. A refused commit names the commands.
+// named version alike; /sweep reclaims the versions that were deleted
+// already. A refused commit names the commands.
 //
 // The handle is opened between runs and closed before the next prompt:
 // the managed run holds the seat while it runs, and the cleanup of the
@@ -112,9 +112,10 @@ func estimateDeletion(ctx context.Context, c *console, handle *fileversion.Store
 
 // deleteVersion deletes one version under the protection rules.
 //
-// A named version the owner selected explicitly is deleted with it: the
-// owner chose it by its number. A line head is refused by the rules and
-// the example repeats the refusal.
+// The rules refuse a line head and a named version. A named version is
+// deleted only when the caller selects it explicitly, and the example
+// offers no such selection: the owner deletes by number alone, and the
+// refusal of a named version is the rule the owner reads.
 func deleteVersion(ctx context.Context, c *console, handle *fileversion.Store, argument string) error {
 	if handle == nil {
 		c.printf("the repository is not open between runs\n")
@@ -126,7 +127,7 @@ func deleteVersion(ctx context.Context, c *console, handle *fileversion.Store, a
 		return nil
 	}
 	result, err := handle.Delete(ctx, "owner:delete:"+node.String(), fileversion.DeleteRequest{
-		Nodes: []fileversion.NodeID{node}, IncludeNamed: []fileversion.NodeID{node},
+		Nodes: []fileversion.NodeID{node},
 	})
 	if err != nil {
 		c.printf("%s: refused: %v\n", node, err)

@@ -191,12 +191,16 @@ func (p *programProcess) barrier(at Barrier) error {
 // writeFiles writes the file list of the program into the directory and
 // returns the list it wrote.
 //
-// The fault of a stale pre-image writes other bytes than the list names,
-// so the pre-image the program reported does not match the disk.
+// The bytes of a file are the ones the program holds: the bytes of its
+// resident file when the user changed it, and the scripted content
+// otherwise. The list names the bytes it wrote, so an export and the
+// edit it saves agree. The fault of a stale pre-image writes other bytes
+// than the list names, so the pre-image the program reported does not
+// match the disk.
 func (p *programProcess) writeFiles(dir string) ([]fileversion.ProgramFile, error) {
 	out := make([]fileversion.ProgramFile, 0, len(p.Script.Files))
 	for _, file := range p.Script.Files {
-		content := programContent(file.Path)
+		content := p.residentContent(file.Path)
 		if p.Script.Fault == FaultQueuedImageChanged {
 			content = []byte("changed " + file.Path)
 		}
@@ -208,11 +212,23 @@ func (p *programProcess) writeFiles(dir string) ([]fileversion.ProgramFile, erro
 			return nil, err
 		}
 		out = append(out, fileversion.ProgramFile{
-			Path: file.Path, Size: uint64(len(programContent(file.Path))), Mode: 0o644,
-			ContentID: fileversion.ContentID(programContent(file.Path)),
+			Path: file.Path, Size: uint64(len(content)), Mode: 0o644,
+			ContentID: fileversion.ContentID(content),
 		})
 	}
 	return out, nil
+}
+
+// residentContent is the state of one file of the program: the bytes of
+// its resident file when the directory holds one, and the scripted
+// content otherwise.
+func (p *programProcess) residentContent(path string) []byte {
+	if p.Script.Resident != "" {
+		if content, err := os.ReadFile(filepath.Join(p.Script.Resident, filepath.FromSlash(path))); err == nil {
+			return content
+		}
+	}
+	return programContent(path)
 }
 
 // readCommand reads one command of the adapter.
