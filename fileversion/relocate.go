@@ -271,6 +271,10 @@ func (w *Workspace) Relocate(ctx context.Context, req RelocateRequest) (Relocate
 		return RelocateResult{}, err
 	}
 	newCopyID := relocateCopyID(req)
+	if req.Thread.StoreNamespace != w.thread.StoreNamespace {
+		return RelocateResult{}, fmt.Errorf("fileversion: the acting thread %q lives in the namespace %q, this workspace owns %q: %w",
+			req.Thread.ThreadID, req.Thread.StoreNamespace, w.thread.StoreNamespace, ErrInvalid)
+	}
 	if req.NewT != nil && req.NewT.ThreadID == req.Thread.ThreadID && req.NewT.StoreNamespace == req.Thread.StoreNamespace {
 		return RelocateResult{}, fmt.Errorf("fileversion: the new copy would take the thread %q of the original: a copy needs a fresh thread: %w",
 			req.NewT.ThreadID, ErrInvalid)
@@ -486,9 +490,13 @@ func (r *relocation) readLedger(ctx context.Context) error {
 			return err
 		}
 		if r.result.CommitRef.Seq != 0 {
-			if r.result.Registration.RegistrationID != state.Registration.RegistrationID {
+			// The currency of a committed relocation is the copy it moved:
+			// the same copy for a move or a migration, the new copy for a
+			// copy. A later relocation of that copy retires this one.
+			moved, ok := idx.ext.copies[r.result.Copy.CopyID]
+			if !ok || moved.Registration.RegistrationID != r.result.Registration.RegistrationID {
 				return fmt.Errorf("fileversion: the copy %q moved on after the relocation %q: the retired registration %q does not replay: %w",
-					req.Copy.CopyID, req.Operation, r.result.Registration.RegistrationID, ErrRootChanged)
+					r.result.Copy.CopyID, req.Operation, r.result.Registration.RegistrationID, ErrRootChanged)
 			}
 			return nil
 		}
@@ -530,9 +538,8 @@ func (r *relocation) readLedger(ctx context.Context) error {
 			}
 			return checkRelocateIdle(idx, req.Copy.CopyID, string(req.Operation))
 		}
-		if _, taken := idx.ext.threads[threadKey(*r.newT)]; taken {
-			return fmt.Errorf("fileversion: the thread %q already holds an expectation: a copy needs a fresh thread: %w",
-				r.newT.ThreadID, ErrBindingConfirmationRequired)
+		if err := checkThreadKeyFree(idx, threadKey(*r.newT), string(req.Operation)); err != nil {
+			return err
 		}
 		if !r.reconciling {
 			if _, taken := idx.ext.copies[r.newCopyID]; taken {
@@ -574,14 +581,30 @@ func checkAffectedCopies(idx *index, registrationID, self string) error {
 		self, others, ErrBusy)
 }
 
-// relocateThread returns the thread of the new copy of a copy relocation:
-// the one the request names, or a derived one in the namespace of the
-// acting thread.
+// relocateThread resolves the thread of the new copy of a copy
+// relocation: the one the request names, or a derived one in the
+// namespace of the acting thread, which Relocate already required to be
+// the namespace the workspace owns. The key is checked and reserved by
+// the lane; nothing here proves a session lease.
 func relocateThread(req RelocateRequest) *ThreadRef {
 	if req.NewT != nil {
 		return req.NewT
 	}
 	return &ThreadRef{StoreNamespace: req.Thread.StoreNamespace, ThreadID: string(ChildOperationID(req.Operation, "thread", 1))[:16]}
+}
+
+// checkThreadKeyFree requires a thread key that no expectation is bound
+// to and no other operation reserves.
+func checkThreadKeyFree(idx *index, key, self string) error {
+	if _, bound := idx.ext.threads[key]; bound {
+		return fmt.Errorf("fileversion: the thread already holds an expectation: a copy needs a fresh thread: %w", ErrBindingConfirmationRequired)
+	}
+	for holder := range idx.ext.resPins[reservationThread+"/"+key] {
+		if holder != self {
+			return fmt.Errorf("fileversion: the thread is reserved by the pending operation %q: a copy needs a fresh thread: %w", holder, ErrBusy)
+		}
+	}
+	return nil
 }
 func (r *relocation) findCommitted(idx *index) error {
 	for key, stored := range idx.receipts {
@@ -976,6 +999,16 @@ func (r *relocation) reconcileCandidate(ctx context.Context) error {
 	if prior.OldMarkerF.Blob == nil || prior.NewMarkerF.Blob == nil {
 		return fmt.Errorf("fileversion: the relocation %q was prepared without marker endpoints: %w", req.Operation, ErrCorruptLog)
 	}
+	// A retry verifies under the scope the preparation froze: another
+	// scope is another request, never a narrower verification.
+	scope, err := NewScanScope(site.canonical, req.Rules, r.w.neverPaths(req.Never))
+	if err != nil {
+		return err
+	}
+	if scope.Hash != prior.ScopeHash {
+		return fmt.Errorf("fileversion: the retry of the relocation %q names another scope than its preparation: %w", req.Operation, ErrOperationMismatch)
+	}
+	r.scope = scope
 	switch req.Kind {
 	case RelocateCopy:
 		r.newV, r.newGeneration = VersionRef{}, 1
@@ -1427,8 +1460,15 @@ func (r *relocation) publishRegistration() error {
 		}
 		switch existing.Registration.RegistrationID {
 		case r.candidateR.RegistrationID:
+			// A replay keeps the copies registered after the relocation:
+			// the copy of this relocation joins them, nothing is dropped.
 			present = true
-			roots = append(roots, RegisteredRoot{Registration: r.candidateR, CopyIDs: []string{r.destCopyID}})
+			ids := slices.Clone(existing.CopyIDs)
+			if !slices.Contains(ids, r.destCopyID) {
+				ids = append(ids, r.destCopyID)
+			}
+			slices.Sort(ids)
+			roots = append(roots, RegisteredRoot{Registration: r.candidateR, CopyIDs: ids})
 		case r.oldR.RegistrationID:
 			if r.req.Kind == RelocateCopy {
 				roots = append(roots, existing)
@@ -1444,14 +1484,32 @@ func (r *relocation) publishRegistration() error {
 	return w.registry.write(file)
 }
 
-// commit appends and syncs the terminal frame under the project lock,
-// after the writer exclusion holds there once more. Only this frame
+// commit verifies the contents once more right before the terminal
+// decision, then appends and syncs the terminal frame under the project
+// lock, where the writer exclusion holds once more. Only this frame
 // opens the new registration: a move and a migration retire the old one,
-// a copy allocates its line, its node and its number here.
+// a copy allocates its line and its baseline node here and publishes the
+// new copy at generation one, keeping the number its placeholder reserved.
 func (r *relocation) commit(ctx context.Context) error {
 	w, req := r.w, r.req
+	switch req.Kind {
+	case RelocateMigrate:
+		if err := r.verifyMigrateContents(ctx); err != nil {
+			return err
+		}
+	case RelocateCopy:
+		if err := r.verifyBaseline(ctx); err != nil {
+			return err
+		}
+	}
 	commitOp := OperationID(string(req.Operation) + ":commit")
 	return w.withProject(ctx, func(idx *index) error {
+		// The marker is read once more right before the frame: a marker
+		// replaced after the recheck leaves the frame unappended.
+		if id, _, _, err := readMarkerState(r.site.canonical); err != nil || id != r.candidateR.MarkerID {
+			return fmt.Errorf("fileversion: the marker of the destination %s changed before the terminal frame of %q: %w",
+				r.site.canonical, req.Operation, ErrRootChanged)
+		}
 		if req.Kind != RelocateCopy {
 			if err := checkRelocateIdle(idx, req.Copy.CopyID, string(req.Operation)); err != nil {
 				return err
@@ -1473,10 +1531,6 @@ func (r *relocation) commit(ctx context.Context) error {
 		return nil
 	})
 }
-
-// commitAsk builds the terminal frame against the projection the caller
-// holds. A copy allocates the next node, the next line and the next copy
-// code; the other kinds change the generation of the copy only.
 func (r *relocation) commitAsk(idx *index) (*RehomeCommitAsk, *RehomeCommitOut) {
 	w, req := r.w, r.req
 	thread := req.Thread
@@ -1485,11 +1539,11 @@ func (r *relocation) commitAsk(idx *index) (*RehomeCommitAsk, *RehomeCommitOut) 
 	effect := LineEffect{Kind: "unchanged"}
 	out := &RehomeCommitOut{AtUTCns: timeNow().UnixNano(), Generation: r.newGeneration}
 	if req.Kind == RelocateCopy {
-		node, line, code := idx.nextNode, idx.nextLine, idx.ext.nextCopyCode+1
+		node, line := idx.nextNode, idx.nextLine
 		r.newV = VersionRef{LineID: line, NodeID: node}
 		thread, before, reason = *r.newT, nil, BindCauseRegister
 		effect = LineEffect{Kind: "newReservedLine", Line: line, Name: r.lineName}
-		out.NewLines, out.NewNodes, out.NewCopyCodes = []LineID{line}, []NodeID{node}, []uint64{code}
+		out.NewLines, out.NewNodes = []LineID{line}, []NodeID{node}
 	} else {
 		before = &r.oldE
 		effect.Line, effect.Head, effect.NewHead = r.newV.LineID, r.newV.NodeID, r.newV.NodeID

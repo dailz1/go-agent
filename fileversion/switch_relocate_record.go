@@ -105,8 +105,8 @@ func (idx *index) planRehomePrepared(r record, ask *RehomePreparedAsk, _ *Rehome
 		if ask.NewT.StoreNamespace != ask.ActorT.StoreNamespace || ask.NewT.ThreadID == ask.ActorT.ThreadID {
 			return recordRefs{}, nil, fmt.Errorf("the new thread %q is the acting thread or lives in another namespace", ask.NewT.ThreadID)
 		}
-		if _, recorded := idx.ext.threads[threadKey(*ask.NewT)]; recorded {
-			return recordRefs{}, nil, fmt.Errorf("the thread %q already holds an expectation", ask.NewT.ThreadID)
+		if err := checkThreadKeyFree(idx, threadKey(*ask.NewT), r.Op); err != nil {
+			return recordRefs{}, nil, err
 		}
 		if idx.names[ask.NewLineName] != 0 || idx.ext.resPins[reservationLineName+"/"+ask.NewLineName] != nil {
 			return recordRefs{}, nil, fmt.Errorf("the line name %q is taken or reserved", ask.NewLineName)
@@ -138,15 +138,21 @@ func (idx *index) planRehomePrepared(r record, ask *RehomePreparedAsk, _ *Rehome
 			return recordRefs{}, nil, fmt.Errorf("copy %q already has the pending relocation %q: %w", ask.OldC.CopyID, op, ErrBusy)
 		}
 	}
+	selected := NodeID(0)
+	if ask.BaselineI.Origin != nil {
+		selected = ask.BaselineI.Origin.NodeID
+	}
 	refs := recordRefs{
-		Nodes:        compactNodes(ask.OldV.NodeID, ask.BaselineI.NodeID),
+		// The selected parent of a copy's baseline stays alive until the
+		// terminal frame publishes the baseline or the preparation ends.
+		Nodes:        compactNodes(ask.OldV.NodeID, ask.BaselineI.NodeID, selected),
 		Objects:      append(observationRoots(&ask.Observation), append(fileStateRoots(&ask.OldMarkerF), rootHash(ask.BaselineI.Tree)...)...),
 		Reservations: []reservationRef{{Class: reservationTarget, ID: ask.CandidateR.CanonicalPath}},
 	}
 	if ask.Kind == "copy" {
 		refs.Reservations = append(refs.Reservations,
 			reservationRef{Class: reservationSeat, ID: ask.DestCopyID},
-			reservationRef{Class: reservationThread, ID: ask.NewT.ThreadID},
+			reservationRef{Class: reservationThread, ID: threadKey(*ask.NewT)},
 			reservationRef{Class: reservationLineName, ID: ask.NewLineName})
 	} else {
 		refs.Reservations = append(refs.Reservations, reservationRef{Class: reservationSeat, ID: ask.OldC.CopyID})
@@ -208,8 +214,8 @@ func (idx *index) planRehomeCommit(r record, ask *RehomeCommitAsk, out *RehomeCo
 			copyState.Visibility == copyVisibilityOnline {
 			return recordRefs{}, nil, fmt.Errorf("copy %q is not registered unpublished to the candidate at generation 1", ask.Bind.CopyID)
 		}
-		if out.Generation != 1 || len(out.NewNodes) != 1 || len(out.NewLines) != 1 || len(out.NewCopyCodes) != 1 {
-			return recordRefs{}, nil, fmt.Errorf("a copied copy commits one node, one line and one copy code at generation 1")
+		if out.Generation != 1 || len(out.NewNodes) != 1 || len(out.NewLines) != 1 || len(out.NewCopyCodes) != 0 {
+			return recordRefs{}, nil, fmt.Errorf("a copied copy commits one node and one line at generation 1, keeping the number its placeholder reserved")
 		}
 		if ask.Bind.NewV != (VersionRef{LineID: out.NewLines[0], NodeID: out.NewNodes[0]}) ||
 			ask.LineEffect.Kind != "newReservedLine" || ask.LineEffect.Line != out.NewLines[0] || ask.LineEffect.Name != preparedAsk.NewLineName {
@@ -260,8 +266,6 @@ func (idx *index) planRehomeCommit(r record, ask *RehomeCommitAsk, out *RehomeCo
 	return refs, func() {
 		if nodeApply != nil {
 			nodeApply()
-			idx.ext.nextCopyCode++
-			copyState.Code = out.NewCopyCodes[0]
 		}
 		copyState.Generation = out.Generation
 		copyState.Registration = ask.CandidateR

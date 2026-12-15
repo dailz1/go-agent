@@ -1334,3 +1334,377 @@ func nodeCount(t *testing.T, f *relocateFixture) int {
 	}))
 	return n
 }
+
+// The third fix round of the gate: each test is the reviewer's delta
+// input, named after the finding it pins, with the next-level variant.
+
+func registryCopyIDs(t *testing.T, f *relocateFixture, registrationID string) []string {
+	t.Helper()
+	ids, err := f.registry.copyIDs(registrationID)
+	requireOK(t, err)
+	return ids
+}
+
+func TestRelocateReplayKeepsCopiesRegisteredAfterwards(t *testing.T) {
+	t.Run("move", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := f.root + "-m"
+		requireOK(t, os.Rename(f.root, dest))
+		q := f.request("gate:replay", RelocateMove, dest)
+		first, err := f.workspace.Relocate(t.Context(), q)
+		requireOK(t, err)
+		w := openWorkspaceExpect(t, f, dest, nil)
+		f.workspace = w
+		f.registerCopy(t, "copy-two", 2)
+		if ids := registryCopyIDs(t, f, first.Registration.RegistrationID); !reflect.DeepEqual(ids, []string{"copy-1", "copy-two"}) {
+			t.Fatalf("the registry holds %v before the replay", ids)
+		}
+		seat, err := w.Acquire(t.Context(), AdmissionRequest{CopyID: "copy-two", Mode: "write"})
+		requireOK(t, err)
+		requireOK(t, seat.Release(t.Context()))
+		if _, err = w.Relocate(t.Context(), q); err != nil {
+			t.Fatalf("the replay of the committed move failed: %v", err)
+		}
+		if ids := registryCopyIDs(t, f, first.Registration.RegistrationID); !reflect.DeepEqual(ids, []string{"copy-1", "copy-two"}) {
+			t.Fatalf("the replay rewrote the membership to %v", ids)
+		}
+		seat, err = w.Acquire(t.Context(), AdmissionRequest{CopyID: "copy-two", Mode: "write"})
+		requireOK(t, err)
+		requireOK(t, seat.Release(t.Context()))
+	})
+	t.Run("copy", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := filepath.Join(filepath.Dir(f.root), "twin")
+		copyRootTree(t, f.root, dest)
+		q := f.request("gate:replay-copy", RelocateCopy, dest)
+		q.SourceV = VersionRef{LineID: f.line, NodeID: f.node}
+		q.NewT = &ThreadRef{StoreNamespace: "ns", ThreadID: "th-copy"}
+		first, err := f.workspace.Relocate(t.Context(), q)
+		requireOK(t, err)
+		w := openWorkspaceExpect(t, f, dest, nil)
+		f.workspace = w
+		f.registerCopy(t, "copy-three", 3)
+		if _, err = w.Relocate(t.Context(), q); err != nil {
+			t.Fatalf("the replay of the committed copy failed: %v", err)
+		}
+		if ids := registryCopyIDs(t, f, first.Registration.RegistrationID); !reflect.DeepEqual(ids, []string{"copy-three", first.Copy.CopyID}) {
+			t.Fatalf("the replay rewrote the membership to %v", ids)
+		}
+		seat, err := w.Acquire(t.Context(), AdmissionRequest{CopyID: "copy-three", Mode: "write"})
+		requireOK(t, err)
+		requireOK(t, seat.Release(t.Context()))
+	})
+}
+
+func TestRelocateRetryHoldsThePreparedScopeAndVerifiesBeforeTheTerminalFrame(t *testing.T) {
+	t.Run("retry with narrowed rules", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := migrateTree(t, f)
+		q := f.request("gate:scope", RelocateMigrate, dest)
+		q.SoleSource = true
+		restore := cutRelocateAfter(relocateStagePrepared)
+		_, err := f.workspace.Relocate(t.Context(), q)
+		restore()
+		requireError(t, err, ErrRecoveryRequired)
+		writeFileAt(t, dest, "a.txt", "changed")
+		q.Rules.Excludes = []string{"a.txt"}
+		_, err = f.workspace.Relocate(t.Context(), q)
+		requireError(t, err, ErrOperationMismatch)
+		if countRecords(t, f.store, "rehome_commit") != 0 {
+			t.Fatal("a retry under another scope committed")
+		}
+	})
+	t.Run("retry with another never list", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := migrateTree(t, f)
+		q := f.request("gate:never", RelocateMigrate, dest)
+		q.SoleSource = true
+		restore := cutRelocateAfter(relocateStagePrepared)
+		_, err := f.workspace.Relocate(t.Context(), q)
+		restore()
+		requireError(t, err, ErrRecoveryRequired)
+		q.Never = []string{filepath.Join(dest, "a.txt")}
+		_, err = f.workspace.Relocate(t.Context(), q)
+		requireError(t, err, ErrOperationMismatch)
+		if countRecords(t, f.store, "rehome_commit") != 0 {
+			t.Fatal("a retry under another scope committed")
+		}
+	})
+	t.Run("copy retry with narrowed rules", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := filepath.Join(filepath.Dir(f.root), "twin")
+		copyRootTree(t, f.root, dest)
+		writeFileAt(t, dest, "extra.txt", "extra")
+		q := f.request("gate:scope-copy", RelocateCopy, dest)
+		q.SourceV = VersionRef{LineID: f.line, NodeID: f.node}
+		q.NewT = &ThreadRef{StoreNamespace: "ns", ThreadID: "th-copy"}
+		restore := cutRelocateAfter(relocateStagePrepared)
+		_, err := f.workspace.Relocate(t.Context(), q)
+		restore()
+		requireError(t, err, ErrRecoveryRequired)
+		q.Rules.Excludes = []string{"extra.txt"}
+		_, err = f.workspace.Relocate(t.Context(), q)
+		requireError(t, err, ErrOperationMismatch)
+		if countRecords(t, f.store, "rehome_commit") != 0 {
+			t.Fatal("a copy retry under another scope committed")
+		}
+	})
+	t.Run("change after the recheck", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := migrateTree(t, f)
+		q := f.request("gate:late", RelocateMigrate, dest)
+		q.SoleSource = true
+		hook(t, func(stage string) error {
+			if stage == relocateStageRechecked {
+				writeFileAt(t, dest, "a.txt", "late-change")
+			}
+			return nil
+		})
+		_, err := f.workspace.Relocate(t.Context(), q)
+		requireError(t, err, ErrWriteConflict)
+		if countRecords(t, f.store, "rehome_commit") != 0 {
+			t.Fatal("the terminal frame landed over contents changed after the recheck")
+		}
+	})
+	t.Run("copy destination changed after the recheck", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := filepath.Join(filepath.Dir(f.root), "twin")
+		copyRootTree(t, f.root, dest)
+		q := f.request("gate:late-copy", RelocateCopy, dest)
+		q.SourceV = VersionRef{LineID: f.line, NodeID: f.node}
+		q.NewT = &ThreadRef{StoreNamespace: "ns", ThreadID: "th-copy"}
+		hook(t, func(stage string) error {
+			if stage == relocateStageRechecked {
+				writeFileAt(t, dest, "late.txt", "late")
+			}
+			return nil
+		})
+		_, err := f.workspace.Relocate(t.Context(), q)
+		requireError(t, err, ErrWriteConflict)
+		if countRecords(t, f.store, "rehome_commit") != 0 {
+			t.Fatal("the copy's terminal frame landed over contents changed after the recheck")
+		}
+	})
+	t.Run("marker replaced after the recheck", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := migrateTree(t, f)
+		q := f.request("gate:marker", RelocateMigrate, dest)
+		q.SoleSource = true
+		hook(t, func(stage string) error {
+			if stage == relocateStageRechecked {
+				requireOK(t, os.WriteFile(filepath.Join(dest, rootMarkerName), []byte("0123456789abcdef0123456789abcdef"), 0o600))
+			}
+			return nil
+		})
+		_, err := f.workspace.Relocate(t.Context(), q)
+		requireError(t, err, ErrRootChanged)
+		if countRecords(t, f.store, "rehome_commit") != 0 {
+			t.Fatal("the terminal frame landed over a replaced marker")
+		}
+	})
+	t.Run("change after the recheck on a retry", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := migrateTree(t, f)
+		q := f.request("gate:late", RelocateMigrate, dest)
+		q.SoleSource = true
+		restore := cutRelocateAfter(relocateStagePrepared)
+		_, err := f.workspace.Relocate(t.Context(), q)
+		restore()
+		requireError(t, err, ErrRecoveryRequired)
+		hook(t, func(stage string) error {
+			if stage == relocateStageRechecked {
+				writeFileAt(t, dest, "a.txt", "late-retry")
+			}
+			return nil
+		})
+		_, err = f.workspace.Relocate(t.Context(), q)
+		requireError(t, err, ErrWriteConflict)
+		if countRecords(t, f.store, "rehome_commit") != 0 {
+			t.Fatal("the retried terminal frame landed over contents changed after the recheck")
+		}
+	})
+}
+
+// hook installs a relocation seam for the rest of the test.
+func hook(t *testing.T, fault func(stage string) error) {
+	t.Helper()
+	previous := relocateFault
+	relocateFault = fault
+	t.Cleanup(func() { relocateFault = previous })
+}
+
+func TestRelocateCopyNeedsAnUnreservedOwnedThreadKey(t *testing.T) {
+	t.Run("thread reserved by a pending branch", func(t *testing.T) {
+		f := newBranchFixture(t)
+		f.plan(t, "gate:pending")
+		requireOK(t, f.seat.Release(t.Context()))
+		dest := f.root + "-twin"
+		copyRootTree(t, f.root, dest)
+		q := RelocateRequest{Operation: "gate:fresh", Kind: RelocateCopy, Copy: f.state,
+			Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}, Destination: dest, ConfirmationID: "confirmed",
+			SourceV: f.base, NewT: &f.newThread, Rules: f.request("gate:pending").Rules}
+		_, err := f.workspace.Relocate(t.Context(), q)
+		requireError(t, err, ErrBusy)
+		var reserved bool
+		requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+			reserved = idx.ext.resPins[reservationThread+"/"+threadKey(f.newThread)]["gate:pending"]
+			return nil
+		}))
+		if !reserved {
+			t.Fatal("the refusal released the branch's reservation")
+		}
+		if countRecords(t, f.store, "rehome_prepared") != 0 {
+			t.Fatal("a copy onto a reserved thread left a preparation")
+		}
+	})
+	t.Run("thread reserved by a pending relocation", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dir := filepath.Dir(f.root)
+		first := filepath.Join(dir, "twin")
+		copyRootTree(t, f.root, first)
+		q := f.request("gate:pending-copy", RelocateCopy, first)
+		q.SourceV = VersionRef{LineID: f.line, NodeID: f.node}
+		q.NewT = &ThreadRef{StoreNamespace: "ns", ThreadID: "th-copy"}
+		restore := cutRelocateAfter(relocateStagePrepared)
+		_, err := f.workspace.Relocate(t.Context(), q)
+		restore()
+		requireError(t, err, ErrRecoveryRequired)
+		second := filepath.Join(dir, "second")
+		copyRootTree(t, f.root, second)
+		q2 := f.request("gate:second-copy", RelocateCopy, second)
+		q2.SourceV = q.SourceV
+		q2.NewT = q.NewT
+		_, err = f.workspace.Relocate(t.Context(), q2)
+		requireError(t, err, ErrBusy)
+		if countRecords(t, f.store, "rehome_prepared") != 1 {
+			t.Fatal("a second copy onto a thread a pending relocation reserved left a preparation")
+		}
+	})
+	t.Run("derived thread in another namespace", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		w, err := OpenWorkspace(t.Context(), WorkspaceConfig{RepositoryPath: f.repo, RootRegistryPath: f.registryPath,
+			WorkspacePath: f.root, Project: operationProject, StoreNamespace: "other", ThreadID: "th-1"})
+		requireOK(t, err)
+		defer w.Close()
+		dest := filepath.Join(filepath.Dir(f.root), "twin")
+		copyRootTree(t, f.root, dest)
+		q := f.request("gate:derived", RelocateCopy, dest)
+		q.SourceV = VersionRef{LineID: f.line, NodeID: f.node}
+		_, err = w.Relocate(t.Context(), q)
+		requireError(t, err, ErrInvalid)
+		if countRecords(t, f.store, "rehome_commit") != 0 || countRecords(t, f.store, "rehome_prepared") != 0 {
+			t.Fatal("a workspace of another namespace committed a derived thread")
+		}
+	})
+	t.Run("explicit owned thread under a foreign acting thread", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		w, err := OpenWorkspace(t.Context(), WorkspaceConfig{RepositoryPath: f.repo, RootRegistryPath: f.registryPath,
+			WorkspacePath: f.root, Project: operationProject, StoreNamespace: "other", ThreadID: "th-1"})
+		requireOK(t, err)
+		defer w.Close()
+		dest := filepath.Join(filepath.Dir(f.root), "twin")
+		copyRootTree(t, f.root, dest)
+		q := f.request("gate:foreign", RelocateCopy, dest)
+		q.SourceV = VersionRef{LineID: f.line, NodeID: f.node}
+		q.NewT = &ThreadRef{StoreNamespace: "other", ThreadID: "th-copy"}
+		_, err = w.Relocate(t.Context(), q)
+		requireError(t, err, ErrInvalid)
+		if countRecords(t, f.store, "rehome_prepared") != 0 {
+			t.Fatal("a foreign acting thread left a preparation")
+		}
+	})
+}
+
+func TestRelocateCopyReconcilesAfterATerminalCut(t *testing.T) {
+	t.Run("plain retry", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := filepath.Join(filepath.Dir(f.root), "twin")
+		copyRootTree(t, f.root, dest)
+		q := f.request("gate:cut-copy", RelocateCopy, dest)
+		q.SourceV = VersionRef{LineID: f.line, NodeID: f.node}
+		restore := cutRelocateAfter(relocateStageCommit)
+		_, err := f.workspace.Relocate(t.Context(), q)
+		restore()
+		requireError(t, err, ErrRecoveryRequired)
+		id := relocateCopyID(q)
+		if _, ok := f.registry.LookupRoot(dest); ok {
+			t.Fatal("the cut published the registry")
+		}
+		if state := ledgerCopy(t, f, id); state.Visibility != copyVisibilityOnline {
+			t.Fatalf("the terminal frame did not land: %+v", state)
+		}
+		result, err := f.workspace.Relocate(t.Context(), q)
+		requireOK(t, err)
+		if result.Copy.CopyID != id || countRecords(t, f.store, "rehome_commit") != 1 {
+			t.Fatalf("the retry wrote another frame: %+v", result)
+		}
+		w := openWorkspaceExpect(t, f, dest, nil)
+		seat, err := w.Acquire(t.Context(), AdmissionRequest{CopyID: id, Thread: *relocateThread(q), Mode: "write"})
+		requireOK(t, err)
+		requireOK(t, seat.Release(t.Context()))
+	})
+	t.Run("retry after the destination was opened as an unknown root", func(t *testing.T) {
+		f := newRelocateFixture(t)
+		dest := filepath.Join(filepath.Dir(f.root), "twin")
+		copyRootTree(t, f.root, dest)
+		q := f.request("gate:cut-copy", RelocateCopy, dest)
+		q.SourceV = VersionRef{LineID: f.line, NodeID: f.node}
+		restore := cutRelocateAfter(relocateStageCommit)
+		_, err := f.workspace.Relocate(t.Context(), q)
+		restore()
+		requireError(t, err, ErrRecoveryRequired)
+		alias := openWorkspaceExpect(t, f, dest, nil)
+		if alias.Registration().RegistrationID == "" {
+			t.Fatal("the destination did not open as an unknown root")
+		}
+		if _, err = f.workspace.Relocate(t.Context(), q); err != nil {
+			t.Fatalf("the retry over an alias failed: %v", err)
+		}
+		w := openWorkspaceExpect(t, f, dest, nil)
+		if reg, _ := f.registry.LookupRoot(dest); reg.RegistrationID == alias.Registration().RegistrationID {
+			t.Fatal("the retry left the alias in the registry")
+		}
+		seat, err := w.Acquire(t.Context(), AdmissionRequest{CopyID: relocateCopyID(q), Thread: *relocateThread(q), Mode: "write"})
+		requireOK(t, err)
+		requireOK(t, seat.Release(t.Context()))
+	})
+}
+
+func TestRelocatePreparationPinsTheSelectedParent(t *testing.T) {
+	f := newRelocateFixture(t)
+	p := commitNode(t, f.store, "gate:b", NodeRequest{NewLine: "chosen", Parent: f.node, Changes: []Change{blobChange("history.txt", "older", 0o644)}})
+	commitNode(t, f.store, "gate:h", NodeRequest{Line: p.Line, Parent: p.ID, Changes: []Change{blobChange("history.txt", "newer", 0o644)}})
+	dest := filepath.Join(filepath.Dir(f.root), "twin")
+	copyRootTree(t, f.root, dest)
+	q := f.request("gate:other-source", RelocateCopy, dest)
+	q.SourceV = VersionRef{LineID: p.Line, NodeID: p.ID}
+	q.NewT = &ThreadRef{StoreNamespace: "ns", ThreadID: "th-copy"}
+	restore := cutRelocateAfter(relocateStagePrepared)
+	_, err := f.workspace.Relocate(t.Context(), q)
+	restore()
+	requireError(t, err, ErrRecoveryRequired)
+	_, err = f.store.Delete(t.Context(), "gate:delete", DeleteRequest{Nodes: []NodeID{p.ID}})
+	requireError(t, err, ErrProtected)
+	result, err := f.workspace.Relocate(t.Context(), q)
+	requireOK(t, err)
+	if result.Version.NodeID == 0 || result.Version.LineID == p.Line {
+		t.Fatalf("the retry lost the selected parent: %+v", result.Version)
+	}
+	var parent NodeID
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		node := idx.nodes[result.Version.NodeID]
+		if node == nil {
+			return errors.New("the copy's node is not in the projection")
+		}
+		parent = node.Parent
+		return nil
+	}))
+	if parent != p.ID {
+		t.Fatalf("the copy's node has parent %v, not the selected %v", parent, p.ID)
+	}
+	for _, holder := range holdersOf(t, f) {
+		if holder.Kind == "rehome_prepared" {
+			t.Fatal("the publication left the preparation's pin in place")
+		}
+	}
+}
