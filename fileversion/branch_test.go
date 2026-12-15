@@ -510,7 +510,7 @@ func TestBranchHandoffRequiresAFinishedSourceAndReleasesTheSeat(t *testing.T) {
 // is refused.
 func TestBranchHandoffAcceptsTheFinishedSourceOfACancelledRun(t *testing.T) {
 	f := newBranchFixture(t)
-	conflict, observed := f.openHeadConflict(t)
+	conflict, observed := f.openHeadConflictClass(t, "cancelled")
 	f.recordConflictDecision(t, "newDirectory", f.base, observed.ID, f.owner, "digest")
 	destination, err := branchDestination(filepath.Join(f.root, "..", branchesDirName), "r16")
 	requireOK(t, err)
@@ -532,25 +532,23 @@ func TestBranchHandoffAcceptsTheFinishedSourceOfACancelledRun(t *testing.T) {
 		NewLineName: "r16-line", Obligation: &obligation, ConflictRef: &conflict,
 	}, &DirIntentOut{AtUTCns: 51, NewCopyCodes: []uint64{2}, IntentID: "op:r16", CopyCode: 2, Line: f.line})
 	// Without the record the files of the source are not finished.
-	confirmed := f.settledRedirect(t, "op:r16", "S", refPtr(holderRef(t, f.store, "op:switch-exit", "run_exit")), nil)
-	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{
-		Intent: "op:r16", Owner: f.owner, SessionTerminalRef: &confirmed,
-	})
+	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: "op:r16", Owner: f.owner})
 	requireError(t, err, ErrSavePending)
 	appendRecord(t, f.store, "op:r16-finished", &SourceFinishedAsk{
 		Project: operationProject, Obligation: f.obligation, Copy: f.state, Owner: f.owner,
 		SourceV: f.base, DecisionRef: holderRef(t, f.store, "op:switch-decision", "conflict_decision"),
 	}, &SourceFinishedOut{AtUTCns: 60})
-	// Without the confirmation of the cancelled session the handoff waits.
-	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: "op:r16", Owner: f.owner})
-	requireError(t, err, ErrSavePending)
-	f.requireStage(t, "op:r16", "intent")
-	// A record that is not a session confirmation proves nothing.
+	// Without the settled redirect of the cancelled session in the log the
+	// handoff waits, whichever record the caller names.
 	fake := holderRef(t, f.store, "op:r16", "dir_intent")
 	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{
 		Intent: "op:r16", Owner: f.owner, SessionTerminalRef: &fake,
 	})
 	requireError(t, err, ErrInvalid)
+	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: "op:r16", Owner: f.owner})
+	requireError(t, err, ErrSavePending)
+	f.requireStage(t, "op:r16", "intent")
+	confirmed := f.settledRedirect(t, "op:r16", "S", refPtr(holderRef(t, f.store, "op:switch-exit", "run_exit")), nil)
 	// A redirect that did not settle and one without a terminal proof
 	// are no confirmation either.
 	waiting := f.settledRedirect(t, "op:r16-wait", "W", refPtr(holderRef(t, f.store, "op:switch-exit", "run_exit")), nil)

@@ -201,7 +201,16 @@ func (w *Workspace) checkSwitchSavedSource(ctx context.Context, req SwitchApplyR
 		// the decision the conflict holds now, before anything is staged or
 		// written: the approval of a superseded decision authorizes no effect.
 		if request.ConflictRef != nil {
-			return checkDecisionCurrent(idx, *request.ConflictRef, req.Consent.DecisionID)
+			decision, err := checkDecisionCurrent(idx, *request.ConflictRef, req.Consent.DecisionID)
+			if err != nil {
+				return err
+			}
+			// A new-directory decision moves the copy to another directory
+			// through the branch lane; it applies no switch in place.
+			if decision.Choice == "newDirectory" {
+				return fmt.Errorf("fileversion: the decision %q chose a new directory, which no application of a switch answers: %w",
+					decision.DecisionID, ErrInvalid)
+			}
 		}
 		return nil
 	})

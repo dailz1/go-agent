@@ -1087,9 +1087,19 @@ func (idx *index) decisionFinishOf(prepared *RestorePreparedAsk, duty Obligation
 		return nil, "", "", fmt.Errorf("fileversion: the conflict %q holds the decision %q, the consent names %q: %w",
 			conflict.ConflictID, state.Decision, decisionID, ErrApprovalStale)
 	}
-	_, seq, ok := findConflictDecision(idx, conflict.ConflictID, decisionID)
+	decision, seq, ok := findConflictDecision(idx, conflict.ConflictID, decisionID)
 	if !ok {
 		return nil, "", "", fmt.Errorf("fileversion: the decision %q of the conflict is not in the log: %w", decisionID, ErrNotFound)
+	}
+	// A new-directory decision completes with its directory, never with a
+	// switch commit: the source stays where it is.
+	if decision.Choice == "newDirectory" {
+		return nil, "", "", fmt.Errorf("fileversion: the decision %q chose a new directory, which no switch commit finishes: %w",
+			decisionID, ErrInvalid)
+	}
+	// A cancelled run lands only once its session settled.
+	if err := checkDutySessionSettled(idx, duty, nil); err != nil {
+		return nil, "", "", err
 	}
 	decisionOp := ""
 	for key, stored := range idx.receipts {

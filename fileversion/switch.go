@@ -115,6 +115,11 @@ type SwitchRequest struct {
 	// ConflictRef names the conflict the switch acts on, when it answers
 	// one.
 	ConflictRef *RecordRef
+
+	// Branch reports that the switch is the source save of a directory
+	// branch: the only lane a new-directory decision answers. It is not
+	// recorded; the intent of the branch is.
+	Branch bool
 }
 
 // SwitchPlan is the plan a switch was prepared from.
@@ -657,6 +662,12 @@ func checkSwitchConflict(idx *index, duty *obligationState, req SwitchRequest) e
 		return fmt.Errorf("fileversion: the duty %q has not exited before executing conflict %q: %w",
 			req.Obligation, conflict.ConflictID, ErrPendingWork)
 	}
+	// A cancelled run is executed only once its session settled: the
+	// settled redirect of the duty has to be in the log, whichever entry
+	// plans the switch.
+	if err := checkDutySessionSettled(idx, req.Obligation, nil); err != nil {
+		return err
+	}
 	decision, seq, ok := findConflictDecision(idx, conflict.ConflictID, state.Decision)
 	if !ok {
 		return fmt.Errorf("fileversion: the decision %q of the conflict is not in the log: %w",
@@ -686,7 +697,7 @@ func checkSwitchConflict(idx *index, duty *obligationState, req SwitchRequest) e
 		// A new directory answers a branch: a whole selection on a new
 		// line with a destination and the thread of the new copy. A
 		// switch without them answers nothing of that decision.
-		if req.Selection.Route != switchRouteNewLine || req.Selection.Destination == "" || req.Selection.NewT == nil {
+		if !req.Branch || req.Selection.Route != switchRouteNewLine || req.Selection.Destination == "" || req.Selection.NewT == nil {
 			return fmt.Errorf("fileversion: the decision %q chose a new directory, which answers a branch and not a %q switch: %w",
 				state.Decision, req.Selection.Route, ErrInvalid)
 		}
@@ -1402,6 +1413,10 @@ func (w *Workspace) lookupSwitchPlan(ctx context.Context, req SwitchRequest, sco
 		if !bytes.Equal(stored.ask, wantAsk) {
 			return fmt.Errorf("fileversion: the switch operation %q was already planned for another request: %w",
 				op, ErrOperationMismatch)
+		}
+		// A cancelled request answers no retry: the operation is over.
+		if stage, live := idx.ext.switches[string(op)]; live && stage.Stage == "cancelled" {
+			return fmt.Errorf("fileversion: the request of %q was cancelled: %w", op, ErrBranchCancelled)
 		}
 		var ask SwitchRequestAsk
 		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {

@@ -452,6 +452,7 @@ func (s *Seat) PlanBranch(ctx context.Context, req BranchRequest) (BranchIntent,
 		Program:     req.Program,
 		SaveOp:      req.SaveOp,
 		ConflictRef: req.ConflictRef,
+		Branch:      true,
 	})
 	if err != nil {
 		return BranchIntent{}, fmt.Errorf("fileversion: plan the branch %q: %w", req.Operation, err)
@@ -817,7 +818,7 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 		// decision the conflict holds now: a superseded decision registers
 		// nothing.
 		if plan.ConflictRef != nil {
-			if err := checkDecisionCurrent(idx, *plan.ConflictRef, consent.DecisionID); err != nil {
+			if _, err := checkDecisionCurrent(idx, *plan.ConflictRef, consent.DecisionID); err != nil {
 				return err
 			}
 		}
@@ -1100,7 +1101,7 @@ func checkBranchSourceFinished(idx *index, ask *DirIntentAsk, req BranchHandoff)
 		if !duty.SourceDone && !duty.Finished {
 			return fmt.Errorf("fileversion: the source of the duty %q is not finished: %w", *ask.Obligation, ErrSavePending)
 		}
-		return checkBranchSessionConfirmation(idx, ask, req)
+		return checkDutySessionSettled(idx, *ask.Obligation, req.SessionTerminalRef)
 	}
 	if !duty.Finished {
 		return fmt.Errorf("fileversion: the end save of the duty %q is not complete: %w", *ask.Obligation, ErrSavePending)
@@ -1443,7 +1444,7 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 		// no destination work: the materialization stops before it creates
 		// anything.
 		if ask.ConflictRef != nil {
-			if err := checkDecisionCurrent(idx, *ask.ConflictRef, ask.Consent.DecisionID); err != nil {
+			if _, err := checkDecisionCurrent(idx, *ask.ConflictRef, ask.Consent.DecisionID); err != nil {
 				return err
 			}
 		}
@@ -2703,6 +2704,31 @@ func (w *Workspace) seatLive(seat *Seat) bool {
 	return ok && same && seat.token != nil && held.serial == seat.token.serial
 }
 
+// cancelBareRequest withdraws the switch request of an operation that
+// registered no intent. The request holds anchors and no reservation, so
+// the cancellation names it as its owner and releases what it holds.
+func (w *Workspace) cancelBareRequest(idx *index, req BranchCancel, request recordInfo) (RecordRef, error) {
+	cancelOp := OperationID(string(req.Intent) + ":cancel")
+	stage := idx.ext.switches[string(req.Intent)]
+	if stage == nil {
+		return RecordRef{}, fmt.Errorf("fileversion: the branch %q is not registered: %w", req.Intent, ErrNotFound)
+	}
+	ask := &OperationCancelAsk{
+		Project:        w.project,
+		OwnerRef:       RecordRef{Seq: request.Seq, Op: string(req.Intent), Step: "switch_request"},
+		DecisionID:     req.DecisionID,
+		Owner:          req.Owner,
+		ExpectedStage:  stage.Stage,
+		Reason:         req.Reason,
+		DispositionRef: req.DispositionRef,
+	}
+	out := &OperationCancelOut{AtUTCns: timeNow().UnixNano()}
+	if _, err := w.appendSwitchRecord(cancelOp, ask, out, nil); err != nil {
+		return RecordRef{}, err
+	}
+	return foldedRef(idx, string(cancelOp), "operation_cancel"), nil
+}
+
 // cancelBranchSuccessor cancels a branch under every lock of the second
 // phase after proving that no component was created.
 func (w *Workspace) cancelBranchSuccessor(ctx context.Context, req BranchCancel) (RecordRef, error) {
@@ -2755,22 +2781,27 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 			return fmt.Errorf("fileversion: the branch %q has no request: %w", req.Intent, ErrNotFound)
 		}
 		if req.Seat != nil {
-			stored, ok := idx.receipts[receiptKey{string(req.Intent), "dir_intent"}]
+			stored, ok := idx.receipts[receiptKey{string(req.Intent), "switch_request"}]
 			if !ok {
-				return fmt.Errorf("fileversion: the branch %q has no intent: %w", req.Intent, ErrNotFound)
+				return fmt.Errorf("fileversion: the branch %q has no request: %w", req.Intent, ErrNotFound)
 			}
-			var ask DirIntentAsk
+			var ask SwitchRequestAsk
 			if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
 				return err
 			}
-			if req.Seat.copyID != ask.Copy.CopyID {
-				return fmt.Errorf("fileversion: the seat holds the copy %q, the intent reads %q: %w",
-					req.Seat.copyID, ask.Copy.CopyID, ErrInvalid)
+			if req.Seat.copyID != ask.Base.Copy.CopyID {
+				return fmt.Errorf("fileversion: the seat holds the copy %q, the request reads %q: %w",
+					req.Seat.copyID, ask.Base.Copy.CopyID, ErrInvalid)
 			}
 		}
 		state := idx.ext.dirs[string(req.Intent)]
 		if state == nil {
-			return fmt.Errorf("fileversion: the branch %q is not registered: %w", req.Intent, ErrNotFound)
+			// A request whose intent was never registered, because its
+			// approval was refused, is cancelled as a request alone: its
+			// lane is withdrawn and nothing else exists.
+			var err error
+			ref, err = w.cancelBareRequest(idx, req, intentInfo)
+			return err
 		}
 		if state.Stage != "intent" && state.Stage != "handoff" {
 			if !successor {

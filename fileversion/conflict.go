@@ -30,8 +30,10 @@ package fileversion
 // no queue and admits no prompt.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -420,20 +422,24 @@ type decisionClosure struct {
 // checkDecisionCurrent refuses an approval or an intent whose decision is
 // not the one the conflict holds now: a superseded decision authorizes no
 // effect, and a closed conflict authorizes nothing either.
-func checkDecisionCurrent(idx *index, conflictRef RecordRef, decisionID string) error {
+func checkDecisionCurrent(idx *index, conflictRef RecordRef, decisionID string) (ConflictDecisionAsk, error) {
 	conflict, _, err := recordedConflict(idx, conflictRef, "")
 	if err != nil {
-		return err
+		return ConflictDecisionAsk{}, err
 	}
 	state, open := idx.ext.conflicts[conflict.ConflictID]
 	if !open {
-		return fmt.Errorf("fileversion: the conflict %q holds no decision any more: %w", conflict.ConflictID, ErrApprovalStale)
+		return ConflictDecisionAsk{}, fmt.Errorf("fileversion: the conflict %q holds no decision any more: %w", conflict.ConflictID, ErrApprovalStale)
 	}
 	if decisionID == "" || state.Decision != decisionID {
-		return fmt.Errorf("fileversion: the conflict %q holds the decision %q, the approval names %q: %w",
+		return ConflictDecisionAsk{}, fmt.Errorf("fileversion: the conflict %q holds the decision %q, the approval names %q: %w",
 			conflict.ConflictID, state.Decision, decisionID, ErrApprovalStale)
 	}
-	return nil
+	decision, _, ok := findConflictDecision(idx, conflict.ConflictID, decisionID)
+	if !ok {
+		return ConflictDecisionAsk{}, fmt.Errorf("fileversion: the decision %q of the conflict is not in the log: %w", decisionID, ErrNotFound)
+	}
+	return decision, nil
 }
 
 // checkDecisionClosure checks the decision a terminal frame claims to
@@ -959,11 +965,12 @@ func checkConflictHandoff(idx *index, req ConflictHandoff) (conflictHandoffPlan,
 }
 
 // checkHandoffEvidence checks the records the handoff names against the
-// log. The exit of the run is required and is this duty's exit, at the
-// copy the handoff names. A cancelled or interrupted run needs the
-// confirmation of its session: the settled redirect of the duty, whose
-// terminal proof is that exit. Any other record named in its place proves
-// nothing.
+// log. The exit of the run is required and is the latest exit of its duty,
+// at the copy the handoff names; a duty whose exits contradict one another
+// is refused. A cancelled or interrupted run needs the settlement of its
+// session: the settled redirect of the duty, whose terminal proof is that
+// exit, and a confirmation the handoff names has to be that record. Any
+// other record named in its place proves nothing.
 func checkHandoffEvidence(idx *index, req ConflictHandoff) error {
 	kinds := map[string]string{"stop": "stopped", "opening": "boundary_open", "end save": "obligation_finish"}
 	for name, ref := range map[string]*RecordRef{
@@ -991,53 +998,132 @@ func checkHandoffEvidence(idx *index, req ConflictHandoff) error {
 	if info.Kind != "run_exit" {
 		return fmt.Errorf("fileversion: the exit reference of the handoff is a %s record, not run_exit: %w", info.Kind, ErrInvalid)
 	}
-	var exit RunExitAsk
-	if err := idx.receiptInto(info.Op, info.Step, &exit, nil); err != nil {
-		return err
-	}
-	if exit.Obligation != req.Obligation {
-		return fmt.Errorf("fileversion: the exit belongs to the duty %q, the handoff names %q: %w",
-			exit.Obligation, req.Obligation, ErrInvalid)
-	}
-	if exit.ExitClass == "" || exit.LastC != req.Copy {
-		return fmt.Errorf("fileversion: the exit of the duty %q records the class %q at the copy %q generation %d, "+
-			"the handoff names %q generation %d: %w", req.Obligation, exit.ExitClass,
-			exit.LastC.CopyID, exit.LastC.Generation, req.Copy.CopyID, req.Copy.Generation, ErrInvalid)
-	}
-	if req.SessionTerminalRef == nil {
-		if exitClassCancelled(exit.ExitClass) {
-			return fmt.Errorf("fileversion: the cancelled run of the duty %q has no confirmation of its session terminal state: %w",
-				req.Obligation, ErrSavePending)
-		}
-		return nil
-	}
-	obligation := req.Obligation
-	if err := checkBranchSessionConfirmation(idx, &DirIntentAsk{Obligation: &obligation, Copy: req.Copy},
-		BranchHandoff{SessionTerminalRef: req.SessionTerminalRef}); err != nil {
-		return err
-	}
-	confirmedInfo, err := idx.resolveRef(*req.SessionTerminalRef)
+	latest, _, err := checkDutyExits(idx, req.Obligation)
 	if err != nil {
-		return fmt.Errorf("fileversion: the session confirmation of the handoff does not resolve: %w", err)
-	}
-	var confirmed RedirectConfirmedAsk
-	if err := idx.receiptInto(confirmedInfo.Op, confirmedInfo.Step, &confirmed, nil); err != nil {
 		return err
 	}
-	// The run of the duty was established, so the settled redirect proves
-	// its terminal state with that very exit; a proof that no run started
-	// contradicts the recorded run.
-	if confirmed.TerminalRef == nil || *confirmed.TerminalRef != *req.ExitRef {
-		return fmt.Errorf("fileversion: the session confirmation of the duty %q proves another terminal state than the exit %v: %w",
-			req.Obligation, *req.ExitRef, ErrSavePending)
+	if latest.ref != *req.ExitRef {
+		return fmt.Errorf("fileversion: the latest exit of the duty %q is %v, the handoff names %v: %w",
+			req.Obligation, latest.ref, *req.ExitRef, ErrApprovalStale)
 	}
-	return nil
+	if latest.ask.ExitClass == "" || latest.ask.LastC != req.Copy {
+		return fmt.Errorf("fileversion: the exit of the duty %q records the class %q at the copy %q generation %d, "+
+			"the handoff names %q generation %d: %w", req.Obligation, latest.ask.ExitClass,
+			latest.ask.LastC.CopyID, latest.ask.LastC.Generation, req.Copy.CopyID, req.Copy.Generation, ErrInvalid)
+	}
+	return checkDutySessionSettled(idx, req.Obligation, req.SessionTerminalRef)
 }
 
 // exitClassCancelled says whether an exit class is the one of a run that
 // was cancelled or interrupted before it completed.
 func exitClassCancelled(class string) bool {
 	return strings.HasPrefix(class, "cancel") || class == "interrupted"
+}
+
+// dutyExit is one recorded exit of a duty.
+type dutyExit struct {
+	ref RecordRef
+	ask RunExitAsk
+}
+
+// dutyExitsOf returns the run_exit records of a duty in log order.
+func dutyExitsOf(idx *index, duty ObligationID) []dutyExit {
+	var exits []dutyExit
+	for key, stored := range idx.receipts {
+		if stored.kind != "run_exit" {
+			continue
+		}
+		var ask RunExitAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil || ask.Obligation != duty {
+			continue
+		}
+		exits = append(exits, dutyExit{
+			ref: RecordRef{Seq: stored.seq, Op: key.op, Step: key.step}, ask: ask,
+		})
+	}
+	slices.SortFunc(exits, func(a, b dutyExit) int { return cmp.Compare(a.ref.Seq, b.ref.Seq) })
+	return exits
+}
+
+// checkDutyExits returns the latest exit of a duty and whether its run was
+// cancelled or interrupted.
+//
+// The cancellation is a fact of the recorded run, not of the exit a caller
+// picks: the exits of one duty either all record a cancellation or none
+// does, and two exits of different kinds contradict each other.
+func checkDutyExits(idx *index, duty ObligationID) (dutyExit, bool, error) {
+	exits := dutyExitsOf(idx, duty)
+	if len(exits) == 0 {
+		return dutyExit{}, false, fmt.Errorf("fileversion: the duty %q records no exit of its run: %w", duty, ErrSavePending)
+	}
+	cancelled := exitClassCancelled(exits[0].ask.ExitClass)
+	for _, exit := range exits[1:] {
+		if exitClassCancelled(exit.ask.ExitClass) != cancelled {
+			return dutyExit{}, false, fmt.Errorf("fileversion: the duty %q records the exit %v of class %q and the exit %v of class %q: %w",
+				duty, exits[0].ref, exits[0].ask.ExitClass, exit.ref, exit.ask.ExitClass, ErrInvalid)
+		}
+	}
+	return exits[len(exits)-1], cancelled, nil
+}
+
+// settledRedirectOf returns the settled redirect confirmation of a duty:
+// the redirect_confirmed record of the duty in a settled stage whose
+// terminal proof is the exit of its run.
+func settledRedirectOf(idx *index, duty ObligationID, exit RecordRef) (RecordRef, error) {
+	for key, stored := range idx.receipts {
+		if stored.kind != "redirect_confirmed" {
+			continue
+		}
+		var confirmed RedirectConfirmedAsk
+		if err := decodeCanonicalShape(stored.ask, &confirmed); err != nil || confirmed.Obligation != duty {
+			continue
+		}
+		if confirmed.Stage != "S" && confirmed.Stage != "D" {
+			continue
+		}
+		if confirmed.TerminalRef == nil || *confirmed.TerminalRef != exit {
+			continue
+		}
+		return RecordRef{Seq: stored.seq, Op: key.op, Step: key.step}, nil
+	}
+	return RecordRef{}, fmt.Errorf("fileversion: the cancelled run of the duty %q has no settled session: its redirect is not confirmed against the exit %v: %w",
+		duty, exit, ErrSavePending)
+}
+
+// checkDutySessionSettled requires the settlement of a cancelled run from
+// the log alone: the settled redirect of the duty whose terminal proof is
+// its latest exit has to be recorded, whichever entry executes the
+// decision. A confirmation the caller names has to be that record and is
+// verified against the duty. A run that completed needs none of this.
+func checkDutySessionSettled(idx *index, duty ObligationID, confirmation *RecordRef) error {
+	latest, cancelled, err := checkDutyExits(idx, duty)
+	if err != nil {
+		return err
+	}
+	if confirmation == nil {
+		if !cancelled {
+			return nil
+		}
+		_, err := settledRedirectOf(idx, duty, latest.ref)
+		return err
+	}
+	obligation := duty
+	if err := checkBranchSessionConfirmation(idx, &DirIntentAsk{Obligation: &obligation}, BranchHandoff{SessionTerminalRef: confirmation}); err != nil {
+		return err
+	}
+	info, err := idx.resolveRef(*confirmation)
+	if err != nil {
+		return fmt.Errorf("fileversion: the session confirmation does not resolve: %w", err)
+	}
+	var confirmed RedirectConfirmedAsk
+	if err := idx.receiptInto(info.Op, info.Step, &confirmed, nil); err != nil {
+		return err
+	}
+	if confirmed.TerminalRef == nil || *confirmed.TerminalRef != latest.ref {
+		return fmt.Errorf("fileversion: the session confirmation %v proves another terminal state than the exit %v of the duty %q: %w",
+			*confirmation, latest.ref, duty, ErrSavePending)
+	}
+	return nil
 }
 
 // checkConflictWriters refuses a handoff while a writer of the copy still

@@ -329,8 +329,7 @@ func TestOpeningConflictThreeDecisionsCancelledAndQueued(t *testing.T) {
 	t.Run("cancelledFinalizationIsNotBypassed", func(t *testing.T) {
 		f := newConflictFixture(t, true)
 		f.resolve(t, "op:decide", "op:lane", "decision-dir", "newDirectory", "", "")
-		req := f.handoff(t, "op:lane", "decision-dir", "newDirectory")
-		req.SessionTerminalRef = nil
+		req := f.bareHandoff("op:lane", "decision-dir", "newDirectory")
 		_, err := f.workspace.HandoffStartConflict(t.Context(), req)
 		requireError(t, err, ErrSavePending)
 		f.requireNoChild(t, "op:lane")
@@ -393,6 +392,7 @@ func TestQueuedPromptNotReroutedToNewDirectory(t *testing.T) {
 // happens and the logical freeze stays until the directory completes.
 func TestCancelledRunDirectoryChoiceHandoff(t *testing.T) {
 	f := newConflictFixture(t, true)
+	f.settledRedirectFrozen(t, "op:settlement", "S", &f.exit, nil, false)
 	f.resolve(t, "op:decide", "op:lane", "decision-dir", "newDirectory", "", "")
 	// The branch of the decision planned alone leaves the handoff stuck:
 	// the files of the cancelled source are not finished.
@@ -574,6 +574,7 @@ func TestOperationCancelRecognisesDirectoryBranch(t *testing.T) {
 // destination answers nothing of that decision.
 func TestPlanBranchAnswersNewDirectoryDecision(t *testing.T) {
 	f := newConflictFixture(t, true)
+	f.settledRedirectFrozen(t, "op:settlement", "S", &f.exit, nil, false)
 	f.resolve(t, "op:decide", "op:branch", "decision-dir", "newDirectory", "", "")
 	// An ordinary switch names no destination: it answers nothing.
 	plain := f.switchFixture.request("op:plain")
@@ -664,6 +665,7 @@ func TestCancelAndCompleteReleaseOnlyTheirOwnHolders(t *testing.T) {
 // credential, and goes through once the attempt is retired.
 func TestBranchHandoffRefusesPendingWriter(t *testing.T) {
 	f := newConflictFixture(t, true)
+	f.settledRedirectFrozen(t, "op:settlement", "S", &f.exit, nil, false)
 	f.resolve(t, "op:decide", "op:lane", "decision-dir", "newDirectory", "", "")
 	req := f.request("op:lane")
 	req.ConflictRef = &f.conflict

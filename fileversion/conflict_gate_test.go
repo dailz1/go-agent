@@ -95,7 +95,8 @@ func TestConflictHandoffVerifiesTheExitAndTheCancellation(t *testing.T) {
 			LastC: f.state, ExitToken: "exit-other", ExitClass: "cancelled",
 		}, &RunExitOut{AtUTCns: 44})
 		other := holderRef(t, f.store, "op:conflict-exit-other", "run_exit")
-		stale := f.settledRedirectFrozen(t, "op:stale", "S", &other, nil, false)
+		stale := f.settledRedirectFrozen(t, "op:stale", "S", &f.exit, nil, false)
+		req.ExitRef = &other
 		req.SessionTerminalRef = &stale
 		_, err := f.workspace.HandoffStartConflict(t.Context(), req)
 		requireError(t, err, ErrSavePending)
@@ -273,6 +274,7 @@ func TestStaleApprovalAuthorizesNoEffect(t *testing.T) {
 		f := newConflictFixture(t, true)
 		f.resolve(t, "op:a", "op:branch", "A", "newDirectory", "", "")
 		f.resolve(t, "op:b", "op:branch", "B", "newDirectory", "A", "A")
+		f.settledRedirectFrozen(t, "op:settlement", "S", &f.exit, nil, false)
 		stale := f.request("op:branch")
 		stale.ConflictRef = &f.conflict
 		stale.Approve = f.approveAs("A")

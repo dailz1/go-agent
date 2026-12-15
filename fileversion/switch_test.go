@@ -389,6 +389,13 @@ func TestSwitchConflictMustBeAuthorizedAndTakesTheHeldRoute(t *testing.T) {
 // the observed competing head.
 func (f *switchFixture) openHeadConflict(t *testing.T) (RecordRef, NodeResult) {
 	t.Helper()
+	return f.openHeadConflictClass(t, "done")
+}
+
+// openHeadConflictClass is openHeadConflict with the class of the exit of
+// the run: a completed run exits done, a cancelled one cancelled.
+func (f *switchFixture) openHeadConflictClass(t *testing.T, class string) (RecordRef, NodeResult) {
+	t.Helper()
 	next := commitNode(t, f.store, "op:switch-competitor", NodeRequest{
 		Line: f.line, Parent: f.node, Changes: []Change{blobChange("b.txt", "winner", 0o644)},
 	})
@@ -409,7 +416,7 @@ func (f *switchFixture) openHeadConflict(t *testing.T) (RecordRef, NodeResult) {
 	}, &HeadConflictOut{AtUTCns: 42})
 	appendRecord(t, f.store, "op:switch-exit", &RunExitAsk{
 		Project: operationProject, Obligation: f.obligation, Owner: f.owner,
-		LastC: f.state, ExitToken: "exit", ExitClass: "done",
+		LastC: f.state, ExitToken: "exit", ExitClass: class,
 	}, &RunExitOut{AtUTCns: 43})
 	return holderRef(t, f.store, "op:switch-conflict", "head_conflict"), next
 }
