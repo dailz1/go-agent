@@ -2659,7 +2659,7 @@ func TestSwitchIdleIgnoresForeignFreezesAndRetiredWork(t *testing.T) {
 // cannot be built never reports success; and the preview append holds the
 // project lock.
 func TestSwitchChildIDsDutyAndPreviewAreExact(t *testing.T) {
-	for _, shape := range []string{"maxOp", "max121", "wrongDuty", "missedPreview", "previewLock"} {
+	for _, shape := range []string{"maxOp", "max121", "wrongDuty", "equalAbsence", "previewLock"} {
 		t.Run(shape, func(t *testing.T) {
 			ctx := t.Context()
 			f := newSwitchFixture(t)
@@ -2672,7 +2672,7 @@ func TestSwitchChildIDsDutyAndPreviewAreExact(t *testing.T) {
 				q.Operation = OperationID(strings.Repeat("q", 121))
 			case "wrongDuty":
 				q.SaveOp = "op:another"
-			case "missedPreview":
+			case "equalAbsence":
 				q.Selection = Selection{Action: switchActionSingleFile, Path: "absent.txt", Route: switchRouteAppendSource, TargetV: f.target}
 			case "previewLock":
 				s := f.workspace.store
@@ -2704,13 +2704,20 @@ func TestSwitchChildIDsDutyAndPreviewAreExact(t *testing.T) {
 					t.Fatalf("a save operation that differs from the duty opening was admitted: P=%v", plan.Source)
 				}
 				sixNoPersist(t, f, before)
-			case "missedPreview":
-				if planErr == nil {
-					t.Fatal("a plan whose preview could not be built reported success")
+			case "equalAbsence":
+				// A path neither the site nor the target holds is an equal
+				// absence for a single-file switch: the plan carries its
+				// checked no-write row, and a retry finds the same plan.
+				requireOK(t, planErr)
+				if len(plan.Rows) != 1 || plan.Rows[0].Path != "absent.txt" ||
+					plan.Rows[0].ExpectedF.Type != fileTypeAbsent || plan.Rows[0].DesiredF == nil ||
+					plan.Rows[0].DesiredF.Type != fileTypeAbsent {
+					t.Fatalf("the equal absence planned %+v", plan.Rows)
 				}
 				again, err := f.seat.PlanSwitch(ctx, q)
-				if err == nil || len(again.Rows) != 0 {
-					t.Fatalf("the retry of a plan without preview reported success: rows=%d err=%v", len(again.Rows), err)
+				requireOK(t, err)
+				if len(again.Rows) != 1 || again.Seal.Digest != plan.Seal.Digest {
+					t.Fatalf("the retry of the equal absence lost the plan: rows=%d seal=%q/%q", len(again.Rows), again.Seal.Digest, plan.Seal.Digest)
 				}
 			case "previewLock":
 				requireOK(t, planErr)

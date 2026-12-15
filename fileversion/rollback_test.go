@@ -182,6 +182,9 @@ func TestRollbackParentPDonorSAndOnlySelectedPath(t *testing.T) {
 		if node.Desc != (Description{By: ByAuto, Text: result.Description}) {
 			t.Fatalf("the result carries %+v, want the rollback's description", node.Desc)
 		}
+		if frame := rollbackFrame(t, f.switchFixture, "op:rb"); frame.VisibleI.DescriptionText != result.Description {
+			t.Fatalf("the published frame carries the description %q, want %q", frame.VisibleI.DescriptionText, result.Description)
+		}
 		if copy := copyOfLedger(t, f.switchFixture); copy.Generation != 2 || copy.Node != result.Node {
 			t.Fatalf("the ledger shows the copy at generation %d at %v", copy.Generation, copy.Node)
 		}
@@ -292,18 +295,6 @@ func TestRollbackParentPDonorSAndOnlySelectedPath(t *testing.T) {
 			t.Fatalf("the refused rollback changed a.txt to %q", got)
 		}
 	})
-	t.Run("nothing at the path in both trees is nothing to take back", func(t *testing.T) {
-		f := newRollbackFixture(t)
-		requireOK(t, os.Remove(filepath.Join(f.root, "a.txt")))
-		donor := donorWith(t, f.switchFixture, "nothing", []Change{{Path: "a.txt", Delete: true}})
-		_, err := f.rollback("op:rb", donor, "a.txt")
-		if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "nothing to take back") {
-			t.Fatalf("the rollback of nothing returned %v, want an invalid request that says so", err)
-		}
-		if countRecords(t, f.store, "restore_prepared") != 0 || countRecords(t, f.store, "actual_write") != 0 {
-			t.Fatal("the refused rollback prepared or wrote")
-		}
-	})
 	t.Run("a path outside the frozen scope is refused before the request", func(t *testing.T) {
 		f := newRollbackFixture(t)
 		req := f.request("op:rb", f.donor, "a.txt")
@@ -352,81 +343,71 @@ func TestRollbackEqualEntryZeroWrites(t *testing.T) {
 	}
 }
 
-// TestRollbackNoWriteOriginRetentionAndForkFromDonor covers what keeps the
-// donor alive and where the result sits: a donor that a living result
-// cites cannot be deleted, so a sweep cannot take its bytes while the
-// result lives; and the result forks the source line forward from the
-// saved source, never the donor's line.
+// TestRollbackNoWriteOriginRetentionAndForkFromDonor covers the equal entry
+// and the donor it cites: the rollback writes nothing and still makes the
+// result with the origin; the cited donor cannot be deleted and a sweep
+// keeps its bytes; and an explicit branch started from the result's origin
+// locates the donor and carries the donor's content, the sibling included.
 func TestRollbackNoWriteOriginRetentionAndForkFromDonor(t *testing.T) {
 	ctx := t.Context()
 	f := newRollbackFixture(t)
-	// The donor is a node below the head of its own line, so nothing but
-	// the origin of the result keeps it.
-	donor := donorWith(t, f.switchFixture, "cited", []Change{blobChange("a.txt", "cited-a", 0o644)})
-	later := commitNode(t, f.store, "op:donor-later", NodeRequest{
-		Line: donor.LineID, Parent: donor.NodeID, Changes: []Change{blobChange("z.txt", "later", 0o644)},
+	donor := donorWith(t, f.switchFixture, "eq2", []Change{
+		blobChange("a.txt", "three", 0o644), blobChange("b.txt", "old-donor", 0o644),
 	})
-	if head := head5(t, f.switchFixture); head == later.ID {
-		t.Fatal("fixture: the donor line is the source line")
-	}
+	commitNode(t, f.store, "op:next", NodeRequest{
+		Line: donor.LineID, Parent: donor.NodeID, Changes: []Change{blobChange("b.txt", "new", 0o644)},
+	})
 	result, err := f.rollback("op:rb", donor, "a.txt")
 	requireOK(t, err)
-	_, err = f.store.Delete(ctx, "op:delete-donor", DeleteRequest{Nodes: []NodeID{donor.NodeID}})
-	var refused *DeleteRefusedError
-	if !errors.As(err, &refused) || !errors.Is(err, ErrProtected) {
+	if len(result.Writes) != 0 || countRecords(t, f.store, "actual_write") != 0 || result.Generation != 2 {
+		t.Fatalf("the equal entry wrote %v (%d receipts) at generation %d", result.Writes, countRecords(t, f.store, "actual_write"), result.Generation)
+	}
+	node, err := f.store.Node(ctx, result.Node)
+	requireOK(t, err)
+	if node.Parent != result.Source || node.Origin.From != donor.NodeID || !slices.Equal(node.Origin.Paths, []string{"a.txt"}) {
+		t.Fatalf("the result %+v lost its parent or its origin", node)
+	}
+	if manifestOfNode(t, f.switchFixture, result.Node)["b.txt"].Hash != contentHash([]byte("hand-b")) {
+		t.Fatal("the equal rollback took the sibling from the donor")
+	}
+	if _, err := f.store.Delete(ctx, "gate:delete", DeleteRequest{Nodes: []NodeID{donor.NodeID}}); !errors.Is(err, ErrProtected) {
 		t.Fatalf("deleting the cited donor returned %v, want a protected refusal", err)
 	}
 	if _, err := f.store.Sweep(ctx); err != nil {
 		t.Fatalf("the sweep returned %v", err)
 	}
-	if got := f.siteContent(t, "a.txt"); got != "cited-a" {
-		t.Fatalf("the site holds a.txt=%q", got)
+	if got := manifestOfNode(t, f.switchFixture, donor.NodeID); len(got) == 0 || got["b.txt"].Hash != contentHash([]byte("old-donor")) {
+		t.Fatalf("the cited donor did not survive the sweep: %v", got)
 	}
-	node, err := f.store.Node(ctx, result.Node)
+	// An explicit branch from the origin locates the donor: the new line
+	// hangs on S and holds S's content, the sibling included.
+	fork := commitNode(t, f.store, "gate:branch", NodeRequest{NewLine: "from-origin", Parent: node.Origin.From})
+	if fork.Line == f.line || fork.ID == 0 {
+		t.Fatalf("the branch from the origin landed on %v", fork.Line)
+	}
+	forkNode, err := f.store.Node(ctx, fork.ID)
 	requireOK(t, err)
-	if node.Line != f.line || node.Parent != result.Source || node.Origin.From != donor.NodeID {
-		t.Fatalf("the result %+v sits on another line than the source or hangs on the donor", node)
+	if forkNode.Parent != donor.NodeID {
+		t.Fatalf("the branch from the origin hangs on %v, want the donor %v", forkNode.Parent, donor.NodeID)
 	}
-	donorLine, err := f.store.Timeline(ctx, donor.LineID)
-	requireOK(t, err)
-	for _, hop := range donorLine {
-		if hop.Node == result.Node {
-			t.Fatalf("the result %v is on the donor's line %v", result.Node, donor.LineID)
-		}
-	}
-	if donorLine[0].Node != later.ID {
-		t.Fatalf("the donor's line %v starts at %v, want %v", donor.LineID, donorLine[0].Node, later.ID)
+	forked := manifestOfNode(t, f.switchFixture, fork.ID)
+	if forked["b.txt"].Hash != contentHash([]byte("old-donor")) || forked["a.txt"].Hash != contentHash([]byte("three")) {
+		t.Fatalf("the branch from the origin holds %v, want the donor's content", forked)
 	}
 }
 
-// TestRollbackRacePinsCandidateBeforeBackupBoundary covers the two moments
-// another copy can advance the source line. Before the request the
-// rollback refuses and records nothing. After the writes the commit
-// refuses: the winner keeps the head, the copy stays where it was, the
-// write stays real, and the preparation keeps the saved source, the donor
-// and the private candidate pinned. A retry refuses the same way without a
-// second preparation, the candidate is never rebuilt from the p of today,
-// and the pinned tree still reads back as it was pinned.
-func TestRollbackRacePinsCandidateBeforeBackupBoundary(t *testing.T) {
+// TestRollbackLostRacePublishesTheBackupCandidate covers the rollback that
+// loses its line after its writes: the candidate is installed and pinned as
+// the backup branch, the separate boundary scan runs, and the terminal frame
+// publishes the reserved line, the binding and the generation; the edits
+// that landed after the race go into a child of the candidate, the receipt
+// still names the candidate, and the winner keeps the source line. A failed
+// boundary scan leaves the candidate on its reserved line, the winner
+// untouched and the copy where it was, and a retry publishes the same
+// candidate.
+func TestRollbackLostRacePublishesTheBackupCandidate(t *testing.T) {
 	ctx := t.Context()
-	t.Run("a line that moved before the request refuses and records nothing", func(t *testing.T) {
-		f := newRollbackFixture(t)
-		moved := commitNode(t, f.store, "op:other-copy", NodeRequest{
-			Line: f.line, Parent: f.base.NodeID, Changes: []Change{blobChange("c.txt", "winner", 0o644)},
-		})
-		_, err := f.rollback("op:rb", f.donor, "a.txt")
-		if !errors.Is(err, ErrLineAdvanced) {
-			t.Fatalf("the rollback under a moved head returned %v, want ErrLineAdvanced", err)
-		}
-		requireNoRollbackRequest(t, f.switchFixture, "op:rb")
-		if head := head5(t, f.switchFixture); head != moved.ID {
-			t.Fatalf("the refused rollback moved the head to %v", head)
-		}
-		if got := f.siteContent(t, "a.txt"); got != "three" {
-			t.Fatalf("the refused rollback changed a.txt to %q", got)
-		}
-	})
-	t.Run("a line that moved after the writes refuses the commit and keeps the candidate", func(t *testing.T) {
+	t.Run("the loser is published on the reserved line and the later edits go into a child", func(t *testing.T) {
 		f := newRollbackFixture(t)
 		var winner NodeID
 		seam := rollbackBeforeCommit
@@ -437,64 +418,165 @@ func TestRollbackRacePinsCandidateBeforeBackupBoundary(t *testing.T) {
 			winner = commitNode(t, f.store, "op:other-copy", NodeRequest{
 				Line: f.line, Parent: head, Changes: []Change{blobChange("c.txt", "winner", 0o644)},
 			}).ID
+			writeFile(t, f.root, "b.txt", "newer")
 		}
-		_, err := f.rollback("op:rb", f.donor, "a.txt")
-		if !errors.Is(err, ErrLineAdvanced) || !strings.Contains(err.Error(), "lost the line") {
-			t.Fatalf("the rollback that lost the line returned %v, want ErrLineAdvanced", err)
+		result, err := f.rollback("op:rb", f.donor, "a.txt")
+		requireOK(t, err)
+		if !result.Forked {
+			t.Fatal("the rollback that lost its line reported no fork")
 		}
 		if head := head5(t, f.switchFixture); head != winner {
-			t.Fatalf("the head of the line is %v, want the winner %v", head, winner)
+			t.Fatalf("the head of the source line is %v, want the winner %v", head, winner)
 		}
-		if copy := copyOfLedger(t, f.switchFixture); copy.Generation != 1 || copy.Node != f.base.NodeID {
-			t.Fatalf("the losing rollback moved the copy to generation %d at %v", copy.Generation, copy.Node)
+		if countRecords(t, f.store, "backup_line_pending") != 1 || countRecords(t, f.store, "applied") != 1 {
+			t.Fatalf("%d pending records and %d frames", countRecords(t, f.store, "backup_line_pending"), countRecords(t, f.store, "applied"))
 		}
-		if got := f.siteContent(t, "a.txt"); got != "donor-a" {
-			t.Fatalf("the write of the losing rollback vanished: a.txt=%q", got)
-		}
-		requireNoCommit(t, f.switchFixture)
+		// The receipt names N: a real node on the reserved line, a child of
+		// the saved source with the donor as its origin and the rollback's
+		// description, holding the pinned candidate's tree.
 		pinned := rollbackPinnedCandidate(t, f.switchFixture, "op:rb")
-		if pinned.Parent == 0 || pinned.Origin == nil || pinned.Origin.NodeID != f.donor.NodeID ||
-			!slices.Equal(pinned.Origin.Paths, []string{"a.txt"}) || pinned.Tree == "" {
-			t.Fatalf("the preparation pins %+v, want a child of the saved source taken from the donor at a.txt", pinned)
+		n, err := f.store.Node(ctx, result.ResultNode)
+		requireOK(t, err)
+		if result.ResultNode == 0 || result.ResultNode == result.Source || n.Parent != result.Source ||
+			n.Origin.From != f.donor.NodeID || !slices.Equal(n.Origin.Paths, []string{"a.txt"}) {
+			t.Fatalf("the receipt names %+v, want a child of the saved source taken from the donor", n)
+		}
+		if nodeTreeHash(t, f.store, n.ID) != pinned.Tree {
+			t.Fatalf("the published candidate is not the pinned one: %s, want %s", nodeTreeHash(t, f.store, n.ID), pinned.Tree)
+		}
+		if n.Line != result.Line || n.Desc.Text != fmt.Sprintf("从 v%d 取回 a.txt", f.donor.NodeID) {
+			t.Fatalf("the candidate sits on line %v with the description %q", n.Line, n.Desc.Text)
+		}
+		if result.Generation != 2 || result.Line == f.line || result.Node == 0 {
+			t.Fatalf("the receipt names line %v at node %v, generation %d, want the reserved line at generation 2", result.Line, result.Node, result.Generation)
+		}
+		// The edits that landed after the race are a child of the candidate;
+		// the copy shows that child on the reserved line.
+		bound, err := f.store.Node(ctx, result.Node)
+		requireOK(t, err)
+		if bound.Parent != n.ID {
+			t.Fatalf("the copy is bound to %v (parent %v), want a child of the candidate %v", result.Node, bound.Parent, n.ID)
+		}
+		shown := manifestOfNode(t, f.switchFixture, result.Node)
+		if shown["a.txt"].Hash != contentHash([]byte("donor-a")) || shown["b.txt"].Hash != contentHash([]byte("newer")) {
+			t.Fatalf("the published child holds %v, want the donor's a and the later b", shown)
+		}
+		if copy := copyOfLedger(t, f.switchFixture); copy.Generation != 2 || copy.Line != result.Line || copy.Node != result.Node {
+			t.Fatalf("the ledger shows the copy at generation %d on line %v at %v", copy.Generation, copy.Line, copy.Node)
 		}
 		ledger, err := f.workspace.ReadLedger(ctx)
 		requireOK(t, err)
-		var holders []string
 		for _, holder := range ledger.Pending {
-			holders = append(holders, holder.Kind)
+			if strings.HasPrefix(holder.Op, "op:rb") {
+				t.Fatalf("the published fork still holds %s %q as pending work", holder.Kind, holder.Op)
+			}
 		}
-		if !slices.Contains(holders, "restore_prepared") || !slices.Contains(holders, "switch_request") {
-			t.Fatalf("the losing rollback released its pins: pending %v", holders)
+		// The candidate is a real root: a sweep keeps its tree.
+		hash, err := parseHash(pinned.Tree)
+		requireOK(t, err)
+		if _, err := f.store.Sweep(ctx); err != nil {
+			t.Fatalf("the sweep returned %v", err)
 		}
-		// The saved source stays pinned after the winner moved the line past
-		// it: it still cannot go.
-		_, err = f.store.Delete(ctx, "op:delete-source", DeleteRequest{Nodes: []NodeID{pinned.Parent}})
-		var pinnedRefusal *DeleteRefusedError
-		if !errors.As(err, &pinnedRefusal) || !errors.Is(err, ErrProtected) {
-			t.Fatalf("deleting the saved source of the pending rollback returned %v, want a protected refusal", err)
+		if _, err := os.Stat(f.store.objectPath(hash)); err != nil {
+			t.Fatalf("the sweep took the candidate's tree: %v", err)
 		}
-		if manifestOf(t, f.switchFixture, pinned.Tree) != "[a.txt=donor-a(7) b.txt=hand-b(6)]" {
-			t.Fatalf("the pinned candidate is not the saved source with a.txt replaced: %s", manifestOf(t, f.switchFixture, pinned.Tree))
-		}
-		// Today's p changes: a retry must answer with the pinned candidate,
-		// never one derived from the file of today, and refuse the same way.
-		writeFile(t, f.root, "a.txt", "today")
+		// A retry answers with the published result and publishes nothing again.
 		rollbackBeforeCommit = nil
-		_, err = f.rollback("op:rb", f.donor, "a.txt")
-		if !errors.Is(err, ErrLineAdvanced) {
-			t.Fatalf("the retry returned %v, want ErrLineAdvanced", err)
+		again, err := f.rollback("op:rb", f.donor, "a.txt")
+		requireOK(t, err)
+		if !again.Forked || again.ResultNode != n.ID || again.Node != result.Node || again.Generation != 2 {
+			t.Fatalf("the retry answered %+v, want the published fork", again)
 		}
-		if again := rollbackPinnedCandidate(t, f.switchFixture, "op:rb"); again.Tree != pinned.Tree || again.Parent != pinned.Parent {
-			t.Fatalf("the retry rebuilt the candidate: %+v, want %+v", again, pinned)
-		}
-		if countRecords(t, f.store, "restore_prepared") != 1 || countRecords(t, f.store, "actual_write") != 1 {
-			t.Fatalf("the retry prepared or wrote again: %d preparations, %d writes",
-				countRecords(t, f.store, "restore_prepared"), countRecords(t, f.store, "actual_write"))
-		}
-		if got := f.siteContent(t, "a.txt"); got != "today" {
-			t.Fatalf("the retry rewrote a.txt to %q", got)
+		if countRecords(t, f.store, "backup_line_pending") != 1 || countRecords(t, f.store, "applied") != 1 {
+			t.Fatalf("the retry published again: %d pending records, %d frames", countRecords(t, f.store, "backup_line_pending"), countRecords(t, f.store, "applied"))
 		}
 	})
+	t.Run("a failed boundary scan leaves the candidate retrievable and the winner untouched", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		var winner NodeID
+		seam, tree := rollbackBeforeCommit, openLiveTree
+		t.Cleanup(func() { rollbackBeforeCommit, openLiveTree = seam, tree })
+		rollbackBeforeCommit = func() {
+			head, err := f.workspace.LineHead(ctx, f.line)
+			requireOK(t, err)
+			winner = commitNode(t, f.store, "op:other-copy", NodeRequest{
+				Line: f.line, Parent: head, Changes: []Change{blobChange("c.txt", "winner", 0o644)},
+			}).ID
+			openLiveTree = func(string) (liveTree, error) { return nil, errors.New("the boundary scan could not open the tree") }
+		}
+		_, err := f.rollback("op:rb", f.donor, "a.txt")
+		if err == nil || !strings.Contains(err.Error(), "boundary scan could not open") {
+			t.Fatalf("the rollback under a failed boundary scan returned %v, want the scan's failure", err)
+		}
+		openLiveTree = tree
+		if countRecords(t, f.store, "backup_line_pending") != 1 || countRecords(t, f.store, "applied") != 0 {
+			t.Fatalf("%d pending records and %d frames", countRecords(t, f.store, "backup_line_pending"), countRecords(t, f.store, "applied"))
+		}
+		k := rollbackPinnedBranch(t, f.switchFixture, "op:rb")
+		if k == 0 || k == f.base.NodeID {
+			t.Fatalf("the pending branch pins %v, want the installed candidate", k)
+		}
+		candidate, err := f.store.Node(ctx, k)
+		requireOK(t, err)
+		if candidate.Parent == 0 || candidate.Origin.From != f.donor.NodeID {
+			t.Fatalf("the installed candidate is %+v", candidate)
+		}
+		if head := head5(t, f.switchFixture); head != winner {
+			t.Fatalf("the failed scan moved the source line to %v, want the winner %v", head, winner)
+		}
+		if copy := copyOfLedger(t, f.switchFixture); copy.Generation != 1 || copy.Node != f.base.NodeID {
+			t.Fatalf("the failed scan moved the copy to generation %d at %v", copy.Generation, copy.Node)
+		}
+		// The retry repeats the scan alone and publishes the same candidate.
+		rollbackBeforeCommit = nil
+		result, err := f.rollback("op:rb", f.donor, "a.txt")
+		requireOK(t, err)
+		if !result.Forked || result.ResultNode != k || result.Generation != 2 {
+			t.Fatalf("the retry published %+v, want the pinned candidate %v", result, k)
+		}
+		if countRecords(t, f.store, "backup_line_pending") != 1 || countRecords(t, f.store, "applied") != 1 {
+			t.Fatalf("the retry wrote %d pending records and %d frames, want 1 and 1", countRecords(t, f.store, "backup_line_pending"), countRecords(t, f.store, "applied"))
+		}
+	})
+}
+
+// rollbackFrame returns the switch_commit frame of a rollback operation.
+func rollbackFrame(t *testing.T, f *switchFixture, op string) SwitchCommitAsk {
+	t.Helper()
+	commits, _ := commitRecords(t, f)
+	ask, ok := commits[op+":commit"]
+	if !ok {
+		t.Fatalf("the rollback %q has no commit frame", op)
+	}
+	return ask
+}
+
+// rollbackPinnedBranch returns the after-image the pending branch of a
+// rollback operation pinned.
+func rollbackPinnedBranch(t *testing.T, f *switchFixture, op string) NodeID {
+	t.Helper()
+	var found []BackupLinePendingAsk
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		for key, stored := range idx.receipts {
+			if stored.kind != "backup_line_pending" {
+				continue
+			}
+			var ask BackupLinePendingAsk
+			if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+				return err
+			}
+			t.Logf("backup_line_pending %s/%s: captureOp=%q owner=%q k=%v spare=%v", key.op, key.step, ask.CaptureOp, ask.OwnerKind, ask.K, ask.SpareLine)
+			found = append(found, ask)
+		}
+		return nil
+	}))
+	for _, ask := range found {
+		if ask.CaptureOp == OperationID(op+":prepare") {
+			return ask.K
+		}
+	}
+	t.Fatalf("the rollback %q has no pending branch among %d", op, len(found))
+	return 0
 }
 
 // rollbackPinnedCandidate returns the private candidate the preparation of
@@ -655,10 +737,14 @@ func TestRollbackLongPathDescriptionBounded(t *testing.T) {
 			want   string
 		}{
 			{"a/b.txt", 20, "a/b.txt"},
-			{"a/b/c/d.txt", 20, "a/b/…/d.txt"},
+			{"a/b/c/d.txt", 20, "a/b/c/d.txt"},
+			{"a/b/c/d/e.txt", 13, "a/b/c/d/e.txt"},
+			{"a/b/c/d/e.txt", 12, "a/b/…/e.txt"},
 			{"a/b/c/d.txt", 8, "a/b/…/d…"},
+			{"éééééééééé", 10, "éééééééééé"},
 			{"éééééééééé", 5, "éééé…"},
 			{"éééééééééé", 1, "…"},
+			{"aaaa/bbbb/cccc/dddd/eeee", 24, "aaaa/bbbb/cccc/dddd/eeee"},
 			{"aaaa/bbbb/cccc/dddd/eeee", 17, "aaaa/bbbb/…/eeee"},
 			{"aaaa/bbbb/cccc/dddd/eeee", 13, "aaaa/bbbb/…/…"},
 			{"aaaa/bbbb/cccc/dddd/eeee", 11, "aaaa/bbbb/…"},
@@ -669,5 +755,207 @@ func TestRollbackLongPathDescriptionBounded(t *testing.T) {
 				t.Fatalf("rollbackDisplayPath(%q, %d) = %q, want %q", c.path, c.budget, got, c.want)
 			}
 		}
+	})
+}
+
+// TestRollbackReadsOnlyTheSelectedPathFromTheDonor covers the reads of a
+// rollback: after the boundary save only p is looked up in the donor and in
+// the saved source. An object of the donor's sibling that is not there does
+// not stop the rollback of p, and nothing of the donor but p is read.
+func TestRollbackReadsOnlyTheSelectedPathFromTheDonor(t *testing.T) {
+	ctx := t.Context()
+	f := newRollbackFixture(t)
+	// The donor's sibling object is taken away once the plan is recorded
+	// and before the approval: the application and the commit that follow
+	// read the donor by the selected path alone, so nothing misses it.
+	path := f.store.objectPath(manifestOfNode(t, f.switchFixture, f.donor.NodeID)["b.txt"].Hash)
+	f.hook = func() { requireOK(t, os.Rename(path, path+".held")) }
+	t.Cleanup(func() { _ = os.Rename(path+".held", path) })
+	result, err := f.rollback("op:rb", f.donor, "a.txt")
+	requireOK(t, err)
+	// The rows of the plan are built from the donor's selected path alone
+	// as well: read again with the sibling still away, they name a.txt only.
+	req := f.request("op:rows", f.donor, "a.txt")
+	req.Operation = "op:rb"
+	plan, err := f.seat.PlanSwitch(ctx, req.switchRequest())
+	requireOK(t, err)
+	target, err := f.workspace.switchTargetEntries(ctx, plan)
+	requireOK(t, err)
+	rows, err := f.workspace.buildSwitchRows(ctx, f.seat, plan, target)
+	requireOK(t, err)
+	if len(target) != 1 || target[0].Path != "a.txt" || len(rows) != 1 || rows[0].path != "a.txt" {
+		t.Fatalf("the plan reads %v and builds %v, want a.txt alone", target, rows)
+	}
+	// The sibling comes back before the fixture's handle reads the store.
+	requireOK(t, os.Rename(path+".held", path))
+	f.hook = nil
+	requireRollbackReceipt(t, f.switchFixture, result, SwitchPlan{Source: result.Source}, f.donor, "a.txt")
+	if got := f.siteContent(t, "a.txt"); got != "donor-a" {
+		t.Fatalf("the site holds a.txt=%q", got)
+	}
+	if got := f.siteContent(t, "b.txt"); got != "hand-b" {
+		t.Fatalf("the site holds b.txt=%q, want the hand edit", got)
+	}
+}
+
+// TestRollbackDescriptionIsRightFromTheStart covers the description of the
+// result: the exact text from the first revision on, in the private
+// candidate and in the published frame, shortened only when it does not
+// fit. A retry after the frame, or after a cut between the preparation and
+// the frame, answers with the committed or the same candidate and never
+// leaves the result without its description.
+func TestRollbackDescriptionIsRightFromTheStart(t *testing.T) {
+	ctx := t.Context()
+	p := "x/y/z/a.md"
+	t.Run("a fitting path is kept whole and the frame carries the text", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		donor := donorWith(t, f.switchFixture, "four", []Change{blobChange(p, "new-value", 0o750), blobChange("b.txt", "not-me", 0o644)})
+		result, err := f.rollback("op:desc", donor, p)
+		requireOK(t, err)
+		want := fmt.Sprintf("从 v%d 取回 x/y/z/a.md", donor.NodeID)
+		node, err := f.store.Node(ctx, result.Node)
+		requireOK(t, err)
+		if result.Description != want || node.Desc != (Description{By: ByAuto, Text: want}) {
+			t.Fatalf("the description is %q and the node carries %+v, want %q", result.Description, node.Desc, want)
+		}
+		if frame := rollbackFrame(t, f.switchFixture, "op:desc"); frame.VisibleI.DescriptionText != want {
+			t.Fatalf("the published frame carries %q, want %q", frame.VisibleI.DescriptionText, want)
+		}
+		if countRecords(t, f.store, "describe") != 0 {
+			t.Fatalf("%d describe records followed the frame", countRecords(t, f.store, "describe"))
+		}
+		info, err := os.Stat(filepath.Join(f.root, p))
+		requireOK(t, err)
+		if info.Mode().Perm() != 0o750 {
+			t.Fatalf("the file holds mode %o, want the donor's 750", info.Mode().Perm())
+		}
+	})
+	t.Run("a retry after the frame answers with the committed result", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		req := f.request("op:commit", f.donor, "a.txt")
+		plan, err := f.seat.PlanSwitch(ctx, req.switchRequest())
+		requireOK(t, err)
+		apply := f.applyRequest(plan)
+		outcome, err := f.seat.ApplySwitch(ctx, apply)
+		requireOK(t, err)
+		committed, err := f.seat.CommitSwitch(ctx, commitRequest(f.switchFixture, plan, outcome, apply))
+		requireOK(t, err)
+		before, err := f.store.Node(ctx, committed.Node)
+		requireOK(t, err)
+		again, err := f.rollback(req.Operation, f.donor, req.Path)
+		requireOK(t, err)
+		after, err := f.store.Node(ctx, committed.Node)
+		requireOK(t, err)
+		if before.Desc.Text == "" || before.Desc != after.Desc || again.Node != committed.Node || again.ResultNode != committed.Node {
+			t.Fatalf("the retry answered %+v; the description went from %+v to %+v", again, before.Desc, after.Desc)
+		}
+		if countRecords(t, f.store, "switch_commit") != 1 || copyOfLedger(t, f.switchFixture).Generation != 2 {
+			t.Fatalf("the retry committed again: %d frames, generation %d", countRecords(t, f.store, "switch_commit"), copyOfLedger(t, f.switchFixture).Generation)
+		}
+	})
+	t.Run("a cut before the frame publishes the same described candidate", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		req := f.request("op:cut", f.donor, "a.txt")
+		plan, err := f.seat.PlanSwitch(ctx, req.switchRequest())
+		requireOK(t, err)
+		_, err = f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+		requireOK(t, err)
+		pinned := rollbackPinnedCandidate(t, f.switchFixture, "op:cut")
+		want := fmt.Sprintf("从 v%d 取回 a.txt", f.donor.NodeID)
+		if pinned.DescriptionText != want {
+			t.Fatalf("the private candidate carries the description %q, want %q", pinned.DescriptionText, want)
+		}
+		result, err := f.rollback(req.Operation, f.donor, req.Path)
+		requireOK(t, err)
+		if !result.Resumed || result.Node == 0 {
+			t.Fatalf("the resumed rollback answered %+v", result)
+		}
+		node, err := f.store.Node(ctx, result.Node)
+		requireOK(t, err)
+		if node.Desc.Text != want || nodeTreeHash(t, f.store, node.ID) != pinned.Tree {
+			t.Fatalf("the resumed result carries %q and the tree %s", node.Desc.Text, nodeTreeHash(t, f.store, node.ID))
+		}
+	})
+}
+
+// TestRollbackEqualAbsenceAndPreparedRetry covers the equal absence and
+// the retries that start from a preparation that is already durable: a
+// path absent from both trees is an equal absence that still makes the
+// result with zero writes; an equal regular entry resumes without a write;
+// an entry that was prepared but not written is written with the donor's
+// bytes and mode.
+func TestRollbackEqualAbsenceAndPreparedRetry(t *testing.T) {
+	ctx := t.Context()
+	t.Run("a path absent from both trees is an equal absence", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		requireOK(t, os.Remove(filepath.Join(f.root, "a.txt")))
+		donor := donorWith(t, f.switchFixture, "nothing", []Change{{Path: "a.txt", Delete: true}, blobChange("c.txt", "donor-c", 0o644)})
+		result, err := f.rollback("op:rb", donor, "a.txt")
+		requireOK(t, err)
+		node, err := f.store.Node(t.Context(), result.Node)
+		requireOK(t, err)
+		if result.Node == 0 || result.Node == result.Source || node.Parent != result.Source || node.Origin.From != donor.NodeID ||
+			!slices.Equal(node.Origin.Paths, []string{"a.txt"}) || result.Generation != 2 {
+			t.Fatalf("the equal absence produced %+v at generation %d, want a child of the saved source with the donor as its origin", node, result.Generation)
+		}
+		if len(result.Writes) != 0 || countRecords(t, f.store, "actual_write") != 0 {
+			t.Fatalf("the equal absence wrote %v", result.Writes)
+		}
+		if nodeTreeHash(t, f.store, result.Node) != nodeTreeHash(t, f.store, result.Source) {
+			t.Fatal("the equal absence changed the tree")
+		}
+		if _, err := os.Lstat(filepath.Join(f.root, "a.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the equal absence created a.txt: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(f.root, "c.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the equal absence brought the donor's c.txt along: %v", err)
+		}
+	})
+	t.Run("a prepared equal entry resumes without a write", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		donor := donorWith(t, f.switchFixture, "eq", []Change{blobChange("a.txt", "three", 0o644)})
+		req := f.request("op:eq", donor, "a.txt")
+		plan, err := f.seat.PlanSwitch(ctx, req.switchRequest())
+		requireOK(t, err)
+		outcome, err := f.seat.ApplySwitch(ctx, f.applyRequest(plan))
+		requireOK(t, err)
+		if len(outcome.Writes) != 0 {
+			t.Fatalf("fixture: the equal entry wrote %v", outcome.Writes)
+		}
+		result, err := f.rollback(req.Operation, donor, req.Path)
+		requireOK(t, err)
+		if !result.Resumed || result.Node == 0 || result.Node == result.Source || result.Generation != 2 || len(result.Writes) != 0 ||
+			countRecords(t, f.store, "actual_write") != 0 {
+			t.Fatalf("the resumed equal entry answered %+v with %d writes", result, countRecords(t, f.store, "actual_write"))
+		}
+		node, err := f.store.Node(ctx, result.Node)
+		requireOK(t, err)
+		if node.Origin.From != donor.NodeID || node.Parent != result.Source {
+			t.Fatalf("the resumed result is %+v", node)
+		}
+	})
+	t.Run("a prepared unwritten entry is written with the donor's bytes and mode", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		req := f.request("op:prepare", f.donor, "a.txt")
+		plan, err := f.seat.PlanSwitch(ctx, req.switchRequest())
+		requireOK(t, err)
+		apply := f.applyRequest(plan)
+		target, err := f.workspace.verifySwitchTarget(ctx, plan.Target.NodeID)
+		requireOK(t, err)
+		rows, err := f.workspace.switchRowsFromPlan(ctx, plan, target)
+		requireOK(t, err)
+		reservations, err := f.workspace.reserveSwitchCapacity(ctx, apply, rows)
+		requireOK(t, err)
+		_, err = f.workspace.commitRestorePrepared(ctx, apply, rows, reservations, nil)
+		requireOK(t, err)
+		result, err := f.rollback(req.Operation, f.donor, req.Path)
+		requireOK(t, err)
+		if !result.Resumed || result.Node == 0 || result.Node == result.Source || result.Generation != 2 || len(result.Writes) != 1 {
+			t.Fatalf("the resumed entry answered %+v with %d writes", result, len(result.Writes))
+		}
+		if got := f.siteContent(t, "a.txt"); got != "donor-a" {
+			t.Fatalf("the resumed entry wrote a.txt=%q, want the donor's bytes", got)
+		}
+		requireRollbackReceipt(t, f.switchFixture, result, plan, f.donor, "a.txt")
 	})
 }

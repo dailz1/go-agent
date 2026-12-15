@@ -1539,6 +1539,11 @@ type BackupLinePendingAsk struct {
 	SaveOp        OperationID  `json:"saveOp"`
 	PostWindow    ScanWindow   `json:"postWindow"`
 	OwnerKind     BackupOwner  `json:"ownerKind"`
+	// Candidate is the private result of a switch preparation that a
+	// rollback preserved: the pending record installs it as K, the next
+	// node on the reserved spare line. A capture owner leaves it nil: its
+	// after-image is already a node.
+	Candidate *NodeImage `json:"candidate,omitempty"`
 }
 
 // BackupLinePendingOut is the out of a backup_line_pending record.

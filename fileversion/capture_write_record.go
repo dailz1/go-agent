@@ -1,6 +1,11 @@
 package fileversion
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+	"slices"
+	"time"
+)
 
 // The write lane holds the write service, the stop proof, the pending
 // branch and the terminal records of a capture.
@@ -132,7 +137,7 @@ func (idx *index) planBackupLinePending(r record, ask *BackupLinePendingAsk, _ *
 	if _, ok := idx.ext.obligations[string(ask.Obligation)]; !ok {
 		return recordRefs{}, nil, fmt.Errorf("obligation %q is not open", ask.Obligation)
 	}
-	if err := idx.requireOp(string(ask.CaptureOp), "prepared"); err != nil {
+	if err := idx.requireOwnerKind(string(ask.CaptureOp), "prepared", "restore_prepared"); err != nil {
 		return recordRefs{}, nil, err
 	}
 	switch ask.OwnerKind {
@@ -143,24 +148,115 @@ func (idx *index) planBackupLinePending(r record, ask *BackupLinePendingAsk, _ *
 	if ask.SpareLine == 0 {
 		return recordRefs{}, nil, fmt.Errorf("the pending branch reserves no spare line")
 	}
+	// A rollback owns its branch through a switch preparation: its candidate
+	// is still a private tree, so the record installs it as the pinned K on
+	// the reserved spare line. A capture's K is a node already.
+	var candidate *indexNodeState
+	var line LineInfo
+	if ask.OwnerKind == BackupOwnerSwitch {
+		var err error
+		if candidate, line, err = idx.rollbackCandidateOf(ask, r.Seq); err != nil {
+			return recordRefs{}, nil, err
+		}
+	}
 	refs := recordRefs{
-		Nodes:   compactNodes(ask.Head, ask.PreImage, ask.K),
-		Objects: append(observationRoots(&ask.Observed), ask.ToolFactsTree),
+		Nodes: compactNodes(ask.Head, ask.PreImage, ask.K),
+		// An empty facts tree roots nothing: an empty name is not an object.
+		Objects: append(observationRoots(&ask.Observed), rootHash(ask.ToolFactsTree)...),
 		Reservations: []reservationRef{
 			{Class: reservationSeat, ID: ask.Copy.CopyID},
 		},
 	}
 	return refs, func() {
+		if candidate != nil {
+			idx.nodes[candidate.ID] = candidate
+			idx.nextNode++
+			idx.lines[line.ID] = line
+			idx.names[line.Name] = line.ID
+			idx.nextLine++
+		}
 		idx.addHolder(r.Op, "backup_line_pending", r.Seq, refs, "the pending branch holds its images")
 	}, nil
+}
+
+// rollbackCandidateOf checks the candidate a rollback's pending record
+// installs against the preparation that pinned it and builds the node and
+// the line the record creates.
+//
+// The candidate is the pinned image of the preparation: the next node, a
+// child of the saved source with the pinned tree, the donor as its origin
+// and the rollback's description, installed as the head of the reserved
+// spare line. The line is still the next allocation and nobody took its
+// ID while the preparation held it.
+func (idx *index) rollbackCandidateOf(ask *BackupLinePendingAsk, seq uint64) (*indexNodeState, LineInfo, error) {
+	info, ok := idx.ext.records[recordKey(string(ask.CaptureOp), "restore_prepared")]
+	if !ok {
+		return nil, LineInfo{}, fmt.Errorf("operation %q is not a switch preparation", ask.CaptureOp)
+	}
+	var prepared RestorePreparedAsk
+	var reserved RestorePreparedOut
+	if err := idx.receiptInto(info.Op, info.Step, &prepared, &reserved); err != nil {
+		return nil, LineInfo{}, err
+	}
+	c := ask.Candidate
+	if c == nil || prepared.ResultI == nil {
+		return nil, LineInfo{}, fmt.Errorf("the pending branch of a rollback names no candidate")
+	}
+	if c.Kind != "new" || c.NodeID != ask.K || ask.K != idx.nextNode || ask.K == math.MaxUint64 {
+		return nil, LineInfo{}, fmt.Errorf("the candidate %v is not the next node %v", c.NodeID, idx.nextNode)
+	}
+	if c.Parent != prepared.P || ask.Head != prepared.P || ask.PreImage != prepared.P || ask.Copy != prepared.SourceC {
+		return nil, LineInfo{}, fmt.Errorf("the candidate does not hang on the saved source of the preparation")
+	}
+	if ask.SpareLine != reserved.SpareLine || idx.nextLine != ask.SpareLine {
+		return nil, LineInfo{}, fmt.Errorf("the spare line %v is not the reserved next allocation %v", ask.SpareLine, idx.nextLine)
+	}
+	if !validRecordHash(c.Tree) || c.Tree != prepared.ResultI.Tree {
+		return nil, LineInfo{}, fmt.Errorf("the candidate does not hold the tree the preparation pinned")
+	}
+	if c.Origin == nil || prepared.ResultI.Origin == nil || c.Origin.NodeID != prepared.ResultI.Origin.NodeID ||
+		!slices.Equal(c.Origin.Paths, prepared.ResultI.Origin.Paths) {
+		return nil, LineInfo{}, fmt.Errorf("the candidate does not carry the origin the preparation pinned")
+	}
+	desc, err := captureDesc(c.DescriptionBy, c.DescriptionText)
+	if err != nil {
+		return nil, LineInfo{}, err
+	}
+	tree, err := parseHash(c.Tree)
+	if err != nil {
+		return nil, LineInfo{}, err
+	}
+	name := captureSpareLineName(ask.CaptureOp)
+	if !validLineName(name) || idx.names[name] != 0 {
+		return nil, LineInfo{}, fmt.Errorf("the spare line name %q is not free", name)
+	}
+	state := &indexNodeState{NodeInfo: NodeInfo{
+		ID: ask.K, Parent: prepared.P, Line: ask.SpareLine, Named: c.Named,
+		Created: time.Unix(0, timeNow().UnixNano()).UTC(),
+	}}
+	state.Origin = Origin{From: c.Origin.NodeID, Paths: slices.Clone(c.Origin.Paths)}
+	state.root = tree
+	state.addRevision(seq, desc)
+	return state, LineInfo{ID: ask.SpareLine, Name: name, Head: ask.K}, nil
 }
 
 // planApplied lands one stopped and unapplied preparation. It installs the
 // nodes, advances the selected line, updates the binding and performs the
 // transfers in one frame.
 func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recordRefs, func(), error) {
-	if err := idx.requireOp(string(ask.CaptureOp), "prepared"); err != nil {
+	if err := idx.requireOwnerKind(string(ask.CaptureOp), "prepared", "restore_prepared"); err != nil {
 		return recordRefs{}, nil, err
+	}
+	// A fork owned by a switch preparation ends that switch: its pending
+	// holders, its request and its write intents give way to the frame.
+	var switchOps []string
+	var requestOp string
+	if info, ok := idx.ext.records[recordKey(string(ask.CaptureOp), "restore_prepared")]; ok {
+		records, err := idx.readSwitchCommitRecords(RecordRef{Seq: info.Seq, Op: info.Op, Step: info.Step})
+		if err != nil {
+			return recordRefs{}, nil, err
+		}
+		switchOps, requestOp = idx.switchReleaseOps(records, nil, nil), records.requestOp
 	}
 	switch ask.Route {
 	case "normal", "backup":
@@ -249,6 +345,12 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 		}
 		idx.ext.transfers = append(idx.ext.transfers, ask.Transfers...)
 		idx.releaseHolders("applied")
+		for _, op := range switchOps {
+			idx.releaseHolder(op)
+		}
+		if stage := idx.ext.switches[requestOp]; stage != nil {
+			stage.Stage = "committed"
+		}
 		idx.addHolder(r.Op, "applied", r.Seq, refs, "the applied result holds its evidence")
 	}, nil
 }

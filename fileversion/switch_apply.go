@@ -361,7 +361,7 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 	if err != nil {
 		return SwitchApplyOutcome{}, err
 	}
-	target, err := w.verifySwitchTarget(ctx, req.Plan.Target.NodeID)
+	target, err := w.switchTargetEntries(ctx, req.Plan)
 	if err != nil {
 		return SwitchApplyOutcome{}, err
 	}
@@ -563,13 +563,109 @@ func (w *Workspace) verifySwitchTarget(ctx context.Context, target NodeID) ([]Ma
 	return entries, nil
 }
 
+// switchTargetEntries returns the entries of the target a switch restores.
+//
+// A single-file switch reads the donor by its name path alone: the directory
+// objects along the selected path and the file object at its end, verified
+// as every target object is. The donor's other entries are never read.
+// Every other switch reads the whole target back.
+func (w *Workspace) switchTargetEntries(ctx context.Context, plan SwitchPlan) ([]ManifestEntry, error) {
+	if plan.Selection.Action != switchActionSingleFile {
+		return w.verifySwitchTarget(ctx, plan.Target.NodeID)
+	}
+	entry, kind, err := w.treeEntryAt(ctx, plan.Target.NodeID, plan.Selection.Path)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case treeEntryDirectory:
+		return nil, fmt.Errorf("fileversion: the node %v holds a directory at %q: %w",
+			plan.Target.NodeID, plan.Selection.Path, ErrUnsupportedPathType)
+	case treeEntryAbsent:
+		return nil, nil
+	}
+	if _, err := w.captureBlob(entry.Hash.String()); err != nil {
+		return nil, fmt.Errorf("fileversion: the target object %s of %q is not verified: %w",
+			entry.Hash, plan.Selection.Path, err)
+	}
+	return []ManifestEntry{{Path: plan.Selection.Path, Entry: entry}}, nil
+}
+
+// switchSourceEntries returns the entries of the saved source a switch
+// compares its rows with: the selected path alone for a single-file switch,
+// the whole manifest for every other switch.
+func (w *Workspace) switchSourceEntries(ctx context.Context, plan SwitchPlan) ([]ManifestEntry, error) {
+	if plan.Selection.Action != switchActionSingleFile {
+		return w.store.Manifest(ctx, plan.Source)
+	}
+	entry, kind, err := w.treeEntryAt(ctx, plan.Source, plan.Selection.Path)
+	if err != nil || kind != treeEntryRegular {
+		return nil, err
+	}
+	return []ManifestEntry{{Path: plan.Selection.Path, Entry: entry}}, nil
+}
+
+// The kinds of entry a tree holds at one path.
+const (
+	treeEntryRegular   = "regular"
+	treeEntryDirectory = "directory"
+	treeEntryAbsent    = "absent"
+)
+
+// treeEntryAt looks one path up in the tree of a node by its name path:
+// component by component, a directory where a directory is needed and the
+// file entry at the end. The answer is the file entry, a directory, or
+// nothing: a path under a missing directory, under a file, or a name the
+// last directory does not hold. Every directory object on the way is read
+// through the verified tree reader.
+func (w *Workspace) treeEntryAt(ctx context.Context, node NodeID, p string) (Entry, string, error) {
+	parts := strings.Split(p, "/")
+	var entry Entry
+	kind := treeEntryAbsent
+	err := w.withProject(ctx, func(idx *index) error {
+		state := idx.nodes[node]
+		if state == nil || state.deleted {
+			return fmt.Errorf("fileversion: node %v: %w", node, ErrNotFound)
+		}
+		read := w.store.treeReader(nil)
+		current := state.root
+		for i, name := range parts {
+			dir, err := read.load(current)
+			if err != nil {
+				return err
+			}
+			if i < len(parts)-1 {
+				at, ok := searchTree(dir, name, true)
+				if !ok {
+					return nil
+				}
+				current = dir[at].Hash
+				continue
+			}
+			if at, ok := searchTree(dir, name, false); ok {
+				entry, kind = dir[at].Entry, treeEntryRegular
+				return nil
+			}
+			if _, ok := searchTree(dir, name, true); ok {
+				kind = treeEntryDirectory
+			}
+			return nil
+		}
+		return nil
+	})
+	if err != nil {
+		return Entry{}, "", fmt.Errorf("fileversion: look up %q in the node %v: %w", p, node, err)
+	}
+	return entry, kind, nil
+}
+
 // switchPreview builds the rows of a plan and seals them.
 //
 // The rows are the plan the front end shows: one per path the switch
 // acts on, with the state the site holds and the state the target holds.
 // The seal covers the rows, and the approval names the seal.
 func (w *Workspace) switchPreview(ctx context.Context, seat *Seat, plan SwitchPlan) ([]PlanRow, PlanSeal, error) {
-	target, err := w.verifySwitchTarget(ctx, plan.Target.NodeID)
+	target, err := w.switchTargetEntries(ctx, plan)
 	if err != nil {
 		return nil, PlanSeal{}, err
 	}
@@ -749,7 +845,7 @@ func switchSelectionDigest(selection Selection) (string, error) {
 // known scope is not a deletion instruction.
 func (w *Workspace) buildSwitchRows(ctx context.Context, seat *Seat, plan SwitchPlan,
 	target []ManifestEntry) ([]switchRow, error) {
-	source, err := w.store.Manifest(ctx, plan.Source)
+	source, err := w.switchSourceEntries(ctx, plan)
 	if err != nil {
 		return nil, fmt.Errorf("fileversion: read the source of the switch: %w", err)
 	}
@@ -808,7 +904,7 @@ func (w *Workspace) buildSwitchRows(ctx context.Context, seat *Seat, plan Switch
 // of a row come from the object store of the target, never from the site.
 func (w *Workspace) switchRowsFromPlan(ctx context.Context, plan SwitchPlan,
 	target []ManifestEntry) ([]switchRow, error) {
-	source, err := w.store.Manifest(ctx, plan.Source)
+	source, err := w.switchSourceEntries(ctx, plan)
 	if err != nil {
 		return nil, fmt.Errorf("fileversion: read the source of the switch: %w", err)
 	}
@@ -1074,7 +1170,21 @@ func (w *Workspace) switchRowFor(ctx context.Context, seat *Seat, plan SwitchPla
 	want, held := desired[name]
 	if !held {
 		if read.Absent {
-			return switchRow{}, false, nil
+			if plan.Selection.Action != switchActionSingleFile {
+				return switchRow{}, false, nil
+			}
+			// A path neither the site nor the target holds is an equal
+			// absence for a single-file switch: a checked no-write that
+			// still carries the provenance of the selected path.
+			absent := FileState{Type: fileTypeAbsent}
+			row := PlanRow{
+				Path:           name,
+				AllowedActions: []string{writeActionDelete},
+				ExpectedF:      absent,
+				DesiredF:       &absent,
+				ReadID:         read.Credential.ReadID,
+			}
+			return switchRow{path: name, row: row}, true, nil
 		}
 		absent := FileState{Type: fileTypeAbsent}
 		row := PlanRow{
@@ -1551,6 +1661,10 @@ func (w *Workspace) switchResultImage(ctx context.Context, plan SwitchPlan,
 	image := NodeImage{
 		Kind: "new", Parent: plan.Source, Tree: root.String(),
 		Origin: origin, Role: "restoreResult",
+		// The initial description of the result is part of the candidate:
+		// the preparation pins it and the frame installs it as the first
+		// revision of the node.
+		DescriptionText: rollbackDescription(plan.Target.NodeID, plan.Selection.Path),
 	}
 	return image, staged, nil
 }

@@ -8,34 +8,40 @@ package fileversion
 // other file are kept. The result N is a child of P whose tree changes
 // exactly one entry: N.tree[q] = P.tree[q] for every q other than p, and
 // N.tree[p] = S.tree[p], an absence included. N records where p came from:
-// its origin is S with the one path.
+// its origin is S with the one path, and its first description names the
+// donor and the path. An entry that is already equal, an absence included,
+// is a checked no-write that still makes N.
 //
 // The rollback runs the switch lanes of the plan, the application and the
 // commit. The plan is the request record, the whole-source save and the
-// sealed rows for p alone. The application derives the private candidate,
-// checks the live p against the saved source and writes p through the
-// common writer; an entry that is already equal is a checked no-write that
-// still produces the result node. The commit publishes N through the one
-// switch_commit frame: the source line advances from P to N, the copy, its
-// thread expectation and its duty move to N, and the generation grows once.
+// sealed rows for p alone; after the save, p is looked up by its name path
+// in P and in S and nothing else of the donor is read. The application
+// derives the private candidate, checks the live p against the saved
+// source and writes p through the common writer. The commit publishes N
+// through the one switch_commit frame: the source line advances from P to
+// N, the copy, its thread expectation and its duty move to N, and the
+// generation grows once.
 //
 // A retry after a cut finds the request, the saved source and the
-// preparation in the log and continues from there. The rows whose receipt
+// preparation in the log and continues from there: the rows whose receipt
 // is durable are not written again, a row that was not written is written
-// now, and only p is checked against the result. The source is never
-// scanned again to rebuild P, and the pinned candidate is never derived
-// again from the p of today.
+// now, and a frame that already landed answers the retry. The source is
+// never scanned again to rebuild P, and the pinned candidate is never
+// derived again from the p of today.
 //
-// A line that moved under the rollback refuses it. Before the request is
-// recorded the refusal asks for a renewed confirmation. After the writes
-// the commit refuses and the preparation keeps P, S and the private N
-// pinned: the winner of the line stays where it is and the candidate stays
-// retrievable by its operation.
+// A line that moved under the rollback refuses it before the request is
+// recorded. A line that moves after the writes makes the rollback the
+// loser of the race: its candidate is preserved as the backup branch,
+// installed and pinned on the reserved spare line, and the fork's boundary
+// scan and terminal frame publish the spare line, the binding and the
+// generation, with the edits that landed after the race in a child of N.
+// The receipt still names N; a failed boundary scan leaves N on its line.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -164,6 +170,12 @@ type RollbackResult struct {
 	// Resumed reports that an earlier attempt of the operation had already
 	// written p: this call verified it and committed the same candidate.
 	Resumed bool
+
+	// Forked reports that the rollback lost its line after its writes and
+	// was published on the reserved spare line: ResultNode is the candidate
+	// N, Node is the candidate or the boundary child that hangs on it, and
+	// Line is the spare line.
+	Forked bool
 }
 
 // RollbackFile rolls one file back from a donor.
@@ -238,24 +250,24 @@ func (s *Seat) RollbackFile(ctx context.Context, req RollbackRequest,
 	// The donor has to hold a regular file or nothing at p, by its name
 	// path. A directory is neither: the rollback puts one file back and
 	// removes one file.
-	if _, kind, err := w.rollbackEntry(ctx, req.Donor.NodeID, req.Path); err != nil {
+	if _, kind, err := w.treeEntryAt(ctx, req.Donor.NodeID, req.Path); err != nil {
 		return RollbackResult{}, err
-	} else if kind == rollbackEntryDirectory {
+	} else if kind == treeEntryDirectory {
 		return RollbackResult{}, fmt.Errorf("fileversion: the donor %v holds a directory at %q: %w",
 			req.Donor.NodeID, req.Path, ErrUnsupportedPathType)
 	}
 	plan, err := s.PlanSwitch(ctx, req.switchRequest())
 	if err != nil {
-		return RollbackResult{}, w.rollbackPlanError(ctx, req, err)
+		return RollbackResult{}, err
 	}
 	// The boundary save is durable. The saved source is looked up the same
 	// way: the live p is checked against its entry before anything is
 	// written, and a directory there is refused the same way.
-	sourceEntry, sourceKind, err := w.rollbackEntry(ctx, plan.Source, req.Path)
+	sourceEntry, sourceKind, err := w.treeEntryAt(ctx, plan.Source, req.Path)
 	if err != nil {
 		return RollbackResult{}, err
 	}
-	if sourceKind == rollbackEntryDirectory {
+	if sourceKind == treeEntryDirectory {
 		return RollbackResult{}, fmt.Errorf("fileversion: the saved source %v holds a directory at %q: %w",
 			plan.Source, req.Path, ErrUnsupportedPathType)
 	}
@@ -271,6 +283,12 @@ func (s *Seat) RollbackFile(ctx context.Context, req RollbackRequest,
 	if err != nil {
 		return RollbackResult{}, err
 	}
+	if resumed {
+		// A fork that already published answers the retry from its frame.
+		if result, published, err := w.rollbackForkResult(ctx, plan); published || err != nil {
+			return result, err
+		}
+	}
 	if rollbackBeforeCommit != nil {
 		rollbackBeforeCommit()
 	}
@@ -280,20 +298,16 @@ func (s *Seat) RollbackFile(ctx context.Context, req RollbackRequest,
 	})
 	if err != nil {
 		if errors.Is(err, ErrLineAdvanced) {
-			return RollbackResult{}, w.rollbackLostLine(plan, err)
+			return w.rollbackLateFork(ctx, s, plan, apply, outcome)
 		}
 		return RollbackResult{}, err
-	}
-	description := rollbackDescription(plan.Target.NodeID, req.Path)
-	if err := w.Describe(ctx, rollbackDescribeOp(req.Operation), committed.Node, ByAuto, description); err != nil {
-		return RollbackResult{}, fmt.Errorf("fileversion: describe the result of the rollback: %w", err)
 	}
 	return RollbackResult{
 		SwitchCommitResult: committed,
 		Source:             plan.Source,
 		Donor:              plan.Target.NodeID,
 		Path:               req.Path,
-		Description:        description,
+		Description:        rollbackDescription(plan.Target.NodeID, req.Path),
 		Writes:             outcome.Writes,
 		Resumed:            resumed,
 	}, nil
@@ -323,43 +337,6 @@ func (req RollbackRequest) switchRequest() SwitchRequest {
 	}
 }
 
-// rollbackPlanError names the plan failure a caller can act on.
-//
-// A plan without rows means the donor and the saved source both hold
-// nothing at p: there is no entry to take back. The plan refuses such a
-// rollback after its source save, so the refusal is read back from the
-// saved source instead of leaving the caller with a plan that has no rows.
-func (w *Workspace) rollbackPlanError(ctx context.Context, req RollbackRequest, err error) error {
-	if !errors.Is(err, ErrInvalid) {
-		return err
-	}
-	if _, kind, lookupErr := w.rollbackEntry(ctx, req.Donor.NodeID, req.Path); lookupErr != nil || kind != rollbackEntryAbsent {
-		return err
-	}
-	source, saveErr := w.rollbackSavedSource(ctx, req.Operation)
-	if saveErr != nil {
-		return err
-	}
-	if _, kind, lookupErr := w.rollbackEntry(ctx, source, req.Path); lookupErr != nil || kind != rollbackEntryAbsent {
-		return err
-	}
-	return fmt.Errorf("fileversion: the donor %v and the saved source %v hold nothing at %q: nothing to take back: %w",
-		req.Donor.NodeID, source, req.Path, ErrInvalid)
-}
-
-// rollbackLostLine names the refusal of a rollback whose writes landed
-// and whose line moved under them: the winner of the line is where it is,
-// and the preparation keeps the saved source, the donor and the private
-// candidate pinned under the operation. Nothing is rebuilt.
-func (w *Workspace) rollbackLostLine(plan SwitchPlan, cause error) error {
-	if cause == nil {
-		cause = fmt.Errorf("fileversion: the saved source %v is not the head of the line %v: %w",
-			plan.Source, plan.SourceV.LineID, ErrLineAdvanced)
-	}
-	return fmt.Errorf("fileversion: the rollback %q lost the line %v after its writes: "+
-		"the candidate stays pinned by its preparation: %w", plan.Operation, plan.SourceV.LineID, cause)
-}
-
 // rollbackPlanned reports whether an operation already has its request
 // record in the log.
 func (w *Workspace) rollbackPlanned(ctx context.Context, op OperationID) (bool, error) {
@@ -371,64 +348,59 @@ func (w *Workspace) rollbackPlanned(ctx context.Context, op OperationID) (bool, 
 	return planned, err
 }
 
-// rollbackSavedSource returns the node of the source save of an operation.
-func (w *Workspace) rollbackSavedSource(ctx context.Context, op OperationID) (NodeID, error) {
-	var out BoundarySavedOut
-	err := w.store.withReadIndex(ctx, func(idx *index) error {
-		info, ok := idx.ext.records[recordKey(string(op)+":source", "boundary_saved")]
-		if !ok {
-			return fmt.Errorf("fileversion: the rollback %q has no source save: %w", op, ErrNotFound)
-		}
-		return decodeCanonicalShape(idx.receipts[receiptKey{info.Op, info.Step}].out, &out)
-	})
-	if err != nil {
-		return 0, err
-	}
-	return out.Node, nil
-}
-
 // rollbackApply applies the plan of a rollback.
 //
-// A preparation of this operation that is already durable is continued:
-// the rows whose receipt is durable answer from the log, a row that was
-// not written yet is written now through the common writer, and p is
-// checked against the result. Without a preparation the live p is checked
-// against the saved source P first, then the switch application runs: it
-// derives the private candidate, checks every row before the first write
-// and materializes p through the writer.
+// Without a preparation the live p is checked against the saved source P
+// first, then the switch application runs: it derives the private candidate
+// with its description, checks every row before the first write and
+// materializes p through the writer. A preparation of this operation that
+// is already durable is continued instead: the rows whose receipt is
+// durable answer from the log, a row that was not written yet is written
+// now through the common writer, and a frame that already landed is not
+// sought again. The result of the writes is checked against the plan while
+// the saved source is still the head of its line; a line that moved leads
+// to the fork, whose own boundary scan reads the site.
 func (w *Workspace) rollbackApply(ctx context.Context, apply SwitchApplyRequest,
 	sourceEntry Entry, sourceKind string) (SwitchApplyOutcome, bool, error) {
-	prepared, found, err := w.rollbackPrepared(ctx, apply.Plan)
+	plan := apply.Plan
+	prepared, found, err := w.rollbackPrepared(ctx, plan)
 	if err != nil {
 		return SwitchApplyOutcome{}, false, err
 	}
 	if !found {
-		if err := w.checkRollbackSite(ctx, apply.Seat, apply.Plan, sourceEntry, sourceKind); err != nil {
+		if err := w.checkRollbackSite(ctx, apply.Seat, plan, sourceEntry, sourceKind); err != nil {
 			return SwitchApplyOutcome{}, false, err
 		}
 		outcome, err := apply.Seat.ApplySwitch(ctx, apply)
 		return outcome, false, err
 	}
-	// The resume continues a preparation whose source was the head of its
-	// line. A line that moved since then refuses it before the site is
-	// read: the candidate cannot land, and nothing is derived from the p
-	// of today.
-	if head, err := w.LineHead(ctx, apply.Plan.SourceV.LineID); err != nil {
-		return SwitchApplyOutcome{}, false, err
-	} else if head != apply.Plan.Source {
-		return SwitchApplyOutcome{}, false, w.rollbackLostLine(apply.Plan, nil)
+	outcome := SwitchApplyOutcome{
+		Prepared: true, PreparedRef: prepared, Rows: plan.Rows, Generation: plan.Generation,
 	}
-	rows := rollbackRows(apply.Plan)
+	if committed, err := w.rollbackCommitted(ctx, plan.Operation); err != nil || committed {
+		// The frame landed before the cut: the commit lane answers the
+		// retry from its record.
+		return outcome, true, err
+	}
+	target, err := w.switchTargetEntries(ctx, plan)
+	if err != nil {
+		return SwitchApplyOutcome{}, false, err
+	}
+	rows, err := w.switchRowsFromPlan(ctx, plan, target)
+	if err != nil {
+		return SwitchApplyOutcome{}, false, err
+	}
 	writes, err := w.rollbackResume(ctx, apply, rows, sourceEntry, sourceKind)
 	if err != nil {
 		return SwitchApplyOutcome{}, false, err
 	}
-	if err := w.checkSwitchResult(ctx, apply, rows); err != nil {
+	outcome.Writes = writes
+	if head, err := w.LineHead(ctx, plan.SourceV.LineID); err != nil {
 		return SwitchApplyOutcome{}, false, err
-	}
-	outcome := SwitchApplyOutcome{
-		Prepared: true, PreparedRef: prepared, Rows: apply.Plan.Rows, Writes: writes,
-		Generation: apply.Plan.Generation,
+	} else if head == plan.Source {
+		if err := w.checkSwitchResult(ctx, apply, rows); err != nil {
+			return SwitchApplyOutcome{}, false, err
+		}
 	}
 	if err := w.rollbackLoad(ctx, apply, &outcome); err != nil {
 		return SwitchApplyOutcome{}, false, err
@@ -436,26 +408,23 @@ func (w *Workspace) rollbackApply(ctx context.Context, apply SwitchApplyRequest,
 	return outcome, true, nil
 }
 
-// rollbackRows are the rows of a plan as the switch application sees them:
-// the action of each row is the one its approval names.
-func rollbackRows(plan SwitchPlan) []switchRow {
-	rows := make([]switchRow, 0, len(plan.Rows))
-	for _, approved := range plan.Rows {
-		action := ""
-		if len(approved.AllowedActions) > 0 {
-			action = approved.AllowedActions[0]
-		}
-		rows = append(rows, switchRow{path: approved.Path, action: action, row: approved})
-	}
-	return rows
+// rollbackCommitted reports whether the commit of a rollback landed.
+func (w *Workspace) rollbackCommitted(ctx context.Context, op OperationID) (bool, error) {
+	committed := false
+	err := w.store.withReadIndex(ctx, func(idx *index) error {
+		_, committed = idx.ext.records[recordKey(string(switchCommitOp(op)), "switch_commit")]
+		return nil
+	})
+	return committed, err
 }
 
 // rollbackResume continues a preparation whose writes may have landed.
 //
 // Every row that changes the site is answered by its durable receipt. A
 // row without a receipt was not written: the live state has to be the
-// state the plan expects, and the write runs now. A receipt that is not
-// verified stops the resume: the write needs the recovery of its own.
+// state the plan expects, and the write runs now with the bytes and the
+// mode the row names. A receipt that is not verified stops the resume: the
+// write needs the recovery of its own.
 func (w *Workspace) rollbackResume(ctx context.Context, apply SwitchApplyRequest, rows []switchRow,
 	sourceEntry Entry, sourceKind string) ([]WriteReceipt, error) {
 	op := switchPrepareOp(apply.Plan.Operation)
@@ -605,7 +574,7 @@ func (w *Workspace) checkRollbackSite(ctx context.Context, seat *Seat, plan Swit
 		return err
 	}
 	live := read.Credential.State
-	if sourceKind == rollbackEntryAbsent {
+	if sourceKind == treeEntryAbsent {
 		if live.Type != fileTypeAbsent {
 			return fmt.Errorf("fileversion: the path %q is present on the site and absent from the saved source: %w",
 				p, ErrStaleRead)
@@ -621,76 +590,183 @@ func (w *Workspace) checkRollbackSite(ctx context.Context, seat *Seat, plan Swit
 	return nil
 }
 
-// The kinds of entry a tree holds at one path.
-const (
-	rollbackEntryRegular   = "regular"
-	rollbackEntryDirectory = "directory"
-	rollbackEntryAbsent    = "absent"
-)
-
-// rollbackEntry looks one path up in the tree of a node by its name path:
-// component by component, a directory where a directory is needed and the
-// file entry at the end. The answer is the file entry, a directory, or
-// nothing: a path under a missing directory, under a file, or a name the
-// last directory does not hold.
-func (w *Workspace) rollbackEntry(ctx context.Context, node NodeID, p string) (Entry, string, error) {
-	parts := strings.Split(p, "/")
-	var entry Entry
-	kind := rollbackEntryAbsent
-	err := w.withProject(ctx, func(idx *index) error {
-		state := idx.nodes[node]
-		if state == nil || state.deleted {
-			return fmt.Errorf("fileversion: node %v: %w", node, ErrNotFound)
+// rollbackLateFork publishes the candidate of a rollback that lost its line.
+//
+// The writes landed and another copy advanced the source line, so the
+// commit refused. The candidate is preserved as the losing copy's exact
+// result: it is installed once as the after-image K on the reserved spare
+// line and pinned by the pending branch record of the fork; the separate
+// boundary scan then reads the site against K, and the terminal frame of
+// the fork publishes the spare line, the binding of the copy and the
+// generation, with the edits that landed after the race in a child of K.
+// The receipt names K. A retry repeats the scan and the frame alone: a
+// failed scan leaves K on its reserved line, the winner untouched and the
+// copy where it was.
+func (w *Workspace) rollbackLateFork(ctx context.Context, s *Seat, plan SwitchPlan, apply SwitchApplyRequest,
+	outcome SwitchApplyOutcome) (RollbackResult, error) {
+	if result, published, err := w.rollbackForkResult(ctx, plan); published || err != nil {
+		return result, err
+	}
+	op := switchPrepareOp(plan.Operation)
+	pending, found, err := w.rollbackPendingBranch(ctx, op)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+	if !found {
+		if pending, err = w.rollbackPinCandidate(ctx, plan); err != nil {
+			return RollbackResult{}, err
 		}
-		read := w.store.treeReader(nil)
-		current := state.root
-		for i, name := range parts {
-			dir, err := read.load(current)
-			if err != nil {
-				return err
-			}
-			if i < len(parts)-1 {
-				at, ok := searchTree(dir, name, true)
-				if !ok {
-					return nil
-				}
-				current = dir[at].Hash
-				continue
-			}
-			if at, ok := searchTree(dir, name, false); ok {
-				entry, kind = dir[at].Entry, rollbackEntryRegular
-				return nil
-			}
-			if _, ok := searchTree(dir, name, true); ok {
-				kind = rollbackEntryDirectory
-			}
+	}
+	_, err = w.ForkLateConflict(ctx, LateForkRequest{
+		Seat: s, CaptureOp: op, Copy: plan.Copy, Scope: plan.Scope, Outcome: "completed",
+	})
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("fileversion: the rollback %q lost the line %v after its writes: "+
+			"the candidate %v stays on the reserved line %v: %w", plan.Operation, plan.SourceV.LineID, pending.K, pending.SpareLine, err)
+	}
+	result, _, err := w.rollbackForkResult(ctx, plan)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+	result.Writes = outcome.Writes
+	return result, nil
+}
+
+// rollbackForkResult returns the fork of a rollback whose terminal frame
+// landed: the receipt names the installed candidate K, and the copy shows
+// K or the boundary child that hangs on it, on the reserved line at the
+// generation the frame grew.
+func (w *Workspace) rollbackForkResult(ctx context.Context, plan SwitchPlan) (RollbackResult, bool, error) {
+	op := switchPrepareOp(plan.Operation)
+	var result RollbackResult
+	found := false
+	err := w.store.withReadIndex(ctx, func(idx *index) error {
+		info, ok := idx.ext.records[recordKey(string(op)+":applied", "applied")]
+		if !ok {
 			return nil
 		}
+		var out AppliedOut
+		if err := decodeCanonicalShape(idx.receipts[receiptKey{info.Op, info.Step}].out, &out); err != nil {
+			return err
+		}
+		pending, ok := idx.pendingForkOf(op)
+		if !ok {
+			return fmt.Errorf("fileversion: the fork of %q published no candidate: %w", plan.Operation, ErrCorruptLog)
+		}
+		result = RollbackResult{
+			SwitchCommitResult: SwitchCommitResult{
+				Commit:     RecordRef{Seq: info.Seq, Op: info.Op, Step: info.Step},
+				Generation: out.Generation, Line: out.Line, Node: out.Node,
+				ResultNode: pending.K, Attachment: switchAttachHead,
+			},
+			Source:      plan.Source,
+			Donor:       plan.Target.NodeID,
+			Path:        plan.Selection.Path,
+			Description: rollbackDescription(plan.Target.NodeID, plan.Selection.Path),
+			Resumed:     true,
+			Forked:      true,
+		}
+		found = true
 		return nil
 	})
 	if err != nil {
-		return Entry{}, "", fmt.Errorf("fileversion: look up %q in the node %v: %w", p, node, err)
+		return RollbackResult{}, false, err
 	}
-	return entry, kind, nil
+	return result, found, nil
 }
 
-// rollbackDescribeOp names the operation of the description of a rollback.
-func rollbackDescribeOp(op OperationID) OperationID { return op + ":describe" }
+// rollbackPendingBranch returns the branch a rollback operation pinned.
+func (w *Workspace) rollbackPendingBranch(ctx context.Context, op OperationID) (pendingFork, bool, error) {
+	var pending pendingFork
+	found := false
+	err := w.withProject(ctx, func(idx *index) error {
+		pending, found = idx.pendingForkOf(op)
+		return nil
+	})
+	return pending, found, err
+}
+
+// rollbackPinCandidate installs the private candidate of a preparation as
+// the after-image of a pending branch.
+//
+// The candidate is the one the preparation pinned: the saved source with the
+// selected path replaced, the donor as its origin and the rollback's
+// description. The pending record installs it as the next node on the
+// reserved spare line and pins it, the saved source and the observation,
+// under the operation of the preparation. Nothing is derived from the p
+// of today.
+func (w *Workspace) rollbackPinCandidate(ctx context.Context, plan SwitchPlan) (pendingFork, error) {
+	op := switchPrepareOp(plan.Operation)
+	var pending pendingFork
+	err := w.withProject(ctx, func(idx *index) error {
+		info, ok := idx.ext.records[recordKey(string(op), "restore_prepared")]
+		if !ok {
+			return fmt.Errorf("fileversion: the rollback %q has no preparation: %w", plan.Operation, ErrNotFound)
+		}
+		var prepared RestorePreparedAsk
+		var reserved RestorePreparedOut
+		if err := idx.receiptInto(info.Op, info.Step, &prepared, &reserved); err != nil {
+			return err
+		}
+		if prepared.ResultI == nil || prepared.ResultI.Kind != "new" || prepared.ResultI.Parent != prepared.P {
+			return fmt.Errorf("fileversion: the preparation of %q installs no candidate on the saved source: %w",
+				plan.Operation, ErrInvalid)
+		}
+		if idx.nextNode == math.MaxUint64 {
+			return fmt.Errorf("fileversion: the node numbers are exhausted: %w", ErrInvalid)
+		}
+		candidate := *prepared.ResultI
+		candidate.NodeID = idx.nextNode
+		ask := &BackupLinePendingAsk{
+			Project:    w.project,
+			Obligation: plan.Obligation,
+			CaptureOp:  op,
+			Copy:       plan.Copy,
+			Head:       prepared.P,
+			PreImage:   prepared.P,
+			SpareLine:  reserved.SpareLine,
+			K:          candidate.NodeID,
+			Observed: Observation{
+				BaseTree: plan.SourceTree, ResultTree: candidate.Tree,
+				ClassificationTree: candidate.Tree, Window: plan.Window,
+			},
+			SaveOp:     plan.SaveOp,
+			PostWindow: plan.Window,
+			OwnerKind:  BackupOwnerSwitch,
+			Candidate:  &candidate,
+		}
+		out := &BackupLinePendingOut{AtUTCns: timeNow().UnixNano()}
+		if _, err := w.appendSwitchRecord(OperationID(string(op)+":pending"), ask, out, nil); err != nil {
+			return err
+		}
+		pending = pendingFork{
+			Obligation: ask.Obligation, CaptureOp: op, Copy: ask.Copy, Head: ask.Head, PreImage: ask.PreImage,
+			SpareLine: ask.SpareLine, K: ask.K, Observed: ask.Observed, SaveOp: ask.SaveOp, PostWindow: ask.PostWindow,
+		}
+		return nil
+	})
+	return pending, err
+}
 
 // rollbackDescription renders the initial description of a rollback
 // result: the donor by its decimal node number and the path, within the
-// bound every description keeps. A path that does not fit is shortened
-// for the display alone; the origin keeps the whole path.
+// bound every description keeps. The path is shown whole when it fits;
+// when it does not, the display alone is shortened and the origin keeps
+// the whole path.
 func rollbackDescription(donor NodeID, p string) string {
 	prefix := fmt.Sprintf("从 v%d 取回 ", donor)
 	return prefix + rollbackDisplayPath(p, maxDescriptionCodePoints-utf8.RuneCountInString(prefix))
 }
 
-// rollbackDisplayPath shortens a path to at most budget code points for
-// the display. The middle components go first: the first two and the last
-// stay, with an ellipsis between. What is still too long is cut from the
-// tail by whole code points, and an ellipsis closes it.
+// rollbackDisplayPath fits a path into budget code points for the display.
+// The whole path is kept when it fits. Otherwise the middle components go
+// first: the first two and the last stay, with an ellipsis between. What
+// is still too long is cut from the tail by whole code points, and an
+// ellipsis closes it.
 func rollbackDisplayPath(p string, budget int) string {
+	if utf8.RuneCountInString(p) <= budget {
+		return p
+	}
 	parts := strings.Split(p, "/")
 	display := p
 	if len(parts) > 3 {
