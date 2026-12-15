@@ -11,6 +11,7 @@ package fileversion
 // commit; and the bound on the description of a long path.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -72,6 +73,34 @@ func (f *rollbackFixture) approve(plan SwitchPlan) (RollbackApproval, error) {
 // rollback rolls one file back under the fixture's approval.
 func (f *rollbackFixture) rollback(op OperationID, donor VersionRef, path string) (RollbackResult, error) {
 	return f.seat.RollbackFile(f.t.Context(), f.request(op, donor, path), f.approve)
+}
+
+// planScope is the frozen scope of the fixture's requests.
+func (f *rollbackFixture) planScope(t *testing.T) ScanScope {
+	t.Helper()
+	scope, err := f.workspace.FrozenScope(f.request("op:scope", f.donor, "a.txt").Rules, nil)
+	requireOK(t, err)
+	return scope
+}
+
+// rollbackAsModel rolls one file back as a model rollback: the consent is
+// the model's, it carries the grant and the call, and the frame binds the
+// direct request. A model rollback queues no notice.
+func (f *rollbackFixture) rollbackAsModel(op OperationID, donor VersionRef, path string, guard RequestAttempt) (RollbackResult, error) {
+	req := f.request(op, donor, path)
+	req.FrontEnd = "model"
+	return f.seat.RollbackFile(f.t.Context(), req, func(plan SwitchPlan) (RollbackApproval, error) {
+		approval, err := f.approve(plan)
+		if err != nil {
+			return approval, err
+		}
+		grant := approval.Grant
+		approval.Consent.Principal = "model"
+		approval.Consent.ModelGrant = &grant
+		approval.Consent.Call = &ToolCall{CallID: "call-1", RegistrationID: "rollback", ToolName: "rollback"}
+		approval.Guard = &guard
+		return approval, nil
+	})
 }
 
 // manifestOfNode lists the entries of one node by path.
@@ -957,5 +986,314 @@ func TestRollbackEqualAbsenceAndPreparedRetry(t *testing.T) {
 			t.Fatalf("the resumed entry wrote a.txt=%q, want the donor's bytes", got)
 		}
 		requireRollbackReceipt(t, f.switchFixture, result, plan, f.donor, "a.txt")
+	})
+}
+
+// lineIDs lists the IDs of the lines a store lists.
+func lineIDs(lines []LineInfo) []LineID {
+	ids := make([]LineID, 0, len(lines))
+	for _, line := range lines {
+		ids = append(ids, line.ID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// rollbackThreadExpectation returns the expectation a ledger records for one thread.
+func rollbackThreadExpectation(ledger LedgerState, thread ThreadRef) (Expectation, bool) {
+	for _, summary := range ledger.Threads {
+		if summary.Namespace == thread.StoreNamespace && summary.ThreadID == thread.ThreadID {
+			return summary.Expectation, true
+		}
+	}
+	return Expectation{}, false
+}
+
+// TestRollbackLostRaceKeepsTheSpareLinePrivateUntilTheFrame covers the
+// pending branch of a rollback that lost its line and then failed its
+// boundary scan: the candidate is a node that stays retrievable and pinned,
+// but the reserved spare line is not published before the terminal frame -
+// it is not listed, nobody commits on it, the copy stays where it was and
+// the winner keeps its head. The retry publishes the line once, with the
+// pinned candidate and not one rebuilt from the p of today. One step later
+// a peer may commit on the published line, and a further retry answers from
+// the frame without replacing that head.
+func TestRollbackLostRaceKeepsTheSpareLinePrivateUntilTheFrame(t *testing.T) {
+	ctx := t.Context()
+	f := newRollbackFixture(t)
+	before, err := f.store.Lines(ctx)
+	requireOK(t, err)
+	var winner NodeID
+	seam, tree := rollbackBeforeCommit, openLiveTree
+	t.Cleanup(func() { rollbackBeforeCommit, openLiveTree = seam, tree })
+	rollbackBeforeCommit = func() {
+		head, err := f.workspace.LineHead(ctx, f.line)
+		requireOK(t, err)
+		winner = commitNode(t, f.store, "op:other-copy", NodeRequest{
+			Line: f.line, Parent: head, Changes: []Change{blobChange("c.txt", "winner", 0o644)},
+		}).ID
+		openLiveTree = func(string) (liveTree, error) { return nil, errors.New("the boundary scan could not open the tree") }
+	}
+	_, err = f.rollback("op:rb", f.donor, "a.txt")
+	if err == nil || !strings.Contains(err.Error(), "boundary scan could not open") {
+		t.Fatalf("the rollback under a failed boundary scan returned %v, want the scan's failure", err)
+	}
+	openLiveTree = tree
+	rollbackBeforeCommit = nil
+	// The candidate is a node, retrievable and pinned, on a line nobody can
+	// see or write: the store lists what it listed before, and a commit on
+	// the reserved line is refused.
+	k := rollbackPinnedBranch(t, f.switchFixture, "op:rb")
+	candidate, err := f.store.Node(ctx, k)
+	requireOK(t, err)
+	after, err := f.store.Lines(ctx)
+	requireOK(t, err)
+	if !slices.Equal(lineIDs(before), lineIDs(after)) {
+		t.Fatalf("the failed scan published a line: before %v after %v", before, after)
+	}
+	if _, err := f.store.CommitNode(ctx, "op:peer", NodeRequest{
+		Line: candidate.Line, Parent: k, Changes: []Change{blobChange("peer", "peer", 0o644)},
+	}); err == nil {
+		t.Fatalf("a peer committed on the unpublished spare line %v", candidate.Line)
+	}
+	if _, err := f.store.Delete(ctx, "op:delete-candidate", DeleteRequest{Nodes: []NodeID{k}}); !errors.Is(err, ErrProtected) {
+		t.Fatalf("deleting the pinned candidate returned %v, want a protected refusal", err)
+	}
+	if copy := copyOfLedger(t, f.switchFixture); copy.Generation != 1 || copy.Node != f.base.NodeID {
+		t.Fatalf("the failed scan moved the copy to generation %d at %v", copy.Generation, copy.Node)
+	}
+	if head := head5(t, f.switchFixture); head != winner {
+		t.Fatalf("the failed scan moved the source line to %v, want the winner %v", head, winner)
+	}
+	// Today's p changes and the tree is swept: the retry publishes the
+	// pinned candidate as it was, never one rebuilt from the p of today.
+	pinned := rollbackPinnedCandidate(t, f.switchFixture, "op:rb")
+	writeFile(t, f.root, "a.txt", "today")
+	if _, err := f.store.Sweep(ctx); err != nil {
+		t.Fatalf("the sweep returned %v", err)
+	}
+	result, err := f.rollback("op:rb", f.donor, "a.txt")
+	requireOK(t, err)
+	if !result.Forked || result.ResultNode != k || result.Generation != 2 || result.Line != candidate.Line {
+		t.Fatalf("the retry published %+v, want the pinned candidate %v on the reserved line %v", result, k, candidate.Line)
+	}
+	if nodeTreeHash(t, f.store, k) != pinned.Tree {
+		t.Fatal("the retry rebuilt the candidate from the p of today")
+	}
+	lines, err := f.store.Lines(ctx)
+	requireOK(t, err)
+	var spare *LineInfo
+	for i := range lines {
+		if lines[i].ID == result.Line {
+			spare = &lines[i]
+		}
+	}
+	if spare == nil || spare.Head != result.Node || spare.Name == "" {
+		t.Fatalf("the published spare is %+v, want the head at %v", spare, result.Node)
+	}
+	if copy := copyOfLedger(t, f.switchFixture); copy.Generation != 2 || copy.Line != result.Line || copy.Node != result.Node {
+		t.Fatalf("the ledger shows the copy at generation %d on line %v at %v", copy.Generation, copy.Line, copy.Node)
+	}
+	if head := head5(t, f.switchFixture); head != winner {
+		t.Fatalf("the retry moved the source line to %v, want the winner %v", head, winner)
+	}
+	if countRecords(t, f.store, "backup_line_pending") != 1 || countRecords(t, f.store, "applied") != 1 {
+		t.Fatalf("%d pending records and %d frames, want 1 and 1", countRecords(t, f.store, "backup_line_pending"), countRecords(t, f.store, "applied"))
+	}
+	// One step later: a peer commits on the published line, and a further
+	// retry answers from the frame without replacing that head.
+	peer, err := f.store.CommitNode(ctx, "op:peer", NodeRequest{
+		Line: result.Line, Parent: result.Node, Changes: []Change{blobChange("peer", "peer", 0o644)},
+	})
+	requireOK(t, err)
+	again, err := f.rollback("op:rb", f.donor, "a.txt")
+	requireOK(t, err)
+	if again.Node != result.Node || again.ResultNode != k || !again.Forked {
+		t.Fatalf("the retry after the peer's commit answered %+v, want the published fork", again)
+	}
+	if head, err := f.workspace.LineHead(ctx, result.Line); err != nil || head != peer.ID {
+		t.Fatalf("the spare line's head is %v (%v), want the peer's %v", head, err, peer.ID)
+	}
+}
+
+// TestRollbackLostRaceBindsTheActorAndQueuesTheNotice covers the frame that
+// publishes a rollback that lost its line: the copy and the expectation of
+// the thread that asked move together, and a UI rollback queues its notice
+// in the same frame - one notice, found by the delivery lane's fold, with
+// the facts of the binding it landed in; a retry queues nothing again. A
+// model rollback moves the expectation and queues no notice.
+func TestRollbackLostRaceBindsTheActorAndQueuesTheNotice(t *testing.T) {
+	ctx := t.Context()
+	thread := ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}
+	race := func(t *testing.T, f *rollbackFixture) {
+		seam := rollbackBeforeCommit
+		t.Cleanup(func() { rollbackBeforeCommit = seam })
+		rollbackBeforeCommit = func() {
+			head, err := f.workspace.LineHead(ctx, f.line)
+			requireOK(t, err)
+			commitNode(t, f.store, "op:other-copy", NodeRequest{
+				Line: f.line, Parent: head, Changes: []Change{blobChange("c.txt", "winner", 0o644)},
+			})
+			writeFile(t, f.root, "b.txt", "newer")
+		}
+	}
+	t.Run("a UI fork moves the expectation and queues its notice in the frame", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		race(t, f)
+		result, err := f.rollback("op:rb", f.donor, "a.txt")
+		requireOK(t, err)
+		if !result.Forked {
+			t.Fatal("the rollback that lost its line reported no fork")
+		}
+		ledger, err := f.workspace.ReadLedger(ctx)
+		requireOK(t, err)
+		want := Expectation{CopyID: "copy-1", ExpectedLine: result.Line, ExpectedGeneration: 2, AnchorNode: result.Node}
+		if got, ok := rollbackThreadExpectation(ledger, thread); !ok || got != want {
+			t.Fatalf("the thread expects %+v (%t), want %+v", got, ok, want)
+		}
+		if copy := copyOfLedger(t, f.switchFixture); copy.Generation != 2 || copy.Line != result.Line || copy.Node != result.Node {
+			t.Fatalf("the ledger shows the copy at generation %d on line %v at %v", copy.Generation, copy.Line, copy.Node)
+		}
+		id := string(ChildOperationID("op:rb", "ui-notice", 0))
+		if !slices.Equal(ledger.Notifications, []string{id}) {
+			t.Fatalf("the notices are %v, want [%s]", ledger.Notifications, id)
+		}
+		copy := copyOfLedger(t, f.switchFixture)
+		var frame noticeFrame
+		requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
+			if frames := idx.outboxStateOf().frames; len(frames) != 1 {
+				return fmt.Errorf("the delivery lane folds %d notice frames, want 1", len(frames))
+			}
+			var err error
+			frame, err = idx.noticeFrameOf(RecordRef{Op: "op:rb:prepare:applied", Step: "applied"})
+			return err
+		}))
+		item := frame.item
+		if item.OperationID != "op:rb" || item.Thread != thread || item.CopyID != "copy-1" || item.Generation != 2 ||
+			item.OldLine != f.line || item.NewLine != result.Line || item.TargetNode != f.donor.NodeID || item.ChangedCount != 1 ||
+			item.NotificationID != id || item.TemplateVersion != switchNoticeTemplate {
+			t.Fatalf("the notice holds %+v", item)
+		}
+		if text, err := renderSwitchNotice(operationProject, copy.Code, &item); err != nil || text != item.ExactText {
+			t.Fatalf("the notice text %q does not render from its facts: %v", item.ExactText, err)
+		}
+		if countRecords(t, f.store, "applied") != 1 {
+			t.Fatalf("%d frames landed", countRecords(t, f.store, "applied"))
+		}
+		// A retry answers from the frame and queues nothing again.
+		rollbackBeforeCommit = nil
+		again, err := f.rollback("op:rb", f.donor, "a.txt")
+		requireOK(t, err)
+		if again.Node != result.Node || !again.Forked {
+			t.Fatalf("the retry answered %+v, want the published fork", again)
+		}
+		ledger, err = f.workspace.ReadLedger(ctx)
+		requireOK(t, err)
+		if !slices.Equal(ledger.Notifications, []string{id}) || countRecords(t, f.store, "applied") != 1 {
+			t.Fatalf("the retry queued %v with %d frames", ledger.Notifications, countRecords(t, f.store, "applied"))
+		}
+		// One step later: the delivery lane hands the notice over exactly
+		// once and the queue is empty afterwards.
+		calls := 0
+		deliver := func(ctx context.Context, queued OutboxItem) (DeliveryReceipt, error) {
+			calls++
+			if queued.NotificationID != id || queued.ExactText != item.ExactText {
+				t.Fatalf("the callback received %+v, want the notice of the frame", queued)
+			}
+			return noticeReceipt(queued, "q-fork"), nil
+		}
+		delivered, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns"}, deliver)
+		requireOK(t, err)
+		if delivered.Outcome != DeliveryDone || delivered.Head == nil || delivered.Head.Notice.NotificationID != id || calls != 1 {
+			t.Fatalf("the delivery of the fork's notice is %+v after %d calls", delivered, calls)
+		}
+		empty, err := f.workspace.DeliverNext(ctx, DeliveryRequest{CopyID: "copy-1", Namespace: "ns"}, deliver)
+		requireOK(t, err)
+		if empty.Outcome != DeliveryEmpty || calls != 1 {
+			t.Fatalf("a second delivery is %+v after %d calls, want an empty queue", empty, calls)
+		}
+	})
+	t.Run("a notice that does not name the binding is refused before the frame", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		race(t, f)
+		// The scan fails once: the candidate is pinned, and the frame is
+		// still to come. A frame that carries a notice naming another
+		// generation, another thread or a count the log does not prove is
+		// refused whole, and the branch stays pending for the real frame.
+		tree := openLiveTree
+		rollbackBeforeCommit = func() {
+			head, err := f.workspace.LineHead(ctx, f.line)
+			requireOK(t, err)
+			commitNode(t, f.store, "op:other-copy", NodeRequest{
+				Line: f.line, Parent: head, Changes: []Change{blobChange("c.txt", "winner", 0o644)},
+			})
+			openLiveTree = func(string) (liveTree, error) { return nil, errors.New("the boundary scan could not open the tree") }
+		}
+		_, err := f.rollback("op:rb", f.donor, "a.txt")
+		if err == nil || !strings.Contains(err.Error(), "boundary scan could not open") {
+			t.Fatalf("the rollback under a failed boundary scan returned %v", err)
+		}
+		openLiveTree = tree
+		rollbackBeforeCommit = nil
+		k := rollbackPinnedBranch(t, f.switchFixture, "op:rb")
+		id := string(ChildOperationID("op:rb", "ui-notice", 0))
+		base := OutboxItem{
+			OperationID: "op:rb", Thread: thread, CopyID: "copy-1", Generation: 2,
+			OldLine: f.line, NewLine: 3, TargetNode: f.donor.NodeID, ChangedCount: 1,
+			TemplateVersion: switchNoticeTemplate, NotificationID: id,
+		}
+		for _, c := range []struct {
+			name   string
+			mutate func(*OutboxItem)
+		}{
+			{"another generation", func(n *OutboxItem) { n.Generation = 3 }},
+			{"another thread", func(n *OutboxItem) { n.Thread = ThreadRef{StoreNamespace: "ns", ThreadID: "th-2"} }},
+			{"another line", func(n *OutboxItem) { n.NewLine = f.line }},
+			{"a count the log does not prove", func(n *OutboxItem) { n.ChangedCount = 2 }},
+			{"a key not derived from its destination", func(n *OutboxItem) { n.IdempotencyKey = "k" }},
+		} {
+			bad := base
+			c.mutate(&bad)
+			bad.IdempotencyKey = switchNoticeKey(operationProject, bad.Thread, bad.NotificationID)
+			if c.name == "a key not derived from its destination" {
+				bad.IdempotencyKey = "k"
+			}
+			bad.ExactText, err = renderSwitchNotice(operationProject, copyOfLedger(t, f.switchFixture).Code, &bad)
+			requireOK(t, err)
+			_, err = f.workspace.ForkLateConflict(ctx, LateForkRequest{
+				Seat: f.seat, CaptureOp: "op:rb:prepare", Copy: f.state, Scope: f.planScope(t), Outcome: "completed", Notice: &bad,
+			})
+			if err == nil {
+				t.Fatalf("a notice naming %s landed in the frame", c.name)
+			}
+			if countRecords(t, f.store, "applied") != 0 || copyOfLedger(t, f.switchFixture).Generation != 1 {
+				t.Fatalf("a refused frame left %d frames at generation %d", countRecords(t, f.store, "applied"), copyOfLedger(t, f.switchFixture).Generation)
+			}
+		}
+		// The real frame still publishes the pinned candidate.
+		result, err := f.rollback("op:rb", f.donor, "a.txt")
+		requireOK(t, err)
+		if !result.Forked || result.ResultNode != k || countRecords(t, f.store, "applied") != 1 {
+			t.Fatalf("the retry published %+v, want the pinned candidate %v once", result, k)
+		}
+	})
+	t.Run("a model fork moves the expectation and queues no notice", func(t *testing.T) {
+		f := newRollbackFixture(t)
+		race(t, f)
+		guard := RequestAttempt{HostRunNo: 1, Thread: thread, Round: 1, Attempt: 1}
+		result, err := f.rollbackAsModel("op:rb", f.donor, "a.txt", guard)
+		requireOK(t, err)
+		if !result.Forked {
+			t.Fatal("the model rollback that lost its line reported no fork")
+		}
+		ledger, err := f.workspace.ReadLedger(ctx)
+		requireOK(t, err)
+		want := Expectation{CopyID: "copy-1", ExpectedLine: result.Line, ExpectedGeneration: 2, AnchorNode: result.Node}
+		if got, ok := rollbackThreadExpectation(ledger, thread); !ok || got != want {
+			t.Fatalf("the thread expects %+v (%t), want %+v", got, ok, want)
+		}
+		if len(ledger.Notifications) != 0 {
+			t.Fatalf("a model fork queued %v", ledger.Notifications)
+		}
 	})
 }

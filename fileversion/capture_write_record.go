@@ -150,7 +150,10 @@ func (idx *index) planBackupLinePending(r record, ask *BackupLinePendingAsk, _ *
 	}
 	// A rollback owns its branch through a switch preparation: its candidate
 	// is still a private tree, so the record installs it as the pinned K on
-	// the reserved spare line. A capture's K is a node already.
+	// the reserved spare line. That line stays private while the preparation
+	// holds its reservation - unlisted and unwritable - and the terminal
+	// frame publishes it. A capture's K is a node on its reserved line
+	// already.
 	var candidate *indexNodeState
 	var line LineInfo
 	if ask.OwnerKind == BackupOwnerSwitch {
@@ -179,6 +182,65 @@ func (idx *index) planBackupLinePending(r record, ask *BackupLinePendingAsk, _ *
 	}, nil
 }
 
+// checkAppliedNotice checks the notice the frame of a switch's fork queues
+// against the binding it lands in, the preparation it answers and the
+// writes that operation proved: the facts the switch commit checks as well.
+func (idx *index) checkAppliedNotice(ask *AppliedAsk, out *AppliedOut, records *switchCommitRecords, switchOps []string) error {
+	item, bind := ask.Outbox, ask.BindingEffect
+	if records == nil || bind == nil {
+		return fmt.Errorf("the notice %q has no switch preparation or binding to land in", item.NotificationID)
+	}
+	copyState, ok := idx.ext.copies[bind.CopyID]
+	if !ok {
+		return fmt.Errorf("the copy %q of the notice is not registered", bind.CopyID)
+	}
+	if item.OperationID != OperationID(records.requestOp) || item.Thread != bind.Thread || item.CopyID != bind.CopyID ||
+		item.Generation != out.Generation || item.OldLine != copyState.Line || item.NewLine != out.Line {
+		return fmt.Errorf("the notice does not name the binding it is stored in")
+	}
+	if item.TargetNode != records.prepared.TargetV.NodeID {
+		return fmt.Errorf("the notice names the target %v, the preparation selected %v",
+			item.TargetNode, records.prepared.TargetV.NodeID)
+	}
+	if item.ChangedCount != idx.switchWritesProved(switchOps) {
+		return fmt.Errorf("the notice counts %d changed items, the log proves %d writes", item.ChangedCount, idx.switchWritesProved(switchOps))
+	}
+	if item.NotificationID != string(ChildOperationID(item.OperationID, "ui-notice", 0)) {
+		return fmt.Errorf("the notice ID is not the one of its operation")
+	}
+	project := idx.projectName()
+	if item.IdempotencyKey != switchNoticeKey(project, item.Thread, item.NotificationID) {
+		return fmt.Errorf("the notice key does not derive from its destination")
+	}
+	text, err := renderSwitchNotice(project, copyState.Code, item)
+	if err != nil {
+		return err
+	}
+	if text != item.ExactText {
+		return fmt.Errorf("the notice text does not render from its facts")
+	}
+	return idx.checkNoticeAssignment(item)
+}
+
+// switchWritesProved counts the verified write receipts of a switch's
+// preparation among the operations its commit releases.
+func (idx *index) switchWritesProved(switchOps []string) int64 {
+	var proved int64
+	for _, stored := range idx.receipts {
+		if stored.kind != writePurposeReceipt {
+			continue
+		}
+		var receipt ActualWriteAsk
+		if err := decodeCanonicalShape(stored.ask, &receipt); err != nil || receipt.Status != writeStatusVerified {
+			continue
+		}
+		if slices.Contains(switchOps, writeOpID(receipt.OwnerOp, writePurposeIntent, receipt.Ordinal)) {
+			proved++
+		}
+	}
+	return proved
+}
+
 // rollbackCandidateOf checks the candidate a rollback's pending record
 // installs against the preparation that pinned it and builds the node and
 // the line the record creates.
@@ -186,8 +248,9 @@ func (idx *index) planBackupLinePending(r record, ask *BackupLinePendingAsk, _ *
 // The candidate is the pinned image of the preparation: the next node, a
 // child of the saved source with the pinned tree, the donor as its origin
 // and the rollback's description, installed as the head of the reserved
-// spare line. The line is still the next allocation and nobody took its
-// ID while the preparation held it.
+// spare line. The line is still the next allocation and nobody took its ID
+// while the preparation held it; it stays private, and so unwritable, until
+// the terminal frame releases the preparation's reservation.
 func (idx *index) rollbackCandidateOf(ask *BackupLinePendingAsk, seq uint64) (*indexNodeState, LineInfo, error) {
 	info, ok := idx.ext.records[recordKey(string(ask.CaptureOp), "restore_prepared")]
 	if !ok {
@@ -240,6 +303,22 @@ func (idx *index) rollbackCandidateOf(ask *BackupLinePendingAsk, seq uint64) (*i
 	return state, LineInfo{ID: ask.SpareLine, Name: name, Head: ask.K}, nil
 }
 
+// switchForkSpareOwn reports whether the spare line of a rollback's fork is
+// still the branch's own: it exists, its head is the pinned K, and the
+// preparation still holds its reservation. A head another copy moved means
+// a peer got there first, and a fork never replaces a peer's head. A
+// capture's fork owns no reservation and is not checked here.
+func (idx *index) switchForkSpareOwn(owner OperationID, spare LineID, k NodeID) bool {
+	if _, isSwitch := idx.ext.records[recordKey(string(owner), "restore_prepared")]; !isSwitch {
+		return true
+	}
+	line, exists := idx.lines[spare]
+	if !exists || line.Head != k {
+		return false
+	}
+	return idx.ext.resPins[reservationLine+"/"+lineReservationID(spare)] != nil
+}
+
 // planApplied lands one stopped and unapplied preparation. It installs the
 // nodes, advances the selected line, updates the binding and performs the
 // transfers in one frame.
@@ -251,12 +330,13 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 	// holders, its request and its write intents give way to the frame.
 	var switchOps []string
 	var requestOp string
+	var records *switchCommitRecords
 	if info, ok := idx.ext.records[recordKey(string(ask.CaptureOp), "restore_prepared")]; ok {
-		records, err := idx.readSwitchCommitRecords(RecordRef{Seq: info.Seq, Op: info.Op, Step: info.Step})
+		found, err := idx.readSwitchCommitRecords(RecordRef{Seq: info.Seq, Op: info.Op, Step: info.Step})
 		if err != nil {
 			return recordRefs{}, nil, err
 		}
-		switchOps, requestOp = idx.switchReleaseOps(records, nil, nil), records.requestOp
+		records, switchOps, requestOp = found, idx.switchReleaseOps(found, nil, nil), found.requestOp
 	}
 	switch ask.Route {
 	case "normal", "backup":
@@ -268,6 +348,13 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 	}
 	if ask.Route == "backup" && (ask.SpareLine == nil || *ask.SpareLine == 0) {
 		return recordRefs{}, nil, fmt.Errorf("the backup route names no spare line")
+	}
+	// The fork of a switch preparation publishes its reserved spare line
+	// here and nowhere earlier: the line is still the next allocation and
+	// exists as no line.
+	switchFork := requestOp != ""
+	if !idx.switchForkSpareOwn(ask.CaptureOp, out.Line, ask.K) {
+		return recordRefs{}, nil, fmt.Errorf("the head of the spare line %v is not the pinned candidate %v: %w", out.Line, ask.K, ErrBusy)
 	}
 	var chain appliedChain
 	if ask.Route == "normal" {
@@ -320,12 +407,29 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 	if prepared, ok := idx.preparedAskOf(ask.CaptureOp); ok {
 		refs.Objects = append(refs.Objects, rootHash(prepared.PreImage.Tree)...)
 	}
+	// A notice a UI fork queues lands with the binding of its frame, under
+	// the holder key of its identifier until the delivery confirms it.
+	if ask.Outbox != nil {
+		if ask.BindingEffect == nil {
+			return recordRefs{}, nil, fmt.Errorf("the notice %q has no binding to land in", ask.Outbox.NotificationID)
+		}
+		if err := idx.checkAppliedNotice(ask, out, records, switchOps); err != nil {
+			return recordRefs{}, nil, err
+		}
+		refs.Extra = append(refs.Extra, holderRefs{
+			Key:  outboxHolderKey(ask.Outbox.NotificationID),
+			Refs: recordRefs{Nodes: []NodeID{ask.Outbox.TargetNode}},
+		})
+	}
 	return refs, func() {
 		for _, node := range chain.nodes {
 			idx.nodes[node.id] = node.state
 		}
 		idx.nextNode += NodeID(len(chain.nodes))
 		if chain.head != 0 {
+			// The spare line of a switch's fork becomes public here, when
+			// the holders of its preparation give way below; its head moves
+			// to the node the frame publishes.
 			line := idx.lines[chain.line]
 			line.Head = chain.head
 			idx.lines[chain.line] = line
@@ -338,6 +442,12 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 				}
 				copyState.Line = out.Line
 				copyState.Node = out.Node
+			}
+			// The fork of a switch is the whole binding of that switch: the
+			// thread that asked moves with its copy. A capture's thread
+			// moves when its obligation finishes.
+			if switchFork {
+				idx.ext.threads[threadKey(ask.BindingEffect.Thread)] = ask.BindingEffect.ExpectedAfter
 			}
 		}
 		if ask.Route == "backup" {

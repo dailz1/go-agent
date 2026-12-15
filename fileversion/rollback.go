@@ -647,8 +647,12 @@ func (w *Workspace) rollbackLateFork(ctx context.Context, s *Seat, plan SwitchPl
 			return RollbackResult{}, err
 		}
 	}
+	notice, err := w.rollbackForkNotice(ctx, plan, apply, outcome, pending.SpareLine)
+	if err != nil {
+		return RollbackResult{}, err
+	}
 	_, err = w.ForkLateConflict(ctx, LateForkRequest{
-		Seat: s, CaptureOp: op, Copy: plan.Copy, Scope: plan.Scope, Outcome: "completed",
+		Seat: s, CaptureOp: op, Copy: plan.Copy, Scope: plan.Scope, Outcome: "completed", Notice: notice,
 	})
 	if err != nil {
 		return RollbackResult{}, fmt.Errorf("fileversion: the rollback %q lost the line %v after its writes: "+
@@ -660,6 +664,41 @@ func (w *Workspace) rollbackLateFork(ctx context.Context, s *Seat, plan SwitchPl
 	}
 	result.Writes = outcome.Writes
 	return result, nil
+}
+
+// rollbackForkNotice renders the notice a UI rollback queues with the
+// binding of its fork: the facts of the binding the frame lands, rendered
+// once here and checked again by the frame against the copy and the writes.
+// A model rollback queues none and gets the same facts for its result.
+func (w *Workspace) rollbackForkNotice(ctx context.Context, plan SwitchPlan, apply SwitchApplyRequest,
+	outcome SwitchApplyOutcome, spare LineID) (*OutboxItem, error) {
+	facts := &OutboxItem{
+		OperationID: plan.Operation, Thread: plan.Thread, CopyID: plan.Copy.CopyID,
+		Generation: plan.Generation + 1, OldLine: plan.SourceV.LineID, NewLine: spare,
+		TargetNode: plan.Target.NodeID, ChangedCount: int64(len(outcome.Writes)), TemplateVersion: switchNoticeTemplate,
+	}
+	err := w.store.withReadIndex(ctx, func(idx *index) error {
+		copyState, ok := idx.ext.copies[plan.Copy.CopyID]
+		if !ok {
+			return fmt.Errorf("fileversion: the copy %q is not registered: %w", plan.Copy.CopyID, ErrNotFound)
+		}
+		facts.OldLine = copyState.Line
+		text, err := renderSwitchNotice(w.project, copyState.Code, facts)
+		if err != nil {
+			return err
+		}
+		facts.ExactText = text
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if apply.Consent.Principal != switchPrincipalUI {
+		return nil, nil
+	}
+	facts.NotificationID = string(ChildOperationID(plan.Operation, "ui-notice", 0))
+	facts.IdempotencyKey = switchNoticeKey(w.project, plan.Thread, facts.NotificationID)
+	return facts, nil
 }
 
 // rollbackForkResult returns the fork of a rollback whose terminal frame

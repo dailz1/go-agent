@@ -15,11 +15,16 @@ type ManifestEntry struct {
 	Entry
 }
 
-// Lines lists every line with its name and current head.
+// Lines lists every published line with its name and current head. A line
+// a pending switch preparation reserved stays private until the frame of
+// that preparation publishes it.
 func (s *Store) Lines(ctx context.Context) ([]LineInfo, error) {
 	var lines []LineInfo
 	err := s.withReadIndex(ctx, func(idx *index) error {
 		for _, line := range idx.lines {
+			if idx.ext.resPins[reservationLine+"/"+lineReservationID(line.ID)] != nil {
+				continue
+			}
 			lines = append(lines, line)
 		}
 		slices.SortFunc(lines, func(a, b LineInfo) int {

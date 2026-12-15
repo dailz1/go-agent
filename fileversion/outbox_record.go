@@ -66,6 +66,12 @@ func (idx *index) outboxStateOf() outboxState {
 				continue
 			}
 			state.frames = append(state.frames, noticeFrame{ref: ref, seq: stored.seq, item: *ask.Bind.Outbox})
+		case "applied":
+			var ask AppliedAsk
+			if err := decodeCanonicalShape(stored.ask, &ask); err != nil || ask.Outbox == nil {
+				continue
+			}
+			state.frames = append(state.frames, noticeFrame{ref: ref, seq: stored.seq, item: *ask.Outbox})
 		case "outbox_pause":
 			var ask OutboxPauseAsk
 			if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
@@ -161,6 +167,12 @@ func (idx *index) noticeFrameOf(ref RecordRef) (noticeFrame, error) {
 			return noticeFrame{}, err
 		}
 		item = ask.Bind.Outbox
+	case "applied":
+		var ask AppliedAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			return noticeFrame{}, err
+		}
+		item = ask.Outbox
 	default:
 		return noticeFrame{}, fmt.Errorf("the notification owner is a %s record", info.Kind)
 	}

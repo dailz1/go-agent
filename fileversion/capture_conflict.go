@@ -300,6 +300,10 @@ type LateForkRequest struct {
 	// Replacements are the save duties of the new generation: one per
 	// program that carries an uncleared dirty version.
 	Replacements []ForkReplacement
+
+	// Notice is the notice a UI switch that lost its line queues with the
+	// binding of the frame. A capture and a model switch pass none.
+	Notice *OutboxItem
 }
 
 // LateForkResult is what the late fork published.
@@ -443,6 +447,7 @@ func (w *Workspace) forkLateConflict(idx *index, req LateForkRequest, boundary f
 			},
 		},
 		Transfers: transfers,
+		Outbox:    req.Notice,
 	}
 	out := &AppliedOut{
 		AtUTCns: timeNow().UnixNano(), NewNodes: newNodes,

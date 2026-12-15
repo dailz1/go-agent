@@ -1470,6 +1470,14 @@ func (idx *index) priorNotices() ([]OutboxItem, error) {
 			if ask.Bind.Outbox != nil {
 				out = append(out, *ask.Bind.Outbox)
 			}
+		case "applied":
+			var ask AppliedAsk
+			if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+				return nil, err
+			}
+			if ask.Outbox != nil {
+				out = append(out, *ask.Outbox)
+			}
 		}
 	}
 	return out, nil

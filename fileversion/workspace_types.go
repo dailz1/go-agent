@@ -1595,6 +1595,9 @@ type AppliedAsk struct {
 	VisibleImage        NodeImage    `json:"visibleImage"`
 	BindingEffect       *BindEffect  `json:"bindingEffect"`
 	Transfers           []Transfer   `json:"transfers"`
+	// Outbox is the notice a UI switch that lost its line queues with the
+	// binding of this frame. A capture and a model switch queue none.
+	Outbox *OutboxItem `json:"outbox,omitempty"`
 }
 
 // AppliedOut is the out of a applied record.

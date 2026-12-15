@@ -139,6 +139,12 @@ func (s *Store) nodePublish(ctx context.Context, op string, r NodeRequest, ask [
 				return fmt.Errorf("fileversion: the line name %q is reserved by a pending switch preparation: %w", r.NewLine, ErrBusy)
 			}
 		}
+		// A line a pending switch preparation reserved is private until its
+		// frame publishes it: the candidate a rollback pinned on it is not a
+		// head anybody else writes on.
+		if r.Line != 0 && s.idx.ext.resPins[reservationLine+"/"+lineReservationID(r.Line)] != nil {
+			return fmt.Errorf("fileversion: the line %v is reserved by a pending switch preparation: %w", r.Line, ErrBusy)
+		}
 		encoded, err := encodeCanonical(out)
 		if err != nil {
 			return err
