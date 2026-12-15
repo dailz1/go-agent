@@ -1,17 +1,22 @@
 // Command fileversion is the reference wiring of the file-versioning
-// satellite's confined staging area.
+// satellite: the confined staging area, the managed session, the
+// known-target edit tool, the confined shell, the approval flow and the
+// fake modeling program.
 //
 // The program dispatches the re-exec roles on its first line, before any
 // ordinary host initialization: a process that was re-executed into the
 // sandbox is a staging role, and it must never fall through into an
 // ordinary session. The probe subcommand reports what this machine can
-// confine.
+// confine. The run subcommand opens one managed session over a managed
+// directory and serves the prompts of the owner until the owner leaves.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 
@@ -57,6 +62,8 @@ func run(args []string) int {
 	switch args[0] {
 	case "probe":
 		return runProbe(args[1:])
+	case "run":
+		return runSession(args[1:])
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return 0
@@ -69,7 +76,33 @@ func run(args []string) int {
 
 // usage prints the subcommands.
 func usage(w *os.File) {
-	fmt.Fprintln(w, "usage: fileversion [probe [-writable]]")
+	fmt.Fprintln(w, "usage: fileversion [probe [-writable] | run -workspace DIR [options]]")
+	fmt.Fprintln(w, "run options: -repository DIR -registry FILE -store DIR -slot DIR -project NAME -copy ID -thread ID")
+	fmt.Fprintln(w, "             -quota BYTES -max-iter N -codemode-paths a,b ; OPENAI_API_KEY, OPENAI_MODEL, OPENAI_BASE_URL")
+}
+
+// runSession opens one managed session and serves the prompts of the
+// owner. An interrupt ends the serving; the savepoint of the round in
+// flight is still waited for.
+func runSession(args []string) int {
+	settings, err := parseRunSettings(args)
+	if errors.Is(err, errHelp) {
+		usage(os.Stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fileversion:", err)
+		usage(os.Stderr)
+		return 2
+	}
+	provider, err := settings.provider()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fileversion:", err)
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	return serve(ctx, settings, provider, os.Stdin, os.Stdout)
 }
 
 // runProbe reports the capability probe's answer for this machine.
