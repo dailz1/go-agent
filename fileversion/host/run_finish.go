@@ -77,6 +77,63 @@ func (r *Run) establish(ctx context.Context, witness string) error {
 	return nil
 }
 
+// dutySwitched reports whether a switch commit moved the copy of the duty
+// of the run. The ledger decides: a latch the host set on its own is not
+// a switched duty.
+func (r *Run) dutySwitched(ctx context.Context) (bool, error) {
+	r.mu.Lock()
+	duty := r.obligation
+	r.mu.Unlock()
+	if duty.Obligation == "" {
+		return false, nil
+	}
+	var switched bool
+	err := r.session.withProject(func() error {
+		var err error
+		switched, err = r.session.workspace.DutySwitched(ctx, duty.Obligation)
+		return err
+	})
+	return switched, err
+}
+
+// closeSwitchedDuty closes the duty of a run whose reply switched the copy.
+//
+// The switch commit moved the copy of the duty and is the file side of
+// the run: the duty was established and its run joined, and it closes
+// with the switched reason instead of a savepoint. An end scan against
+// the opening of the run would read the switched tree as a change and
+// move the line the switch left where it was. A failure is a save
+// failure: the duty stays open for the recovery, and nothing is saved
+// over the switched tree.
+func (r *Run) closeSwitchedDuty(ctx context.Context) {
+	r.mu.Lock()
+	duty := r.obligation
+	r.mu.Unlock()
+	if duty.Obligation == "" {
+		return
+	}
+	state, err := r.session.copyState(ctx)
+	if err != nil {
+		r.setSaveError(err)
+		return
+	}
+	err = r.session.withProject(func() error {
+		return r.session.workspace.CloseObligation(ctx, fileversion.CloseObligationRequest{
+			Operation:  r.finishOperation(duty),
+			Obligation: duty.Obligation,
+			Owner:      duty.Owner,
+			LastC:      state,
+			SaveOp:     fileversion.SaveOperation(duty.Obligation),
+			Reason:     fileversion.FinishSwitched,
+		})
+	})
+	if err != nil {
+		r.setSaveError(err)
+		return
+	}
+	r.setSavepoint(SavepointResult{Reason: "a reply switched lines: the switch commit is the file side of the run"})
+}
+
 // markEstablished records that the invocation entered the session.
 func (r *Run) markEstablished() {
 	r.mu.Lock()
@@ -221,7 +278,13 @@ func (r *Run) finish(ctx context.Context, class string) {
 		}
 		r.closeDuty(work, reason)
 	}
-	r.publishSavepoint(work)
+	if switched, err := r.dutySwitched(work); err != nil {
+		r.setSaveError(err)
+	} else if !switched {
+		r.publishSavepoint(work)
+	} else {
+		r.closeSwitchedDuty(work)
+	}
 	// The description of the round goes on the node the run installed.
 	// The nodes the run inherited keep the description they have.
 	r.describeRound(work, class)

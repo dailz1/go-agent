@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dailz1/go-agent/agent"
+	"github.com/dailz1/go-agent/fileversion"
 	"github.com/dailz1/go-agent/llm"
 	"github.com/dailz1/go-agent/store"
 	"github.com/dailz1/go-agent/tool"
@@ -134,6 +135,14 @@ type Config struct {
 
 	// ScanTimeout bounds one full scan of the workspace.
 	ScanTimeout time.Duration
+
+	// Capacity declares the arenas the reservations of a switch, a rollback
+	// and a materialization allocate in: where the placeholders of the
+	// workspace class and of the recovery space live and what budget they
+	// hold. A config that names none gets two directories beside the
+	// workspace with no budget of their own; the limits of every operation
+	// still bound its writes.
+	Capacity *fileversion.CapacityPlan
 }
 
 // RunRequest is one managed run's request. It carries no arbitrary

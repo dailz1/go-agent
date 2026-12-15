@@ -122,6 +122,11 @@ type OperationStatus struct {
 
 	// Err is the failure of the operation, if it failed.
 	Err error
+
+	// Text is the rendered fact line of a committed switch or rollback:
+	// the same facts the notice of the owner carries and the same format
+	// the model reads as its tool result.
+	Text string
 }
 
 // RecoveryReport is what a recovery found and what it still needs.

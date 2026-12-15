@@ -193,16 +193,17 @@ func (r *Run) preHook(ctx context.Context, call agent.ToolHookCall) (string, err
 			return refusalOf(err), nil
 		}
 	}
-	if r.switchCallNow() {
-		// The switch operation owns its capture and its approval: the
-		// hook hands the operation over and prepares nothing.
-		r.slot.set(op)
-		hookStep("switch")
-		return "", nil
-	}
 	consumed, err := r.consumeApproval(ctx, call, op)
 	if err != nil {
 		return refusalOf(err), nil
+	}
+	if r.switchCallNow() {
+		// The switch operation owns its capture: the hook hands the
+		// operation over and prepares nothing. The approval of the call
+		// was consumed first, so the grant is bound to this call.
+		r.slot.set(op)
+		hookStep("switch")
+		return "", nil
 	}
 	if !writesWorkspace(policy) {
 		// The call changes nothing of the workspace: there is nothing to

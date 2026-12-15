@@ -149,6 +149,14 @@ func (r *Run) ExecuteNestedOn(ctx context.Context, req NestedRequest) (*tool.Too
 	if err := CheckApprovalDeclaration(registration); err != nil {
 		return nil, err
 	}
+	if _, isSwitch := registration.Tool.(*switchTool); isSwitch {
+		// The main agent alone switches: a nested call inherits the
+		// operation of its parent, and the switch needs the seat and the
+		// duty of the running turn bound to its own approval. The owner
+		// is not asked about a call that cannot run.
+		return nil, fmt.Errorf("fileversion/host: the nested call %q is the switch tool, and only the main agent switches: %w",
+			registration.ID, ErrNotWired)
+	}
 	if req.Copy != "" && req.Copy != parent.grant.SourceC.CopyID {
 		return nil, fmt.Errorf("fileversion/host: the nested call acts on the copy %q and the parent on %q: an independent root needs its own capture: %w",
 			req.Copy, parent.grant.SourceC.CopyID, ErrNotWired)

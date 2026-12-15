@@ -42,6 +42,12 @@ const (
 	// state was authorized explicitly. The frame holds that state and
 	// never releases an unsafe live writer onto a reusable root.
 	FinishExplicitDisposition = "explicitDisposition"
+
+	// FinishSwitched is the reason of a duty whose round switched the
+	// copy: the switch commit is the file side of the round, it bound the
+	// copy and the thread at the new generation, and no end scan and no
+	// savepoint follow it. The duty was established and its run joined.
+	FinishSwitched = "switched"
 )
 
 // Savepoint is the request that finishes one duty with a saved savepoint.

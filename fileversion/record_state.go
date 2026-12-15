@@ -72,6 +72,11 @@ type obligationState struct {
 	SourceDone  bool
 	RunNo       uint64
 	Dirty       map[uint64]bool
+
+	// Switched reports that a switch commit moved the copy of the duty to
+	// the switched binding: the switch frame is the file side of the
+	// round, and the duty closes with it instead of a savepoint.
+	Switched bool
 }
 
 // copyState is the folded state of one registered copy.

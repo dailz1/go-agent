@@ -1896,8 +1896,10 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 		copyState.Line = ask.Bind.NewV.LineID
 		copyState.Node = ask.Bind.NewV.NodeID
 		idx.ext.threads[threadKey(ask.Bind.Thread)] = ask.Bind.ExpectedAfter
-		// The duty continues in the new generation.
+		// The duty continues in the new generation; its file side is the
+		// switch frame.
 		duty.Copy = ask.Bind.DutyEffect.NewC
+		duty.Switched = true
 		if ask.Bind.DutyEffect.NewSaveOp != nil {
 			duty.SaveOp = *ask.Bind.DutyEffect.NewSaveOp
 		}

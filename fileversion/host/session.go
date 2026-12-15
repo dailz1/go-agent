@@ -91,6 +91,10 @@ type Session struct {
 	// be replaced after the freeze.
 	registry *Registry
 
+	// capacityManager holds the reservations of the switch, rollback and
+	// materialization operations of the session.
+	capacityManager *fileversion.CapacityManager
+
 	// holderID names the holder of the seat of this session. A successor
 	// that takes a duty over holds a different one.
 	holderID string
@@ -232,9 +236,21 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 		holderID:     holder,
 		scanTimeout:  cfg.ScanTimeout,
 	}
-	// The query tools of the host are frozen with the registrations of
-	// the caller: a run that may read the versions announces them.
+	plan := cfg.Capacity
+	if plan == nil {
+		derived, err := defaultCapacityPlan(cfg.WorkspacePath)
+		if err != nil {
+			_ = workspace.Close()
+			return nil, err
+		}
+		plan = &derived
+	}
+	session.capacityManager = fileversion.NewCapacityManager(*plan)
+	// The query tools and the switch tool of the host are frozen with the
+	// registrations of the caller: a run that may read the versions
+	// announces them, and the main agent alone registers the switch.
 	registrations := append(slices.Clone(cfg.Registrations), session.queryRegistrations(cfg.Registrations)...)
+	registrations = append(registrations, session.switchRegistration(cfg.Registrations)...)
 	registry, err := freezeRegistrations(registrations)
 	if err != nil {
 		_ = workspace.Close()

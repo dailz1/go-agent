@@ -36,6 +36,11 @@ type Operation struct {
 	// carries the gate of its parent, and that gate refuses every write
 	// the frozen policy of the nested registration grants no way.
 	Write WriteGate
+
+	// Switch is the permit of a switch call: the plan the owner approved
+	// and the grant and the consent the Pre bound to this call. It is nil
+	// for every other call and for every nested call.
+	Switch *switchPermit
 }
 
 // operationKey is the context key the operation travels under.

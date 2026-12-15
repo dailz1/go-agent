@@ -29,9 +29,12 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 		return recordRefs{}, nil, err
 	}
 	switch ask.Reason {
-	case FinishSaved, FinishSetupNotEstablished, FinishCancelledReadOnlyResume, FinishExplicitDisposition:
+	case FinishSaved, FinishSetupNotEstablished, FinishCancelledReadOnlyResume, FinishExplicitDisposition, FinishSwitched:
 	default:
 		return recordRefs{}, nil, fmt.Errorf("unknown finish reason %q", ask.Reason)
+	}
+	if ask.Reason == FinishSwitched && !obligation.Switched {
+		return recordRefs{}, nil, fmt.Errorf("no switch commit moved the copy of the duty %q", ask.Obligation)
 	}
 	if ask.Reason == FinishSaved && !obligation.Established {
 		return recordRefs{}, nil, fmt.Errorf("a saved obligation has no established run")

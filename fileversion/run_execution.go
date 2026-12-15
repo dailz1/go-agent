@@ -151,14 +151,16 @@ type CloseObligationRequest struct {
 
 // CloseObligation closes a duty that produced no save point.
 //
-// The two no-run reasons are the only ones this call accepts: the duty
-// installed no node, released no seat and left the tree as it was.
+// The two no-run reasons and the switched reason are the ones this call
+// accepts: a duty that reached no run installed no node and left the tree
+// as it was, and a duty whose round switched the copy has the switch
+// commit as its file side.
 func (w *Workspace) CloseObligation(ctx context.Context, req CloseObligationRequest) error {
 	if !req.Operation.Valid() {
 		return fmt.Errorf("fileversion: the closing record names no operation: %w", ErrInvalid)
 	}
 	switch req.Reason {
-	case "setupNotEstablished", "cancelledReadOnlyResume":
+	case "setupNotEstablished", "cancelledReadOnlyResume", "switched":
 	default:
 		return fmt.Errorf("fileversion: unknown closing reason %q: %w", req.Reason, ErrInvalid)
 	}

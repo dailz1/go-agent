@@ -100,6 +100,10 @@ type Preview struct {
 	// Source is the committed version the call was approved against.
 	Source fileversion.VersionRef
 
+	// Target is the version a switch, a rollback or a branch shows
+	// afterwards. It is zero for an ordinary call.
+	Target fileversion.VersionRef
+
 	// Plan is the digest of the approved plan or of the frozen scope.
 	Plan string
 
@@ -115,6 +119,10 @@ func (p Preview) String() string {
 	out.WriteString("copy: " + escapePath(p.Copy) + " generation: " + strconv.FormatUint(p.Generation, 10) + "\n")
 	out.WriteString("source: line " + strconv.FormatUint(uint64(p.Source.LineID), 10) +
 		" node " + strconv.FormatUint(uint64(p.Source.NodeID), 10) + "\n")
+	if p.Target != (fileversion.VersionRef{}) {
+		out.WriteString("target: line " + strconv.FormatUint(uint64(p.Target.LineID), 10) +
+			" node " + strconv.FormatUint(uint64(p.Target.NodeID), 10) + "\n")
+	}
 	out.WriteString("plan: " + p.Plan + "\n")
 	out.WriteString("expires: " + p.Expires.UTC().Format(time.RFC3339Nano) + "\n")
 	out.WriteString("arguments (" + strconv.Itoa(p.ArgBytes) + " bytes): " + p.Args + "\n")
@@ -255,6 +263,11 @@ type pendingApproval struct {
 
 	// preview is the preview the owner saw.
 	preview Preview
+
+	// permit is the switch the approval approved: the plan, the consent
+	// and the grant of a switch, a rollback or a branch intent. It is nil
+	// for the approval of an ordinary call.
+	permit *switchPermit
 }
 
 // approvalMachine is the approval state machine of one managed run.
@@ -506,6 +519,11 @@ func (m *approvalMachine) checkRead(credential fileversion.ReadCredential, gener
 // more: a write still needs a grant of its own, and the write service
 // refuses a write that carries none.
 func (r *Run) approval(info tool.ToolInfo, args json.RawMessage) bool {
+	if info.Name == switchToolName {
+		// The switch tool plans the operation and mints its own grant:
+		// its closure lives in tools_switch.go.
+		return r.approvalSwitch(info, args)
+	}
 	copied := bytes.Clone(args)
 	if r.approvals.switchedNow() {
 		r.approvals.destroy()
@@ -616,6 +634,19 @@ func (m *approvalMachine) prepare(info tool.ToolInfo, args json.RawMessage, resu
 	}
 	m.install(pending)
 	return preview, nil
+}
+
+// approves reports whether the approval was taken for the registration.
+//
+// An ordinary grant names the tool registration in its own right. The
+// grant of a switch names the root registration of the copy, because the
+// application of the switch compares it with the plan, so the tool the
+// switch call runs under is the one its permit froze.
+func (p *pendingApproval) approves(registration string) bool {
+	if p.permit != nil {
+		return p.permit.toolRegistration == registration
+	}
+	return p.grant.RegistrationID == registration
 }
 
 // install records the approval that waits for its Pre.
@@ -770,6 +801,11 @@ type ConsumedGrant struct {
 
 	// Scope is the frozen scope of the operation.
 	Scope fileversion.ScanScope
+
+	// Switch is the permit of a switch call: the plan the owner approved
+	// with the grant and the consent bound to this call. It is nil for
+	// every other call.
+	Switch *switchPermit
 }
 
 // ConsumeGrant consumes the pending grant of the run for one Pre.
@@ -793,7 +829,7 @@ func (r *Run) ConsumeGrant(ctx context.Context, call agent.ToolHookCall, op *Ope
 		return ConsumedGrant{}, fmt.Errorf("fileversion/host: the call %q holds other arguments than the approval: %w",
 			call.CallID, ErrGrantMismatch)
 	}
-	if op == nil || op.Registration.ID != pending.grant.RegistrationID {
+	if op == nil || !pending.approves(op.Registration.ID) {
 		r.approvals.destroy()
 		return ConsumedGrant{}, fmt.Errorf("fileversion/host: the call %q runs under another registration: %w",
 			call.CallID, ErrGrantMismatch)
@@ -854,6 +890,16 @@ func (r *Run) ConsumeGrant(ctx context.Context, call agent.ToolHookCall, op *Ope
 			ArgsByteLength:  grant.ArgsByteLength,
 			ArgsSHA256:      grant.ArgsSHA256,
 		},
+	}
+	if pending.permit != nil {
+		// The Pre binds the permit to the real call: the consent's call
+		// and model grant name the request of the dispatch, and the tool
+		// reads the permit from the operation it runs under.
+		pending.permit.bind(consumed, int(call.Round))
+		consumed.Switch = pending.permit
+		if op != nil {
+			op.Switch = pending.permit
+		}
 	}
 	r.approvals.consume(grant)
 	return consumed, nil
