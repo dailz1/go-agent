@@ -121,8 +121,11 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 
 // checkRedirectCompletion checks the completion a finish frame carries
 // against the freeze that holds the duty. A frozen duty must carry the
-// completion of its redirect, and the completion must name the
-// confirmation that redirect reached; an unfrozen duty carries none.
+// completion of its redirect, the completion must name the confirmation
+// that redirect reached, and the confirmation must carry its proof. A
+// saved completion carries the opening, the end observation and the
+// session proof the confirmation relied on, and it clears every dirty
+// version the duty owes; an unfrozen duty carries none.
 func (idx *index) checkRedirectCompletion(ask *ObligationFinishAsk, duty *obligationState) (*redirectFreezeRecord, error) {
 	state := idx.redirectStateOf()
 	freeze, frozen := state.frozenDuty(ask.Obligation)
@@ -136,6 +139,9 @@ func (idx *index) checkRedirectCompletion(ask *ObligationFinishAsk, duty *obliga
 	confirmed, ok := state.confirmedOf(*ask.RedirectComplete)
 	if !ok || confirmed.ask.Stage != RedirectStageS {
 		return nil, fmt.Errorf("the completion names no confirmation at stage S: %w", ErrRedirectConflict)
+	}
+	if confirmed.ask.TerminalRef == nil && confirmed.ask.NoStartProof == nil && confirmed.ask.ExitRef == nil {
+		return nil, fmt.Errorf("the completion names a confirmation without proof: %w", ErrRedirectConflict)
 	}
 	if !frozen || confirmed.ask.RedirectID != freeze.ask.RedirectID {
 		return nil, fmt.Errorf("the finish completes the redirect %q, while the duty %q is frozen by %q: %w",
@@ -151,6 +157,17 @@ func (idx *index) checkRedirectCompletion(ask *ObligationFinishAsk, duty *obliga
 			return nil, fmt.Errorf("the redirect %q settled the run of the duty; the finish must be a saved finish, not %q: %w",
 				freeze.ask.RedirectID, ask.Reason, ErrRedirectConflict)
 		}
+		if ask.OpeningRef == nil || ask.EndObservation == nil || ask.SessionProof == nil {
+			return nil, fmt.Errorf("the saved completion of the redirect %q names no opening, no end observation or no session proof: %w",
+				freeze.ask.RedirectID, ErrRedirectConflict)
+		}
+		if err := idx.checkSessionProofOf(confirmed.ask, state.settledRunOf(confirmed.ask), *ask.SessionProof, freeze.ask.RedirectID); err != nil {
+			return nil, err
+		}
+		if len(ask.ClearedVersions) < len(duty.Dirty) {
+			return nil, fmt.Errorf("the saved completion clears %d of the %d dirty versions the duty owes: %w",
+				len(ask.ClearedVersions), len(duty.Dirty), ErrRedirectConflict)
+		}
 	case RedirectNeverEstablished:
 		if ask.Reason != FinishSetupNotEstablished {
 			return nil, fmt.Errorf("the redirect %q proved no run of the duty; the finish must be %q, not %q: %w",
@@ -163,6 +180,37 @@ func (idx *index) checkRedirectCompletion(ask *ObligationFinishAsk, duty *obliga
 		}
 	}
 	return &freeze, nil
+}
+
+// checkSessionProofOf checks that the session proof a saved completion
+// carries is the evidence its confirmation relied on: the terminal
+// expectation of a natural end or of a confirmed cancellation, or the
+// run_cancelled record of the run the token or the decision settled.
+func (idx *index) checkSessionProofOf(confirmed RedirectConfirmedAsk, settledRun string, proof SessionRef, redirectID string) error {
+	if proof.Kind == "" || proof.RecordID == "" || proof.PayloadSHA256 == "" {
+		return fmt.Errorf("the session proof of the completion of the redirect %q is incomplete: %w", redirectID, ErrRedirectConflict)
+	}
+	switch confirmed.Origin {
+	case RedirectNatural, RedirectCancelledReadOnly:
+		if confirmed.TerminalRef == nil {
+			return fmt.Errorf("the confirmation of the redirect %q names no terminal: %w", redirectID, ErrRedirectConflict)
+		}
+		stored, ok := idx.receipts[receiptKey{confirmed.TerminalRef.Op, confirmed.TerminalRef.Step}]
+		var expect SessionExpectAsk
+		if !ok || decodeCanonicalShape(stored.ask, &expect) != nil {
+			return fmt.Errorf("the terminal of the confirmation of the redirect %q is unknown: %w", redirectID, ErrRedirectConflict)
+		}
+		if proof.Kind != expect.Kind || proof.RecordID != expect.RecordID || proof.PayloadSHA256 != expect.PayloadSHA256 {
+			return fmt.Errorf("the session proof names the %s record %q, while the confirmation relied on the %s record %q: %w",
+				proof.Kind, proof.RecordID, expect.Kind, expect.RecordID, ErrRedirectConflict)
+		}
+	case RedirectOriginalCancel, RedirectDecisionCancel:
+		if settledRun == "" || proof.Kind != "run_cancelled" || proof.RecordID != settledRun+"-cancel" {
+			return fmt.Errorf("the session proof names the %s record %q, while the confirmation settled the run %q: %w",
+				proof.Kind, proof.RecordID, settledRun, ErrRedirectConflict)
+		}
+	}
+	return nil
 }
 
 // completeRedirect completes the redirect a finish frame closed: the

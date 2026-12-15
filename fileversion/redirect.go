@@ -182,6 +182,7 @@ func (idx *index) redirectStateOf() redirectState {
 		confirmed: map[string]redirectConfirmedRecord{},
 		completed: map[string]RecordRef{},
 	}
+	latest := map[string]bool{}
 	for key, stored := range idx.receipts {
 		ref := RecordRef{Seq: stored.seq, Op: key.op, Step: key.step}
 		switch stored.kind {
@@ -203,6 +204,7 @@ func (idx *index) redirectStateOf() redirectState {
 				continue
 			}
 			state.decisions[ask.RedirectID] = append(state.decisions[ask.RedirectID], redirectDecisionRecord{redirectRecord{ref, stored.seq}, ask})
+			latest[ask.RedirectID] = true
 		case "redirect_confirmed":
 			var ask RedirectConfirmedAsk
 			if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
@@ -224,7 +226,13 @@ func (idx *index) redirectStateOf() redirectState {
 		}
 	}
 	// The completions resolve after the whole lane is folded: the map
-	// above walks the receipts in no particular order.
+	// above walks the receipts in no particular order. The decisions of a
+	// redirect keep their log order, so the latest one is known.
+	for id := range latest {
+		decisions := state.decisions[id]
+		slices.SortFunc(decisions, func(a, b redirectDecisionRecord) int { return cmp.Compare(a.seq, b.seq) })
+		state.decisions[id] = decisions
+	}
 	for _, finish := range state.finishes {
 		if confirmed, ok := state.confirmedOf(finish.confirmed); ok {
 			state.completed[confirmed.ask.RedirectID] = finish.ref
@@ -256,14 +264,11 @@ func (s redirectState) freezeOf(redirectID string) (redirectFreezeRecord, bool) 
 }
 
 // settled reports that a redirect no longer holds its duty or its thread:
-// its completion frame landed, or another lane recorded its cancelled
-// session settled with the settlement origin.
+// its completion frame landed. A confirmation, whatever its origin, only
+// records the session outcome; the freeze stays until the matching finish.
 func (s redirectState) settled(redirectID string) bool {
-	if _, done := s.completed[redirectID]; done {
-		return true
-	}
-	confirmed, ok := s.confirmed[redirectID]
-	return ok && confirmed.ask.Origin == RedirectSettlement
+	_, done := s.completed[redirectID]
+	return done
 }
 
 // frozenDuty returns the freeze that holds an open duty, if one does: a
@@ -325,6 +330,38 @@ func (s redirectState) expectationOf(obligation ObligationID, role, recordID str
 		}
 	}
 	return sessionExpectRecord{}, false
+}
+
+// conflictFinishAdmitted reports whether a conflict-naming lane may
+// finish under a frozen thread: exactly the proven conflict finish of the
+// frozen stage. The request must name a recorded start conflict of the
+// frozen duty, the duty must belong to the holder and the thread the
+// request names, and the duty's redirect must have reached S with a
+// confirmation that carries its proof. W and P stay closed to every
+// lane, and a lane that names no conflict stays closed at S.
+func conflictFinishAdmitted(idx *index, obligation ObligationID, owner Owner, thread ThreadRef, conflict *RecordRef) bool {
+	if obligation == "" || conflict == nil {
+		return false
+	}
+	state := idx.redirectStateOf()
+	freeze, held := state.frozenDuty(obligation)
+	if !held || freeze.ask.Owner != owner || freeze.ask.Thread != thread {
+		return false
+	}
+	confirmed, ok := state.confirmed[freeze.ask.RedirectID]
+	if !ok || confirmed.ask.Stage != RedirectStageS {
+		return false
+	}
+	if confirmed.ask.TerminalRef == nil && confirmed.ask.NoStartProof == nil && confirmed.ask.ExitRef == nil {
+		return false
+	}
+	info, err := idx.resolveRef(*conflict)
+	if err != nil || info.Kind != "head_conflict" {
+		return false
+	}
+	stored, ok := idx.receipts[receiptKey{conflict.Op, conflict.Step}]
+	var ask HeadConflictAsk
+	return ok && decodeCanonicalShape(stored.ask, &ask) == nil && ask.Obligation == obligation
 }
 
 // redirectThreadFrozen reports whether a freeze that did not complete
@@ -457,13 +494,15 @@ func (w *Workspace) RedirectsOfThread(ctx context.Context, thread ThreadRef) ([]
 	var states []RedirectState
 	err := w.withProject(ctx, func(idx *index) error {
 		folded := idx.redirectStateOf()
-		for i := len(folded.freezes) - 1; i >= 0; i-- {
-			freeze := folded.freezes[i]
-			if freeze.ask.Thread != thread {
-				continue
+		newest := make([]redirectFreezeRecord, 0, len(folded.freezes))
+		for _, freeze := range folded.freezes {
+			if freeze.ask.Thread == thread {
+				newest = append(newest, freeze)
 			}
-			view, ok := folded.view(freeze.ask.RedirectID)
-			if ok {
+		}
+		slices.SortFunc(newest, func(a, b redirectFreezeRecord) int { return cmp.Compare(b.seq, a.seq) })
+		for _, freeze := range newest {
+			if view, ok := folded.view(freeze.ask.RedirectID); ok {
 				states = append(states, view)
 			}
 		}
@@ -613,11 +652,8 @@ func (w *Workspace) FreezeRedirect(ctx context.Context, req RedirectFreezeReques
 	if req.Seat == nil {
 		return RedirectState{}, fmt.Errorf("fileversion: the freeze has no seat: %w", ErrInvalid)
 	}
-	if req.Seat.copyID != req.SourceC.CopyID {
-		return RedirectState{}, fmt.Errorf("fileversion: the seat holds another copy: %w", ErrInvalid)
-	}
-	if req.Seat.identity != w.rootID {
-		return RedirectState{}, fmt.Errorf("fileversion: the seat holds another root: %w", ErrRootChanged)
+	if err := req.Seat.checkLive(req.Seat, req.SourceC.CopyID); err != nil {
+		return RedirectState{}, fmt.Errorf("fileversion: the freeze needs the live seat of the copy: %w", err)
 	}
 	ask := &RedirectFreezeAsk{
 		Project: w.project, RedirectID: req.RedirectID, Obligation: req.Obligation,
@@ -636,6 +672,10 @@ func (w *Workspace) FreezeRedirect(ctx context.Context, req RedirectFreezeReques
 			return err
 		}
 		if prior.seq == 0 {
+			if frozen, held := idx.redirectStateOf().frozenDuty(req.Obligation); held && frozen.ask.RedirectID != req.RedirectID {
+				return fmt.Errorf("%w: the duty %q is held by the redirect %q; a request with another target or reason is a competing request: %w",
+					ErrRedirectConflict, req.Obligation, frozen.ask.RedirectID, ErrPendingWork)
+			}
 			if _, _, err := w.appendRunRecord(req.Operation, "redirect_freeze", ask, &RedirectFreezeOut{AtUTCns: timeNow().UnixNano()}); err != nil {
 				return err
 			}
@@ -911,24 +951,206 @@ func (w *Workspace) RunExitOf(ctx context.Context, ref RecordRef) (RunExitAsk, e
 	return ask, nil
 }
 
-// ExitOf resolves the run_exit record the holder of a duty wrote for its
-// epoch. The operation ID of the exit follows from the duty and the
-// epoch, so the lane reads the record by name and never by a token.
+// ExitOf resolves the run_exit record of a duty. The exit the current
+// holder wrote is preferred; a successor that took the duty over reads the
+// exit the previous holder wrote, by the duty and never by a token.
 func (w *Workspace) ExitOf(ctx context.Context, obligation ObligationID, owner Owner) (RecordRef, error) {
 	op := string(obligation) + ":exit:" + fmt.Sprint(owner.ClaimEpoch)
 	var ref RecordRef
 	err := w.withProject(ctx, func(idx *index) error {
-		info, err := idx.resolveRef(RecordRef{Op: op, Step: "run_exit"})
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrNotFound, err)
+		if info, err := idx.resolveRef(RecordRef{Op: op, Step: "run_exit"}); err == nil {
+			ref = RecordRef{Seq: info.Seq, Op: op, Step: "run_exit"}
+			return nil
 		}
-		ref = RecordRef{Seq: info.Seq, Op: op, Step: "run_exit"}
+		found, err := idx.exitOf(obligation)
+		if err != nil {
+			return err
+		}
+		ref = found
 		return nil
 	})
 	if err != nil {
 		return RecordRef{}, err
 	}
 	return ref, nil
+}
+
+// exitOf finds the latest run_exit record of a duty, whatever holder
+// wrote it.
+func (idx *index) exitOf(obligation ObligationID) (RecordRef, error) {
+	var found RecordRef
+	for key, stored := range idx.receipts {
+		if stored.kind != "run_exit" {
+			continue
+		}
+		var ask RunExitAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil || ask.Obligation != obligation {
+			continue
+		}
+		if ref := (RecordRef{Seq: stored.seq, Op: key.op, Step: key.step}); ref.Seq > found.Seq {
+			found = ref
+		}
+	}
+	if found.Op == "" {
+		return RecordRef{}, fmt.Errorf("%w: the duty %q has no exit record", ErrNotFound, obligation)
+	}
+	return found, nil
+}
+
+// CommittedEndScan reads the end-of-round scan a duty committed: a
+// matched scan is reused by a finish that resumes the file side, never
+// repeated under the same operation.
+func (w *Workspace) CommittedEndScan(ctx context.Context, obligation ObligationID) (ScanResultOut, VersionRef, bool, error) {
+	var out ScanResultOut
+	var base VersionRef
+	found := false
+	err := w.withProject(ctx, func(idx *index) error {
+		op := string(obligation) + ":end"
+		if _, err := idx.resolveRef(RecordRef{Op: op, Step: "scan_result"}); err != nil {
+			return nil
+		}
+		stored, ok := idx.receipts[receiptKey{op, "scan_result"}]
+		if !ok {
+			return nil
+		}
+		var ask ScanResultAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			return err
+		}
+		if err := decodeCanonicalShape(stored.out, &out); err != nil {
+			return err
+		}
+		base, found = ask.BaseV, true
+		return nil
+	})
+	if err != nil {
+		return ScanResultOut{}, VersionRef{}, false, err
+	}
+	return out, base, found, nil
+}
+
+// AdmissionOf reads the obligation_open record of a duty.
+func (w *Workspace) AdmissionOf(ctx context.Context, obligation ObligationID) (ObligationOpenAsk, RecordRef, error) {
+	var ask ObligationOpenAsk
+	var ref RecordRef
+	err := w.withProject(ctx, func(idx *index) error {
+		duty, ok := idx.ext.obligations[string(obligation)]
+		if !ok {
+			return fmt.Errorf("%w: the duty %q is not open", ErrNotFound, obligation)
+		}
+		info, err := idx.resolveRef(RecordRef{Op: duty.Op, Step: "obligation_open"})
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
+		}
+		stored, ok := idx.receipts[receiptKey{duty.Op, "obligation_open"}]
+		if !ok {
+			return fmt.Errorf("%w: the admission of the duty %q is unknown", ErrNotFound, obligation)
+		}
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			return err
+		}
+		ref = RecordRef{Seq: info.Seq, Op: duty.Op, Step: "obligation_open"}
+		return nil
+	})
+	if err != nil {
+		return ObligationOpenAsk{}, RecordRef{}, err
+	}
+	return ask, ref, nil
+}
+
+// DirtyVersionsOf lists the dirty versions a duty still owes.
+func (w *Workspace) DirtyVersionsOf(ctx context.Context, obligation ObligationID) ([]uint64, error) {
+	var versions []uint64
+	err := w.withProject(ctx, func(idx *index) error {
+		duty, ok := idx.ext.obligations[string(obligation)]
+		if !ok {
+			return fmt.Errorf("%w: the duty %q is not open", ErrNotFound, obligation)
+		}
+		for version := range duty.Dirty {
+			versions = append(versions, version)
+		}
+		slices.Sort(versions)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return versions, nil
+}
+
+// WriterStopsOf lists the stop records of the writers a duty admitted:
+// every prepared capture of the duty that stopped names its stopped
+// record, and a capture that landed names none. A prepared capture with
+// neither is a writer that is not known to have stopped.
+func (w *Workspace) WriterStopsOf(ctx context.Context, obligation ObligationID) ([]RecordRef, error) {
+	var stops []RecordRef
+	err := w.withProject(ctx, func(idx *index) error {
+		refs, err := idx.writerStopsOf(obligation)
+		if err != nil {
+			return err
+		}
+		stops = refs
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return stops, nil
+}
+
+// writerStopsOf is the fold behind WriterStopsOf.
+func (idx *index) writerStopsOf(obligation ObligationID) ([]RecordRef, error) {
+	var stops []RecordRef
+	for key, stored := range idx.receipts {
+		if stored.kind != "prepared" {
+			continue
+		}
+		var prepared PreparedAsk
+		if err := decodeCanonicalShape(stored.ask, &prepared); err != nil || prepared.Obligation != obligation {
+			continue
+		}
+		stopOp := string(captureNodeOp(OperationID(key.op), "stopped"))
+		if _, stopped := idx.receipts[receiptKey{stopOp, "stopped"}]; stopped {
+			ref := RecordRef{Op: stopOp, Step: "stopped"}
+			if info, err := idx.resolveRef(ref); err == nil {
+				ref.Seq = info.Seq
+			}
+			stops = append(stops, ref)
+			continue
+		}
+		landed := false
+		for _, other := range idx.receipts {
+			if other.kind != "applied" {
+				continue
+			}
+			var ask AppliedAsk
+			if decodeCanonicalShape(other.ask, &ask) == nil && ask.CaptureOp == OperationID(key.op) {
+				landed = true
+			}
+		}
+		if !landed {
+			return nil, fmt.Errorf("fileversion: the capture %q of the duty %q is neither stopped nor landed: %w", key.op, obligation, ErrPendingWork)
+		}
+	}
+	slices.SortFunc(stops, func(a, b RecordRef) int { return strings.Compare(a.Op, b.Op) })
+	return stops, nil
+}
+
+// UnderProject runs fn with the real project lock of this handle held
+// for the whole span: the context fn receives marks the hold, so the
+// workspace calls fn makes run under the held lock instead of taking it
+// again. The lock of the handle is the authority; a call from another
+// goroutine without the marked context is refused as before.
+func (w *Workspace) UnderProject(ctx context.Context, fn func(ctx context.Context) error) error {
+	release, err := w.acquireProject(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := w.store.refresh(); err != nil {
+		return err
+	}
+	return fn(context.WithValue(ctx, projectHeldKey{}, w))
 }
 
 // EstablishmentOf resolves the run_established record of a duty.
@@ -947,6 +1169,85 @@ func (w *Workspace) EstablishmentOf(ctx context.Context, obligation ObligationID
 		return RecordRef{}, err
 	}
 	return ref, nil
+}
+
+// SessionExpectation is one recorded session expectation of a duty.
+type SessionExpectation struct {
+	Ref RecordRef
+	Ask SessionExpectAsk
+}
+
+// SessionExpectationsOf lists the session expectations of a duty by
+// role, newest last.
+func (w *Workspace) SessionExpectationsOf(ctx context.Context, obligation ObligationID) (map[string][]SessionExpectation, error) {
+	out := map[string][]SessionExpectation{}
+	err := w.withProject(ctx, func(idx *index) error {
+		for _, expect := range idx.redirectStateOf().expectations {
+			if expect.ask.Obligation != obligation {
+				continue
+			}
+			out[expect.ask.Role] = append(out[expect.ask.Role], SessionExpectation{Ref: expect.ref, Ask: expect.ask})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// OriginalRunOf returns the kernel run the duty's invocation is: the run
+// of its start expectation, else of its establishment, else the run of
+// the start the admission resumed.
+func (w *Workspace) OriginalRunOf(ctx context.Context, obligation ObligationID) (string, error) {
+	var run string
+	err := w.withProject(ctx, func(idx *index) error {
+		folded := idx.redirectStateOf()
+		if expect, ok := folded.expectationOf(obligation, SessionRoleStart, ""); ok {
+			run = expect.ask.KernelRunID
+			return nil
+		}
+		for _, stored := range idx.receipts {
+			if stored.kind != "run_established" {
+				continue
+			}
+			var ask RunEstablishedAsk
+			if decodeCanonicalShape(stored.ask, &ask) == nil && ask.Obligation == obligation && ask.KernelRunID != "" {
+				run = ask.KernelRunID
+				return nil
+			}
+		}
+		if admission, err := idx.admissionOf(obligation); err == nil && admission.ResumedStartRef != nil {
+			if stored, ok := idx.receipts[receiptKey{admission.ResumedStartRef.Op, admission.ResumedStartRef.Step}]; ok {
+				var expect SessionExpectAsk
+				if decodeCanonicalShape(stored.ask, &expect) == nil {
+					run = expect.KernelRunID
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return run, nil
+}
+
+// LatestDecision reads the latest recorded decision of a redirect.
+func (w *Workspace) LatestDecision(ctx context.Context, redirectID string) (RedirectDecisionAsk, bool, error) {
+	var ask RedirectDecisionAsk
+	var found bool
+	err := w.withProject(ctx, func(idx *index) error {
+		decisions := idx.redirectStateOf().decisions[redirectID]
+		if len(decisions) > 0 {
+			ask, found = decisions[len(decisions)-1].ask, true
+		}
+		return nil
+	})
+	if err != nil {
+		return RedirectDecisionAsk{}, false, err
+	}
+	return ask, found, nil
 }
 
 // RedirectDecision reads one recorded decision of a redirect.

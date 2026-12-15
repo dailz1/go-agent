@@ -501,7 +501,7 @@ func checkSwitchFacts(idx *index, req SwitchRequest, scope ScanScope) error {
 	// The freeze is keyed by the redirect ID, so a freeze that merely
 	// reuses this thread's ID as its redirect key freezes another thread:
 	// the thread of the request is compared, never the key.
-	if switchThreadFrozen(idx, req.Thread) {
+	if switchThreadFrozen(idx, req.Thread) && !conflictFinishAdmitted(idx, req.Obligation, req.Owner, req.Thread, req.ConflictRef) {
 		return fmt.Errorf("fileversion: the thread %q is frozen: %w", req.Thread.ThreadID, ErrPendingWork)
 	}
 	if req.Thread.ThreadID != "" {

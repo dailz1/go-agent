@@ -14,6 +14,7 @@ package host
 import (
 	"context"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -85,6 +86,16 @@ func (p *redirectProofStore) SyncThreadRecord(ctx context.Context, thread string
 		p.trace.add("sync:" + rec.ID)
 	}
 	return p.failAfterSync
+}
+
+// Close closes the wrapped store when it is closable: the wrapper must not
+// hide the handle, or a reopened fixture finds the first instance still
+// registered.
+func (p *redirectProofStore) Close() error {
+	if closer, ok := p.DurableStore.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // cancelStore is the proof store of the redirect tests with the cut after

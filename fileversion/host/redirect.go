@@ -29,6 +29,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -102,6 +103,16 @@ func (r *Run) expectSession(ctx context.Context, role string, record store.Recor
 	if err := beforeExpectation(ctx, record); err != nil {
 		return err
 	}
+	// Only the lifecycle records of this invocation belong to its duty: a
+	// second start, or a terminal of another run, is another invocation's
+	// business even while this run is still the admitted one.
+	owns, err := r.ownsKernelRun(ctx, role, trimRunSuffix(record.ID))
+	if err != nil {
+		return err
+	}
+	if !owns {
+		return nil
+	}
 	r.mu.Lock()
 	duty := r.obligation
 	r.mu.Unlock()
@@ -111,7 +122,7 @@ func (r *Run) expectSession(ctx context.Context, role string, record store.Recor
 	}
 	sum := sha256.Sum256(record.Payload)
 	var ref fileversion.RecordRef
-	err := r.session.withProject(func() error {
+	err = r.session.withProject(func() error {
 		var err error
 		ref, err = r.session.workspace.RecordSessionExpect(ctx, fileversion.SessionExpectRequest{
 			Obligation: duty.Obligation, HostRunNo: duty.HostRunNo, Thread: r.session.threadRef(),
@@ -128,6 +139,38 @@ func (r *Run) expectSession(ctx context.Context, role string, record store.Recor
 	r.expectations[role] = expectedRecord{ref: ref, id: record.ID, kind: record.Kind, schema: record.Schema}
 	r.mu.Unlock()
 	return nil
+}
+
+// ownsKernelRun reports whether a lifecycle record of the kernel run
+// belongs to the invocation of this run: a start is the run's own only
+// while the run recorded none, and a terminal must name the run the
+// recorded start named.
+func (r *Run) ownsKernelRun(ctx context.Context, role, runID string) (bool, error) {
+	r.mu.Lock()
+	start, hasStart := r.expectations[fileversion.SessionRoleStart]
+	r.mu.Unlock()
+	switch role {
+	case fileversion.SessionRoleStart:
+		return !hasStart, nil
+	case fileversion.SessionRoleTerminal:
+		if hasStart {
+			return trimRunSuffix(start.id) == runID, nil
+		}
+		// A resumed invocation reuses the run of its original start: the
+		// ledger holds that start.
+		r.mu.Lock()
+		duty := r.obligation
+		r.mu.Unlock()
+		if duty.Obligation == "" {
+			return false, nil
+		}
+		expect, err := r.session.workspace.ExpectationOf(ctx, duty.Obligation, fileversion.SessionRoleStart, "")
+		if err != nil {
+			return false, err
+		}
+		return expect != nil && expect.KernelRunID == runID, nil
+	}
+	return true, nil
 }
 
 // trimRunSuffix derives the kernel run ID from the identifier of a
@@ -156,6 +199,14 @@ type expectedRecord struct {
 	id     string
 	kind   string
 	schema int
+}
+
+// setResumedStart records the start record of the original run a resumed
+// duty continues.
+func (r *Run) setResumedStart(ref *fileversion.RecordRef) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.resumedStart = ref
 }
 
 // freeze marks the run as held by a redirect. From here on the finishing
@@ -254,6 +305,15 @@ func (r *Run) sessionProofNow() *fileversion.SessionRef {
 	return r.sessionProof
 }
 
+// setSessionProof records the session record the lane confirmed through
+// SyncThreadRecord; the finish frame of the duty carries it.
+func (r *Run) setSessionProof(proof *fileversion.SessionRef) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	copied := *proof
+	r.sessionProof = &copied
+}
+
 // expectationOf returns the session expectation the run recorded for a
 // role.
 func (r *Run) expectationOf(role string) (expectedRecord, bool) {
@@ -332,6 +392,10 @@ type redirectLane struct {
 
 	// savepoint is what the file side committed at D.
 	savepoint SavepointResult
+
+	// decisionTerminal is the terminal expectation a decision without a
+	// token recorded for the cancellation it caused.
+	decisionTerminal *fileversion.RecordRef
 }
 
 // RedirectFacts are the confirmations of the last redirect call of the
@@ -419,7 +483,13 @@ func (l *redirectLane) walk(ctx context.Context) (OperationStatus, error) {
 		redirectSeam(fileversion.RedirectStageS)
 		fallthrough
 	case fileversion.RedirectStageS:
+		if err := l.reproveSession(ctx); err != nil {
+			return l.status(fileversion.RedirectStageS, err), nil
+		}
 		if err := l.finishFiles(ctx); err != nil {
+			return l.status(fileversion.RedirectStageS, err), nil
+		}
+		if err := l.reread(ctx); err != nil {
 			return l.status(fileversion.RedirectStageS, err), nil
 		}
 		redirectSeam(fileversion.RedirectStageD)
@@ -488,19 +558,102 @@ func (l *redirectLane) subject(ctx context.Context) error {
 	}
 	l.run = run
 	if frozen {
+		if state.RedirectID != l.requestID(duty.Obligation) {
+			return fmt.Errorf("%w: the duty %q is held by the redirect %q; a request with another target or reason is a competing request: %w",
+				fileversion.ErrRedirectConflict, duty.Obligation, state.RedirectID, fileversion.ErrPendingWork)
+		}
 		l.state = state
-		if run == nil || run.frozenByNow() != state.RedirectID {
-			return fmt.Errorf("fileversion/host: the redirect %q of the duty %q has no seat holder in this session: %w",
+		if run != nil && run.frozenByNow() != state.RedirectID {
+			return fmt.Errorf("fileversion/host: the redirect %q of the duty %q is held by another run of this session: %w",
 				state.RedirectID, duty.Obligation, fileversion.ErrRedirectNeedsDecision)
+		}
+		if run == nil {
+			// The records of the redirect are the authority: a fresh
+			// session takes the duty over and continues from its stage.
+			return l.reclaim(ctx, duty, state)
 		}
 		return nil
 	}
 	if run == nil || !run.holdsDuty(duty.Obligation) {
-		return fmt.Errorf("fileversion/host: the open duty %q of the thread %q has no seat holder in this session: %w",
-			duty.Obligation, s.thread, fileversion.ErrRedirectNeedsDecision)
+		return l.reclaim(ctx, duty, fileversion.RedirectState{})
 	}
 	return nil
 }
+
+// reclaim takes a duty no run of this session holds over from its
+// records: the duty is claimed under a new epoch of this holder, the
+// seat of the copy is taken again, and a run object is rebuilt from the
+// ledger with the opening the duty committed. The old process is gone
+// (this process holds the ownership lease of the store), and the claim
+// is the new completion authority; nothing of the old executor is reused
+// as evidence.
+func (l *redirectLane) reclaim(ctx context.Context, duty *fileversion.ObligationSummary, state fileversion.RedirectState) error {
+	s := l.session
+	owner := fileversion.Owner{HolderID: s.holderID, ClaimEpoch: duty.Owner.ClaimEpoch + 1}
+	copyState := fileversion.CopyState{CopyID: duty.Copy.CopyID, RegistrationID: s.registration.RegistrationID, Generation: duty.Copy.Generation}
+	admission, admissionRef, err := s.workspace.AdmissionOf(ctx, duty.Obligation)
+	if err != nil {
+		return err
+	}
+	err = s.withProject(func() error {
+		return s.workspace.ClaimObligation(ctx, fileversion.ClaimObligationRequest{
+			Operation:  fileversion.OperationID("rd:" + string(duty.Obligation) + ":claim:" + fmt.Sprint(owner.ClaimEpoch)),
+			Obligation: duty.Obligation, Copy: copyState, PreviousOwner: duty.Owner, NewOwner: owner,
+		})
+	})
+	if err != nil {
+		return err
+	}
+	seat, err := s.workspace.Acquire(ctx, fileversion.AdmissionRequest{
+		CopyID: s.copyID, Thread: s.threadRef(),
+		Expect: &fileversion.Expectation{CopyID: s.copyID, ExpectedLine: duty.Version.LineID, ExpectedGeneration: duty.Copy.Generation},
+		Mode:   "write",
+	})
+	if err != nil {
+		return fmt.Errorf("fileversion/host: the seat of the copy %q for the duty %q: %w", s.copyID, duty.Obligation, err)
+	}
+	run := &Run{
+		session: s, request: RunRequest{ThreadID: s.thread, HostRequestID: "recover:" + string(duty.Obligation)},
+		barrier: newStartBarrier(), establishedCh: make(chan struct{}), over: make(chan struct{}), scanDone: make(chan struct{}),
+		finished: make(chan struct{}), seat: seat, base: duty.Version, expectations: map[string]expectedRecord{},
+		obligation: fileversion.RunObligation{
+			Obligation: duty.Obligation, HostRunNo: duty.RunNo, Start: admissionRef, Version: duty.Version, Owner: owner, Thread: s.threadRef(),
+		},
+		established: duty.Established, resumedStart: admission.ResumedStartRef,
+	}
+	close(run.over)
+	close(run.scanDone)
+	close(run.establishedCh)
+	close(run.finished)
+	expectations, err := s.workspace.SessionExpectationsOf(ctx, duty.Obligation)
+	if err != nil {
+		return err
+	}
+	for role, records := range expectations {
+		if len(records) == 0 {
+			continue
+		}
+		last := records[len(records)-1]
+		run.expectations[role] = expectedRecord{ref: last.Ref, id: last.Ask.RecordID, kind: last.Ask.Kind, schema: int(last.Ask.Schema)}
+	}
+	run.approvals = newApprovalMachine(run)
+	run.adopted = true
+	// The committed opening of the duty, when it published one; otherwise
+	// the file side repeats the opening scan under the same duty.
+	if start, ok, err := run.reuseOpening(ctx); err == nil && ok {
+		run.barrier.complete(start, nil)
+	} else {
+		run.barrier.complete(StartResult{}, errNoCommittedOpening)
+	}
+	s.adopt(run)
+	run.freeze(state.RedirectID)
+	l.run = run
+	return nil
+}
+
+// errNoCommittedOpening completes the barrier of a reclaimed run whose
+// duty committed no opening.
+var errNoCommittedOpening = errors.New("fileversion/host: the duty committed no opening")
 
 // holdsDuty reports that the run serves the duty.
 func (r *Run) holdsDuty(obligation fileversion.ObligationID) bool {
@@ -520,9 +673,11 @@ func (l *redirectLane) freeze(ctx context.Context) error {
 	base := run.base
 	startRef := run.resumedStart
 	run.mu.Unlock()
-	// One redirect per duty: its identity and the operation of its freeze
-	// follow from the duty, so the retry of the request finds the frame.
-	redirectID := "rd:" + string(duty.Obligation)
+	// The identity of the redirect follows from the duty and from the
+	// request: the retry of the same request finds the frame, and a
+	// request with another target or reason is another redirect, which the
+	// freeze of a frozen duty refuses.
+	redirectID := l.requestID(duty.Obligation)
 	operation := fileversion.OperationID(redirectID + ":freeze")
 	state, err := s.copyState(ctx)
 	if err != nil {
@@ -548,6 +703,13 @@ func (l *redirectLane) freeze(ctx context.Context) error {
 	return nil
 }
 
+// requestID is the identity of the redirect a request names for a duty:
+// the duty and the digest of the target and the reason of the request.
+func (l *redirectLane) requestID(obligation fileversion.ObligationID) string {
+	digest := sha256.Sum256([]byte(fmt.Sprint(l.request.Target.LineID) + "/" + fmt.Sprint(l.request.Target.NodeID) + "\x00" + l.request.Reason))
+	return "rd:" + string(obligation) + ":" + hex.EncodeToString(digest[:6])
+}
+
 // kernelRunIDNow returns the kernel run the run proved, empty while none
 // is proved.
 func (r *Run) kernelRunIDNow() string {
@@ -563,7 +725,7 @@ func (r *Run) kernelRunIDNow() string {
 // run left: the original token, the natural terminal, or the proof that
 // the invocation never entered the session.
 func (l *redirectLane) settle(ctx context.Context) error {
-	s, run := l.session, l.run
+	run := l.run
 	established := run.establishedNow()
 	if !established {
 		if run.ambiguousNow() {
@@ -573,12 +735,36 @@ func (l *redirectLane) settle(ctx context.Context) error {
 		if run.cancelledReadOnlyNow() {
 			origin = fileversion.RedirectCancelledReadOnly
 		}
-		return s.withProject(func() error { return l.confirmNeverEstablished(ctx, origin) })
+		return l.underProject(ctx, func(hctx context.Context) error { return l.confirmNeverEstablished(hctx, origin) })
 	}
 	if terminal, ok := run.expectationOf(fileversion.SessionRoleTerminal); ok {
-		return s.withProject(func() error { return l.confirmNatural(ctx, terminal) })
+		return l.underProject(ctx, func(hctx context.Context) error { return l.confirmNatural(hctx, terminal) })
 	}
-	return s.withProject(func() error { return l.settleOriginal(ctx) })
+	return l.underProject(ctx, func(hctx context.Context) error { return l.settleOriginal(hctx) })
+}
+
+// contextWithoutCancelWithDeadline bounds work that must outlive the
+// caller's context.
+func contextWithoutCancelWithDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), settleBound)
+}
+
+// underProject runs the settlement span with the real project lock of the
+// session's workspace and the ownership of the session store held
+// throughout: the revalidation, the kernel settlement, the lookup of the
+// record, its sync and the project confirmation see one state. The lock
+// of the session serializes the host's own calls; the workspace calls the
+// span makes run under the hold through the marked context.
+func (l *redirectLane) underProject(ctx context.Context, span func(context.Context) error) error {
+	s := l.session
+	return s.withProject(func() error {
+		return s.workspace.UnderProject(ctx, func(held context.Context) error {
+			if err := s.store.Verify(); err != nil {
+				return fmt.Errorf("%w: the session store: %w", fileversion.ErrRedirectSettlementUnconfirmed, err)
+			}
+			return span(held)
+		})
+	})
 }
 
 // settleOriginal promotes the redirect to P with the token the run_exit
@@ -617,7 +803,7 @@ func (l *redirectLane) settleOriginal(ctx context.Context) error {
 		next, err := s.workspace.RecordRedirectToken(ctx, fileversion.RedirectTokenRequest{
 			Operation: fileversion.OperationID(l.state.RedirectID + ":token"), RedirectID: l.state.RedirectID,
 			Obligation: l.state.Obligation, Thread: s.threadRef(), HostRunNo: l.state.HostRunNo,
-			StartRef: start, LastC: state, Owner: l.owner(), Token: token, ExitRef: exit,
+			StartRef: start, LastC: state, Owner: l.owner(), Token: token, ExitRef: exit, StopRefs: l.stopRefs(ctx),
 		})
 		if err != nil {
 			return err
@@ -680,9 +866,25 @@ func (l *redirectLane) settleWith(ctx context.Context, token fileversion.Session
 			row.ID, row.Seq, token.ThreadID, fileversion.ErrRedirectSettlementUnconfirmed, err)
 	}
 	l.cancelConfirmed = sessionRefOf(s.threadRef(), row)
+	run.setSessionProof(&l.cancelConfirmed)
 	redirectSeam("synced")
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if origin == fileversion.RedirectDecisionCancel && l.state.Token == nil {
+		// A decision that settled without an original token names the
+		// cancellation it caused as the terminal of the duty: the
+		// confirmation carries that proof.
+		sum := sha256.Sum256(row.Payload)
+		ref, err := s.workspace.RecordSessionExpect(ctx, fileversion.SessionExpectRequest{
+			Obligation: l.state.Obligation, HostRunNo: l.state.HostRunNo, Thread: s.threadRef(), Role: fileversion.SessionRoleTerminal,
+			KernelRunID: trimRunSuffix(row.ID), RecordID: row.ID, Kind: row.Kind, Schema: uint64(row.Schema),
+			PayloadSHA256: hex.EncodeToString(sum[:]),
+		})
+		if err != nil {
+			return err
+		}
+		l.decisionTerminal = &ref
 	}
 	state, err := s.copyStateLocked(ctx)
 	if err != nil {
@@ -693,20 +895,23 @@ func (l *redirectLane) settleWith(ctx context.Context, token fileversion.Session
 	// The exit record is also the terminal a handoff of the duty reads as
 	// the proof of the cancelled session.
 	var start fileversion.RecordRef
-	var exit *fileversion.RecordRef
+	var exit, terminal *fileversion.RecordRef
 	if l.state.Token != nil {
-		start, exit = l.state.Token.StartRef, &l.state.Token.ExitRef
+		start, exit, terminal = l.state.Token.StartRef, &l.state.Token.ExitRef, &l.state.Token.ExitRef
 	}
 	if origin == fileversion.RedirectDecisionCancel {
 		if decision, ok := l.decision(ctx, decisionID); ok {
 			start = decision.StartRef
+		}
+		if l.decisionTerminal != nil {
+			terminal = l.decisionTerminal
 		}
 	}
 	next, err := s.workspace.ConfirmRedirect(ctx, fileversion.RedirectConfirmRequest{
 		Operation: fileversion.OperationID(l.state.RedirectID + ":confirmed"), RedirectID: l.state.RedirectID,
 		Obligation: l.state.Obligation, Thread: s.threadRef(), HostRunNo: l.state.HostRunNo,
 		Owner: l.owner(), LastC: state, Origin: origin, DecisionID: decisionID,
-		StartRef: &start, TerminalRef: exit, ExitRef: exit, StopRefs: l.stopRefs(),
+		StartRef: &start, TerminalRef: terminal, ExitRef: exit, StopRefs: l.stopRefs(ctx),
 	})
 	if err != nil {
 		return err
@@ -716,31 +921,95 @@ func (l *redirectLane) settleWith(ctx context.Context, token fileversion.Session
 }
 
 // confirmNatural confirms the terminal record of this invocation the
-// kernel wrote, then moves the redirect to S with origin natural. The
-// caller holds the lock of the session.
+// kernel wrote, then moves the redirect to S with origin natural. The row
+// must be the one the wrapper fingerprinted: the same identifier, kind,
+// schema and payload digest; the history must show the one original start
+// of the duty's run before it, no intervening start and no conflicting
+// terminal. The caller holds the lock of the session and the project.
 func (l *redirectLane) confirmNatural(ctx context.Context, terminal expectedRecord) error {
-	s := l.session
+	s, run := l.session, l.run
 	work, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleBound)
 	defer cancel()
 	records, err := s.store.Store.History(work, s.thread, 0)
 	if err != nil {
 		return fmt.Errorf("fileversion/host: the log of the thread %q: %w: %w", s.thread, fileversion.ErrRedirectSettlementUnconfirmed, err)
 	}
-	var found []store.Record
-	for _, record := range records {
+	expect, err := s.workspace.ExpectationOf(ctx, l.state.Obligation, fileversion.SessionRoleTerminal, terminal.id)
+	if err != nil {
+		return err
+	}
+	if expect == nil {
+		return fmt.Errorf("fileversion/host: the duty %q recorded no terminal expectation for the record %q: %w",
+			l.state.Obligation, terminal.id, fileversion.ErrRedirectNeedsDecision)
+	}
+	var found []int
+	for i, record := range records {
 		if record.ID == terminal.id {
-			found = append(found, record)
+			found = append(found, i)
 		}
 	}
-	if len(found) != 1 || found[0].Kind != terminal.kind || int(found[0].Schema) != terminal.schema {
-		return fmt.Errorf("fileversion/host: the thread %q holds %d records %q of the terminal of this invocation, want exactly one: %w",
+	if len(found) != 1 || records[found[0]].Kind != expect.Kind || int(records[found[0]].Schema) != int(expect.Schema) {
+		return fmt.Errorf("fileversion/host: the thread %q holds %d records %q of the terminal of this invocation, want exactly one of the fingerprinted kind and schema: %w",
 			s.thread, len(found), terminal.id, fileversion.ErrRedirectNeedsDecision)
 	}
-	if err := s.store.Store.SyncThreadRecord(work, s.thread, found[0]); err != nil {
-		return fmt.Errorf("fileversion/host: the terminal record %q at seq %d of thread %q: %w: %w",
-			found[0].ID, found[0].Seq, s.thread, fileversion.ErrRedirectSettlementUnconfirmed, err)
+	row := records[found[0]]
+	sum := sha256.Sum256(row.Payload)
+	if hex.EncodeToString(sum[:]) != expect.PayloadSHA256 {
+		return fmt.Errorf("fileversion/host: the terminal record %q of thread %q does not carry the bytes the kernel proposed: %w",
+			row.ID, s.thread, fileversion.ErrRedirectNeedsDecision)
 	}
-	l.terminalConfirmed = sessionRefOf(s.threadRef(), found[0])
+	var envelope envelopeType
+	if err := json.Unmarshal(row.Payload, &envelope); err != nil || envelope.Type != "done" {
+		return fmt.Errorf("fileversion/host: the terminal record %q of thread %q is no Done envelope: %w",
+			row.ID, s.thread, fileversion.ErrRedirectNeedsDecision)
+	}
+	// The one original start of the duty's run, before the terminal, with
+	// nothing that starts or ends a run in between.
+	startExpect, err := s.workspace.ExpectationOf(ctx, l.state.Obligation, fileversion.SessionRoleStart, "")
+	if err != nil {
+		return err
+	}
+	originalRun := expect.KernelRunID
+	if startExpect != nil && startExpect.KernelRunID != originalRun {
+		return fmt.Errorf("fileversion/host: the start %q of the duty %q belongs to the run %q, while the terminal belongs to the run %q: %w",
+			startExpect.RecordID, l.state.Obligation, startExpect.KernelRunID, originalRun, fileversion.ErrRedirectNeedsDecision)
+	}
+	startRow := -1
+	for i, record := range records[:found[0]] {
+		switch record.Kind {
+		case store.KindRunStarted:
+			if startExpect != nil && record.ID == startExpect.RecordID {
+				startSum := sha256.Sum256(record.Payload)
+				if startRow >= 0 || hex.EncodeToString(startSum[:]) != startExpect.PayloadSHA256 {
+					return fmt.Errorf("fileversion/host: the start record %q of the duty %q does not match its fingerprint or is not unique: %w",
+						startExpect.RecordID, l.state.Obligation, fileversion.ErrRedirectNeedsDecision)
+				}
+				startRow = i
+				continue
+			}
+			return fmt.Errorf("fileversion/host: the thread %q holds the run start %q before the terminal of the run %q: %w",
+				s.thread, record.ID, originalRun, fileversion.ErrRedirectNeedsDecision)
+		case store.KindAgentEvent, store.KindRunClosed, store.KindRunCancelled:
+			if record.ID != terminal.id {
+				return fmt.Errorf("fileversion/host: the thread %q holds the terminal %q before the terminal of the run %q: %w",
+					s.thread, record.ID, originalRun, fileversion.ErrRedirectNeedsDecision)
+			}
+		}
+	}
+	if startRow < 0 && startExpect != nil {
+		return fmt.Errorf("fileversion/host: the start record %q of the duty %q is not in the log of the thread: %w",
+			startExpect.RecordID, l.state.Obligation, fileversion.ErrRedirectNeedsDecision)
+	}
+	if err := s.store.Store.SyncThreadRecord(work, s.thread, row); err != nil {
+		return fmt.Errorf("fileversion/host: the terminal record %q at seq %d of thread %q: %w: %w",
+			row.ID, row.Seq, s.thread, fileversion.ErrRedirectSettlementUnconfirmed, err)
+	}
+	l.terminalConfirmed = sessionRefOf(s.threadRef(), row)
+	run.setSessionProof(&l.terminalConfirmed)
+	redirectSeam("synced")
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	state, err := s.copyStateLocked(ctx)
 	if err != nil {
 		return err
@@ -764,7 +1033,7 @@ func (l *redirectLane) confirmNatural(ctx context.Context, terminal expectedReco
 		Operation: fileversion.OperationID(l.state.RedirectID + ":confirmed"), RedirectID: l.state.RedirectID,
 		Obligation: l.state.Obligation, Thread: s.threadRef(), HostRunNo: l.state.HostRunNo,
 		Owner: l.owner(), LastC: state, Origin: fileversion.RedirectNatural,
-		StartRef: &start, TerminalRef: &ref, ExitRef: &exit, StopRefs: l.stopRefs(),
+		StartRef: &start, TerminalRef: &ref, ExitRef: &exit, StopRefs: l.stopRefs(ctx),
 	})
 	if err != nil {
 		return err
@@ -775,16 +1044,32 @@ func (l *redirectLane) confirmNatural(ctx context.Context, terminal expectedReco
 
 // confirmNeverEstablished moves the redirect to S with the proof that the
 // invocation never entered the session: the launch domain is sealed (the
-// run is joined), the ledger holds no start expectation for the duty, the
-// log of the thread holds no start at or after the admission baseline, the
-// duty has no establishment witness and no admitted writer. A start
-// expectation whose row is missing is ambiguous. The caller holds the lock.
+// run is joined), no writer of the duty is unaccounted for, the ledger
+// holds no start expectation for the duty, the log of the thread holds no
+// run_started at or after the admission baseline, the duty was not
+// resumed from an earlier run, and the duty has no establishment witness.
+// A start expectation whose row is missing is ambiguous. A cancelled
+// read-only resume instead names the previously confirmed cancellation of
+// the thread: that row is confirmed again and recorded as the terminal
+// expectation of the duty. The caller holds the lock and the project.
 func (l *redirectLane) confirmNeverEstablished(ctx context.Context, origin string) error {
 	s, run := l.session, l.run
 	if run.owedCaptureNow() || run.writerAdmittedNow() {
 		return fmt.Errorf("fileversion/host: the duty %q admitted a writer: %w", l.state.Obligation, fileversion.ErrRedirectNeedsDecision)
 	}
-	if origin == fileversion.RedirectNeverEstablished {
+	admission, _, err := s.workspace.AdmissionOf(ctx, l.state.Obligation)
+	if err != nil {
+		return err
+	}
+	var terminal *fileversion.RecordRef
+	work, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleBound)
+	defer cancel()
+	switch origin {
+	case fileversion.RedirectNeverEstablished:
+		if admission.ResumedStartRef != nil {
+			return fmt.Errorf("fileversion/host: the duty %q continues the resumed run: the absence of a new start is no proof: %w",
+				l.state.Obligation, fileversion.ErrRedirectNeedsDecision)
+		}
 		expect, err := s.workspace.ExpectationOf(ctx, l.state.Obligation, fileversion.SessionRoleStart, "")
 		if err != nil {
 			return err
@@ -793,7 +1078,7 @@ func (l *redirectLane) confirmNeverEstablished(ctx context.Context, origin strin
 			return fmt.Errorf("fileversion/host: the duty %q expected a start the log does not hold: %w",
 				l.state.Obligation, fileversion.ErrRedirectNeedsDecision)
 		}
-		records, err := s.store.Store.History(ctx, s.thread, run.headBeforeNow())
+		records, err := s.store.Store.History(work, s.thread, run.headBeforeNow())
 		if err != nil {
 			return err
 		}
@@ -802,6 +1087,43 @@ func (l *redirectLane) confirmNeverEstablished(ctx context.Context, origin strin
 				return fmt.Errorf("fileversion/host: the thread %q holds a run start at or after the admission baseline %d: %w",
 					s.thread, run.headBeforeNow(), fileversion.ErrRedirectNeedsDecision)
 			}
+		}
+	case fileversion.RedirectCancelledReadOnly:
+		records, err := s.store.Store.History(work, s.thread, 0)
+		if err != nil {
+			return err
+		}
+		cancelled := -1
+		for i, record := range records {
+			if record.Kind == store.KindRunCancelled {
+				cancelled = i
+			}
+		}
+		if cancelled < 0 {
+			return fmt.Errorf("fileversion/host: the thread %q holds no confirmed cancellation for the read-only resume of the duty %q to reference: %w",
+				s.thread, l.state.Obligation, fileversion.ErrRedirectNeedsDecision)
+		}
+		row := records[cancelled]
+		if err := s.store.Store.SyncThreadRecord(work, s.thread, row); err != nil {
+			return fmt.Errorf("fileversion/host: the cancellation record %q at seq %d of thread %q: %w: %w",
+				row.ID, row.Seq, s.thread, fileversion.ErrRedirectSettlementUnconfirmed, err)
+		}
+		sum := sha256.Sum256(row.Payload)
+		ref, err := s.workspace.RecordSessionExpect(ctx, fileversion.SessionExpectRequest{
+			Obligation: l.state.Obligation, HostRunNo: l.state.HostRunNo, Thread: s.threadRef(), Role: fileversion.SessionRoleTerminal,
+			KernelRunID: trimRunSuffix(row.ID), RecordID: row.ID, Kind: row.Kind, Schema: uint64(row.Schema),
+			PayloadSHA256: hex.EncodeToString(sum[:]),
+		})
+		if err != nil {
+			return err
+		}
+		terminal = &ref
+		confirmed := sessionRefOf(s.threadRef(), row)
+		l.terminalConfirmed = confirmed
+		run.setSessionProof(&confirmed)
+		redirectSeam("synced")
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
 	state, err := s.copyStateLocked(ctx)
@@ -812,7 +1134,7 @@ func (l *redirectLane) confirmNeverEstablished(ctx context.Context, origin strin
 	next, err := s.workspace.ConfirmRedirect(ctx, fileversion.RedirectConfirmRequest{
 		Operation: fileversion.OperationID(l.state.RedirectID + ":confirmed"), RedirectID: l.state.RedirectID,
 		Obligation: l.state.Obligation, Thread: s.threadRef(), HostRunNo: l.state.HostRunNo,
-		Owner: l.owner(), LastC: state, Origin: origin, NoStartProof: &baseline, StopRefs: l.stopRefs(),
+		Owner: l.owner(), LastC: state, Origin: origin, TerminalRef: terminal, NoStartProof: &baseline, StopRefs: l.stopRefs(ctx),
 	})
 	if err != nil {
 		return err
@@ -886,10 +1208,17 @@ func (l *redirectLane) owner() fileversion.Owner {
 	return l.run.obligation.Owner
 }
 
-// stopRefs names the stop proofs of the writers the run joined; the lane
-// of this row joins no program writer, so the list is empty until the
-// program lane hands its proofs over.
-func (l *redirectLane) stopRefs() []fileversion.RecordRef { return nil }
+// stopRefs names the durable stop records of the writers the duty
+// admitted, read from the ledger: the planner refuses a token or a
+// confirmation that leaves a prepared capture neither stopped nor
+// landed.
+func (l *redirectLane) stopRefs(ctx context.Context) []fileversion.RecordRef {
+	refs, err := l.session.workspace.WriterStopsOf(ctx, l.state.Obligation)
+	if err != nil {
+		return nil
+	}
+	return refs
+}
 
 // recordedToken reads the original credential the run_exit record of this
 // duty kept. The record is the durable token; the lane never collects a
@@ -999,6 +1328,10 @@ type SettlementInspection struct {
 	// Stage is the stage of the redirect.
 	Stage string
 
+	// OriginalRun is the kernel run the duty's invocation is: the run a
+	// decision may settle.
+	OriginalRun string
+
 	// Target is the current incomplete run of the thread and its head:
 	// the exact tuple a decision authorizes. Nil when the thread holds no
 	// incomplete run.
@@ -1010,7 +1343,8 @@ type SettlementInspection struct {
 }
 
 // InspectSettlement shows the exact still-incomplete original run and its
-// revision. It writes nothing.
+// revision. It writes nothing. A completed redirect has nothing to
+// inspect and is refused as such.
 func (s *Session) InspectSettlement(ctx context.Context) (SettlementInspection, error) {
 	if err := s.checkOpen(); err != nil {
 		return SettlementInspection{}, err
@@ -1021,8 +1355,9 @@ func (s *Session) InspectSettlement(ctx context.Context) (SettlementInspection, 
 	if err := lane.subject(ctx); err != nil {
 		return SettlementInspection{}, err
 	}
-	if lane.state.RedirectID == "" {
-		return SettlementInspection{}, fmt.Errorf("fileversion/host: the thread %q is not frozen by a redirect: %w", s.thread, fileversion.ErrNotFound)
+	if lane.state.RedirectID == "" || lane.run == nil || lane.state.Stage == fileversion.RedirectStageD {
+		return SettlementInspection{}, fmt.Errorf("fileversion/host: the thread %q holds no frozen redirect to inspect: %w",
+			s.thread, fileversion.ErrNotFound)
 	}
 	if !lane.run.joined() {
 		return SettlementInspection{}, fmt.Errorf("fileversion/host: the run of the duty %q is not joined yet: %w",
@@ -1032,10 +1367,16 @@ func (s *Session) InspectSettlement(ctx context.Context) (SettlementInspection, 
 	if err != nil && !errors.Is(err, agent.ErrNothingToSettle) {
 		return SettlementInspection{}, err
 	}
-	inspection := SettlementInspection{
-		RedirectID: lane.state.RedirectID, Obligation: lane.state.Obligation, Stage: lane.state.Stage,
+	original, err := s.workspace.OriginalRunOf(ctx, lane.state.Obligation)
+	if err != nil {
+		return SettlementInspection{}, err
 	}
-	if target != nil {
+	inspection := SettlementInspection{
+		RedirectID: lane.state.RedirectID, Obligation: lane.state.Obligation, Stage: lane.state.Stage, OriginalRun: original,
+	}
+	if target != nil && target.RunID == original {
+		// Only the original run of the duty is shown as its target; a
+		// successor on the same thread is another run's business.
 		inspection.Target = &fileversion.SessionToken{ThreadID: target.ThreadID, RunID: target.RunID, ExpectedHead: target.ExpectedHead}
 	}
 	if lane.state.Token != nil {
@@ -1066,13 +1407,17 @@ type SettlementDecision struct {
 // SettleInspected records the decision and settles with its own exact
 // target.
 //
-// The decision is persisted before the settlement runs. Under the lock the
-// tuple is checked against the kernel: a target that now belongs to a
-// successor run is refused and nothing is recorded. The settlement uses
-// the same session-sync protocol as the original token, and the
-// confirmation carries the decision's identifier; the original token of
-// the redirect is never filled or revised. A quarantine keeps the thread
-// isolated: the decision is recorded and the redirect stays frozen.
+// The decision is persisted before the settlement runs. Under the lock,
+// the ownership of the store and the project are held while the tuple is
+// checked against the kernel and against the original run of the duty: a
+// successor's tuple, or a target that moved on, is refused and nothing is
+// recorded. Only the latest decision of a redirect may act; a superseded
+// identifier authorizes nothing, and its retry is a status. The
+// settlement uses the same session-sync protocol as the original token,
+// and the confirmation carries the decision's identifier; the original
+// token of the redirect is never filled or revised. A quarantine keeps
+// the thread isolated: the decision is recorded and the redirect stays
+// frozen.
 func (s *Session) SettleInspected(ctx context.Context, decision SettlementDecision) (OperationStatus, error) {
 	if err := s.checkOpen(); err != nil {
 		return OperationStatus{}, err
@@ -1089,6 +1434,9 @@ func (s *Session) SettleInspected(ctx context.Context, decision SettlementDecisi
 	if lane.state.RedirectID == "" || lane.run == nil {
 		return OperationStatus{}, fmt.Errorf("fileversion/host: the thread %q is not frozen by a redirect this session holds: %w", s.thread, fileversion.ErrNotFound)
 	}
+	if lane.state.Stage == fileversion.RedirectStageD {
+		return lane.status(fileversion.RedirectStageD, nil), nil
+	}
 	if !lane.run.joined() {
 		return OperationStatus{}, fmt.Errorf("fileversion/host: the run of the duty %q is not joined yet: %w",
 			lane.state.Obligation, fileversion.ErrRedirectNeedsDecision)
@@ -1096,15 +1444,26 @@ func (s *Session) SettleInspected(ctx context.Context, decision SettlementDecisi
 	defer lane.remember()
 	var status OperationStatus
 	err := s.withProject(func() error {
-		var err error
-		status, err = lane.decide(ctx, decision)
-		return err
+		return s.workspace.UnderProject(ctx, func(held context.Context) error {
+			if err := s.store.Verify(); err != nil {
+				return fmt.Errorf("%w: the session store: %w", fileversion.ErrRedirectSettlementUnconfirmed, err)
+			}
+			var err error
+			status, err = lane.decide(held, decision)
+			return err
+		})
 	})
 	if err != nil || lane.state.Stage != fileversion.RedirectStageS {
 		return status, err
 	}
 	redirectSeam(fileversion.RedirectStageS)
+	if err := lane.reproveSession(ctx); err != nil {
+		return lane.status(fileversion.RedirectStageS, err), nil
+	}
 	if err := lane.finishFiles(ctx); err != nil {
+		return lane.status(fileversion.RedirectStageS, err), nil
+	}
+	if err := lane.reread(ctx); err != nil {
 		return lane.status(fileversion.RedirectStageS, err), nil
 	}
 	redirectSeam(fileversion.RedirectStageD)
@@ -1112,15 +1471,123 @@ func (s *Session) SettleInspected(ctx context.Context, decision SettlementDecisi
 	return lane.status(fileversion.RedirectStageD, nil), nil
 }
 
+// reread reads the redirect back from the ledger after the completion
+// frame, so the reported stage is the committed one.
+func (l *redirectLane) reread(ctx context.Context) error {
+	state, err := l.session.workspace.Redirect(ctx, l.state.RedirectID)
+	if err != nil {
+		return err
+	}
+	l.state = state
+	return nil
+}
+
+// reproveSession sets the session proof the finish frame carries: the
+// row the confirmation of the redirect relied on, read again from the
+// log of the thread and confirmed durable once more. A session that
+// resumes a redirect at S has no memory of the row the old process
+// synced; the records of the redirect name it.
+func (l *redirectLane) reproveSession(ctx context.Context) error {
+	s, run := l.session, l.run
+	if run.sessionProofNow() != nil {
+		return nil
+	}
+	confirmed := l.state.Confirmed
+	if confirmed == nil {
+		return fmt.Errorf("fileversion/host: the redirect %q reached S without a confirmation: %w", l.state.RedirectID, fileversion.ErrRedirectConflict)
+	}
+	if confirmed.Origin == fileversion.RedirectNeverEstablished {
+		// No run started: the duty closes without a session proof.
+		return nil
+	}
+	work, cancel := contextWithoutCancelWithDeadline(ctx)
+	defer cancel()
+	records, err := s.store.Store.History(work, s.thread, 0)
+	if err != nil {
+		return fmt.Errorf("fileversion/host: the log of the thread %q: %w: %w", s.thread, fileversion.ErrRedirectSettlementUnconfirmed, err)
+	}
+	var row *store.Record
+	switch confirmed.Origin {
+	case fileversion.RedirectNatural, fileversion.RedirectCancelledReadOnly:
+		if confirmed.TerminalRef == nil {
+			return fmt.Errorf("fileversion/host: the confirmation of the redirect %q names no terminal: %w", l.state.RedirectID, fileversion.ErrRedirectConflict)
+		}
+		expect, err := s.workspace.ExpectationOf(ctx, l.state.Obligation, fileversion.SessionRoleTerminal, "")
+		if err != nil {
+			return err
+		}
+		if expect == nil {
+			return fmt.Errorf("fileversion/host: the terminal expectation of the duty %q is not recorded: %w", l.state.Obligation, fileversion.ErrRedirectConflict)
+		}
+		for i := range records {
+			if records[i].ID == expect.RecordID {
+				row = &records[i]
+			}
+		}
+	case fileversion.RedirectOriginalCancel:
+		settled, err := s.workspace.OriginalRunOf(ctx, l.state.Obligation)
+		if err != nil {
+			return err
+		}
+		for i := range records {
+			if records[i].Kind == store.KindRunCancelled && records[i].ID == settled+"-cancel" {
+				row = &records[i]
+			}
+		}
+	case fileversion.RedirectDecisionCancel:
+		decision, ok := l.decision(ctx, confirmed.DecisionID)
+		if !ok {
+			return fmt.Errorf("fileversion/host: the confirmation of the redirect %q names no recorded decision: %w", l.state.RedirectID, fileversion.ErrRedirectConflict)
+		}
+		target, err := fileversion.DecodeSessionToken(decision.ExactTarget)
+		if err != nil {
+			return err
+		}
+		for i := range records {
+			if records[i].Kind == store.KindRunCancelled && records[i].ID == target.RunID+"-cancel" {
+				row = &records[i]
+			}
+		}
+	}
+	if row == nil {
+		return fmt.Errorf("fileversion/host: the record the confirmation of the redirect %q relied on is not in the log of the thread %q: %w",
+			l.state.RedirectID, s.thread, fileversion.ErrRedirectConflict)
+	}
+	if err := s.store.Store.SyncThreadRecord(work, s.thread, *row); err != nil {
+		return fmt.Errorf("fileversion/host: the record %q at seq %d of thread %q: %w: %w",
+			row.ID, row.Seq, s.thread, fileversion.ErrRedirectSettlementUnconfirmed, err)
+	}
+	proof := sessionRefOf(s.threadRef(), *row)
+	run.setSessionProof(&proof)
+	return nil
+}
+
 // decide records the decision and runs the settlement it authorizes. The
-// caller holds the lock of the session; the file finish runs after the
-// lock is released.
+// caller holds the lock of the session and the project; the file finish
+// runs after the lock is released.
 func (l *redirectLane) decide(ctx context.Context, decision SettlementDecision) (OperationStatus, error) {
 	s := l.session
-	if prior, ok := l.decision(ctx, decision.DecisionID); ok {
-		// A retry of a recorded decision authorizes nothing new: it
-		// reports the stage its settlement reached, or finishes the
-		// settlement the first attempt did not confirm.
+	// The decision binds the original run of the duty: a successor's tuple
+	// on the same thread never settles under the old redirect.
+	original, err := s.workspace.OriginalRunOf(ctx, l.state.Obligation)
+	if err != nil {
+		return OperationStatus{}, err
+	}
+	if original == "" || decision.Expected.RunID != original {
+		return OperationStatus{}, fmt.Errorf("fileversion/host: the decision authorizes the run %q, while the duty %q is the run %q: %w",
+			decision.Expected.RunID, l.state.Obligation, original, fileversion.ErrRedirectConflict)
+	}
+	latest, hasLatest, err := s.workspace.LatestDecision(ctx, l.state.RedirectID)
+	if err != nil {
+		return OperationStatus{}, err
+	}
+	if prior, recorded := l.decision(ctx, decision.DecisionID); recorded {
+		// A recorded decision acts only while it is the latest one; a
+		// superseded identifier authorizes nothing.
+		if hasLatest && latest.DecisionID != decision.DecisionID {
+			return l.status(l.state.Stage, fmt.Errorf("fileversion/host: the decision %q is superseded by %q: %w",
+				decision.DecisionID, latest.DecisionID, fileversion.ErrRedirectConflict)), nil
+		}
 		if prior.ExactTarget != decision.Expected.Encode() {
 			return l.status(l.state.Stage, fmt.Errorf("fileversion/host: the decision %q authorized another tuple: %w",
 				decision.DecisionID, fileversion.ErrOperationMismatch)), nil
@@ -1129,6 +1596,10 @@ func (l *redirectLane) decide(ctx context.Context, decision SettlementDecision) 
 			return l.status(l.state.Stage, nil), nil
 		}
 		return l.settleByDecision(ctx, decision)
+	}
+	if hasLatest && decision.Supersedes != latest.DecisionID {
+		return OperationStatus{}, fmt.Errorf("fileversion/host: the decision %q supersedes %q, while the decision %q is the latest one: %w",
+			decision.DecisionID, decision.Supersedes, latest.DecisionID, fileversion.ErrRedirectConflict)
 	}
 	target, err := settlementTarget(ctx, s.managed, s.thread)
 	if err != nil {

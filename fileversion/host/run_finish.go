@@ -225,15 +225,34 @@ func (r *Run) finish(ctx context.Context, class string) {
 	// The description of the round goes on the node the run installed.
 	// The nodes the run inherited keep the description they have.
 	r.describeRound(work, class)
-	if frozen {
+	if frozen || r.dutyHeldAfterFinish(work) {
 		// The seat stays with the run until the frame of the redirect is
-		// durable; neither Done nor a late task releases it.
+		// durable; neither Done nor a late task releases it. A freeze that
+		// landed after the snapshot above leaves the duty open under the
+		// redirect, and the refused ordinary finish keeps the seat too.
 		close(r.finished)
 		return
 	}
 	r.releaseSeat(work)
 	r.session.release(r)
 	close(r.finished)
+}
+
+// dutyHeldAfterFinish reports that the duty is still open and frozen by a
+// redirect after the ordinary finish: the freeze may have landed after the
+// finish took its snapshot, so the ledger decides under the lock.
+func (r *Run) dutyHeldAfterFinish(ctx context.Context) bool {
+	duty := r.obligationNow()
+	held := false
+	err := r.session.withProject(func() error {
+		_, frozen, err := r.session.workspace.RedirectOfDuty(ctx, duty.Obligation)
+		if err != nil {
+			return err
+		}
+		held = frozen
+		return nil
+	})
+	return err == nil && held
 }
 
 // joinWriters joins the real writers of the run.

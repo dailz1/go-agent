@@ -34,9 +34,18 @@ func (s *Session) ResumeThread(ctx context.Context, thread string) (*agent.RunRe
 	if err := run.claim(); err != nil {
 		return nil, err
 	}
+	ctx, cancel := run.deriveStreamContext(ctx)
+	defer cancel()
 	if err := run.begin(ctx); err != nil {
 		run.finish(ctx, "failed")
 		return nil, err
+	}
+	// A resumed duty continues the original run: its start record is the
+	// one the admission resumed, and the redirect of the duty names it.
+	if duty := run.obligationNow(); duty.Obligation != "" {
+		if admission, _, err := s.workspace.AdmissionOf(ctx, duty.Obligation); err == nil {
+			run.setResumedStart(admission.ResumedStartRef)
+		}
 	}
 	result, err := run.agent.ResumeThread(ctx, thread)
 	if err != nil {

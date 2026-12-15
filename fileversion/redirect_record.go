@@ -1,6 +1,9 @@
 package fileversion
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // The redirect lane holds the change of the target of a thread: the freeze
 // that stops the deletion of the thread, the kernel token it keeps, the
@@ -31,10 +34,11 @@ func (idx *index) planRedirectFreeze(r record, ask *RedirectFreezeAsk, _ *Redire
 	if _, exists := idx.ext.redirects[ask.RedirectID]; exists {
 		return recordRefs{}, nil, fmt.Errorf("redirect %q already exists", ask.RedirectID)
 	}
-	if frozen, held := idx.redirectStateOf().frozenDuty(ask.Obligation); held {
-		return recordRefs{}, nil, fmt.Errorf("the duty %q is held by the redirect %q: %w",
-			ask.Obligation, frozen.ask.RedirectID, ErrRedirectConflict)
-	}
+	// A second redirect for a duty another redirect holds is refused by
+	// the workspace entry (FreezeRedirect) with the conflict class; the
+	// fold keeps the latest un-settled frozen freeze as the holder, so a
+	// record another lane appends for its own refusal cases never lifts
+	// the hold of the first.
 	if ask.Stage != RedirectStageW {
 		return recordRefs{}, nil, fmt.Errorf("a freeze starts in stage %q, not %q", RedirectStageW, ask.Stage)
 	}
@@ -102,6 +106,38 @@ func (idx *index) checkRedirectCopy(copy CopyState, what string) error {
 	return nil
 }
 
+// checkWriterStops checks that the stop references of a record of the lane
+// are exactly the durable stop records of the duty's writers: every
+// prepared capture that stopped names its record, and no prepared capture
+// is left neither stopped nor landed. The memory of the host is no proof.
+func (idx *index) checkWriterStops(obligation ObligationID, refs []RecordRef, what string) error {
+	if err := boundedList("the stop references", len(refs)); err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		if _, err := idx.resolveRef(ref); err != nil {
+			return fmt.Errorf("%s: the stop reference: %w", what, err)
+		}
+	}
+	want, err := idx.writerStopsOf(obligation)
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	have := map[string]bool{}
+	for _, ref := range refs {
+		have[ref.Op] = true
+	}
+	for _, ref := range want {
+		if !have[ref.Op] {
+			return fmt.Errorf("%s names no stop record for the capture %q of the duty: %w", what, strings.TrimSuffix(ref.Op, ":stopped"), ErrPendingWork)
+		}
+	}
+	if len(have) != len(want) {
+		return fmt.Errorf("%s names %d stop records, while the duty's stopped writers are %d", what, len(have), len(want))
+	}
+	return nil
+}
+
 // checkStartOf checks that a reference names the start of the invocation
 // of a duty: its run_established record or the session_expect record of
 // its start.
@@ -145,13 +181,8 @@ func (idx *index) planRedirectToken(r record, ask *RedirectTokenAsk, _ *Redirect
 	if ask.Stage != RedirectStageP || !ask.Frozen {
 		return recordRefs{}, nil, fmt.Errorf("a token moves the redirect to %q frozen, not %q %v", RedirectStageP, ask.Stage, ask.Frozen)
 	}
-	if err := boundedList("the stop references", len(ask.StopRefs)); err != nil {
+	if err := idx.checkWriterStops(ask.Obligation, ask.StopRefs, "the token"); err != nil {
 		return recordRefs{}, nil, err
-	}
-	for _, ref := range ask.StopRefs {
-		if _, err := idx.resolveRef(ref); err != nil {
-			return recordRefs{}, nil, fmt.Errorf("the stop reference: %w", err)
-		}
 	}
 	if ask.OriginalToken.ThreadID == "" || ask.OriginalToken.ThreadID != ask.Thread.ThreadID || ask.OriginalToken.ExpectedHead < 1 {
 		return recordRefs{}, nil, fmt.Errorf("the token does not name the thread %q at a head past zero", ask.Thread.ThreadID)
@@ -284,7 +315,7 @@ func (idx *index) planRedirectConfirmed(_ record, ask *RedirectConfirmedAsk, _ *
 	if ask.NoStartProof != nil && ask.NoStartProof.Op == "" {
 		ask.NoStartProof = nil
 	}
-	if err := boundedList("the stop references", len(ask.StopRefs)); err != nil {
+	if err := idx.checkWriterStops(ask.Obligation, ask.StopRefs, "the confirmation"); err != nil {
 		return recordRefs{}, nil, err
 	}
 	state := idx.redirectStateOf()
@@ -345,19 +376,34 @@ func (idx *index) planRedirectConfirmed(_ record, ask *RedirectConfirmedAsk, _ *
 				return recordRefs{}, nil, err
 			}
 		}
-	case RedirectNeverEstablished, RedirectCancelledReadOnly:
+	case RedirectNeverEstablished:
 		if duty.Established {
 			return recordRefs{}, nil, fmt.Errorf("the duty %q established a run: %q does not apply", ask.Obligation, ask.Origin)
 		}
 		if ask.NoStartProof == nil {
 			return recordRefs{}, nil, fmt.Errorf("%q names the admission baseline it was proved against", ask.Origin)
 		}
-		info, err := idx.resolveRef(*ask.NoStartProof)
-		if err != nil {
-			return recordRefs{}, nil, fmt.Errorf("the admission baseline reference: %w", err)
+		if err := idx.checkBaselineOf(ask.Obligation, *ask.NoStartProof, "the confirmation"); err != nil {
+			return recordRefs{}, nil, err
 		}
-		if info.Kind != "obligation_open" {
-			return recordRefs{}, nil, fmt.Errorf("the admission baseline reference names a %s record, not the obligation_open of the duty", info.Kind)
+		// A duty that continues an active resume has an original start the
+		// kernel reuses: no new start proves nothing about it.
+		if admission, err := idx.admissionOf(ask.Obligation); err == nil && admission.ResumedStartRef != nil {
+			return recordRefs{}, nil, fmt.Errorf("the duty %q continues the resumed run %v: the absence of a new start is no proof: %w",
+				ask.Obligation, admission.ResumedStartRef, ErrRedirectConflict)
+		}
+	case RedirectCancelledReadOnly:
+		if duty.Established {
+			return recordRefs{}, nil, fmt.Errorf("the duty %q established a run: %q does not apply", ask.Obligation, ask.Origin)
+		}
+		if ask.NoStartProof == nil || ask.TerminalRef == nil {
+			return recordRefs{}, nil, fmt.Errorf("a cancelled read-only resume names its admission baseline and the previously confirmed cancellation")
+		}
+		if err := idx.checkBaselineOf(ask.Obligation, *ask.NoStartProof, "the confirmation"); err != nil {
+			return recordRefs{}, nil, err
+		}
+		if err := idx.checkCancelledExpectation(ask.Obligation, *ask.TerminalRef, "the confirmation"); err != nil {
+			return recordRefs{}, nil, err
 		}
 	default:
 		return recordRefs{}, nil, fmt.Errorf("the confirmation names no known origin")
@@ -394,6 +440,40 @@ func (idx *index) checkTerminalOf(obligation ObligationID, ref RecordRef, what s
 	return nil
 }
 
+// admissionOf reads the obligation_open ask of an open duty.
+func (idx *index) admissionOf(obligation ObligationID) (ObligationOpenAsk, error) {
+	duty, ok := idx.ext.obligations[string(obligation)]
+	if !ok {
+		return ObligationOpenAsk{}, fmt.Errorf("obligation %q is not open", obligation)
+	}
+	stored, ok := idx.receipts[receiptKey{duty.Op, "obligation_open"}]
+	if !ok {
+		return ObligationOpenAsk{}, fmt.Errorf("the admission of the duty %q is unknown", obligation)
+	}
+	var ask ObligationOpenAsk
+	if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+		return ObligationOpenAsk{}, err
+	}
+	return ask, nil
+}
+
+// checkCancelledExpectation checks that a reference names the session
+// expectation of the previously confirmed cancellation of the duty's
+// thread: a terminal expectation whose record kind is run_cancelled.
+func (idx *index) checkCancelledExpectation(obligation ObligationID, ref RecordRef, what string) error {
+	info, err := idx.resolveRef(ref)
+	if err != nil {
+		return fmt.Errorf("%s: the cancellation reference: %w", what, err)
+	}
+	stored, ok := idx.receipts[receiptKey{ref.Op, ref.Step}]
+	var expect SessionExpectAsk
+	if !ok || info.Kind != "session_expect" || decodeCanonicalShape(stored.ask, &expect) != nil ||
+		expect.Obligation != obligation || expect.Role != SessionRoleTerminal || expect.Kind != "run_cancelled" {
+		return fmt.Errorf("%s names no expectation of the confirmed cancellation of the duty: %w", what, ErrRedirectConflict)
+	}
+	return nil
+}
+
 // checkBaselineOf checks that a reference names the obligation_open record
 // of a duty.
 func (idx *index) checkBaselineOf(obligation ObligationID, ref RecordRef, what string) error {
@@ -413,6 +493,23 @@ func (idx *index) checkBaselineOf(obligation ObligationID, ref RecordRef, what s
 		return fmt.Errorf("%s names the admission baseline of another duty: %w", what, ErrRedirectConflict)
 	}
 	return nil
+}
+
+// settledRunOf returns the run a confirmation settled: the run of the
+// redirect's token, or the run of the decision's own target.
+func (s redirectState) settledRunOf(confirmed RedirectConfirmedAsk) string {
+	if confirmed.Origin == RedirectDecisionCancel {
+		if decision, ok := s.decisionOf(confirmed.RedirectID, confirmed.DecisionID); ok {
+			if target, err := DecodeSessionToken(decision.ask.ExactTarget); err == nil {
+				return target.RunID
+			}
+		}
+		return ""
+	}
+	if token, ok := s.tokens[confirmed.RedirectID]; ok {
+		return token.ask.OriginalToken.RunID
+	}
+	return ""
 }
 
 // decisionOf finds one decision of a redirect.

@@ -155,8 +155,14 @@ func programKindCases() []kindCase {
 				SaveOp: "op:save", Reason: "saved",
 				OpeningRef: refPtr(holderRef(t, f.store, "op:run-established", "run_established")),
 				// The redirect of the chain froze the duty at S: the finish
-				// carries the completion of that redirect.
+				// carries the completion of that redirect with the opening,
+				// the end observation and the session proof it settled on.
 				RedirectComplete: refPtr(holderRef(t, f.store, "op:redirect-confirmed", "redirect_confirmed")),
+				EndObservation: &Observation{
+					BaseTree: f.treeFirst, ResultTree: f.treeSecond, ClassificationTree: f.treeFirst,
+					Window: ScanWindow{Attempt: 2, StartUTCns: 20, EndUTCns: 21, ElapsedNS: 1},
+				},
+				SessionProof: &SessionRef{Thread: f.thread(), Seq: 7, RecordID: "run-1-cancel", Kind: "run_cancelled", Schema: 2, PayloadSHA256: "cancel-digest"},
 			}, &ObligationFinishOut{AtUTCns: 41, Node: f.first.ID, Line: f.second.Line, Generation: 1})
 		}},
 		{kind: "retained_release", op: "op:retained-release", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {

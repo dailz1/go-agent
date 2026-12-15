@@ -169,6 +169,22 @@ type Run struct {
 	resumedStart *fileversion.RecordRef
 }
 
+// deriveStreamContext gives the invocation a context of its own: a
+// redirect stops it after the freeze is durable, and the caller's context
+// still bounds the caller's own wait. Every managed entry that calls the
+// kernel goes through it, the resume included.
+func (r *Run) deriveStreamContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	r.mu.Lock()
+	r.cancel = cancel
+	r.streamCtx = ctx
+	if r.expectations == nil {
+		r.expectations = make(map[string]expectedRecord)
+	}
+	r.mu.Unlock()
+	return ctx, cancel
+}
+
 // Stream returns the one-shot lazy iterator of the run.
 //
 // Nothing is taken and nothing is written before the iteration starts: the
@@ -187,13 +203,8 @@ func (r *Run) Stream(ctx context.Context) iter.Seq2[agent.AgentEvent, error] {
 		// The invocation runs on a context of its own: a redirect stops
 		// it after the freeze is durable, and the caller's context still
 		// bounds the caller's own wait.
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := r.deriveStreamContext(ctx)
 		defer cancel()
-		r.mu.Lock()
-		r.cancel = cancel
-		r.streamCtx = ctx
-		r.expectations = make(map[string]expectedRecord)
-		r.mu.Unlock()
 		if err := r.begin(ctx); err != nil {
 			yield(nil, err)
 			r.finish(ctx, ExitFailed)

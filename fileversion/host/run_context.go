@@ -261,9 +261,18 @@ func (r *Run) finishFiles(ctx context.Context, completion *fileversion.RedirectC
 			return SavepointResult{}, err
 		}
 	}
-	end, err := r.endScan(ctx, start)
+	// A matched end scan the duty committed is reused: the ordinary finish
+	// that a late freeze refused may have committed its scan already.
+	committed, base, found, err := r.session.workspace.CommittedEndScan(ctx, r.obligationNow().Obligation)
 	if err != nil {
 		return SavepointResult{}, err
+	}
+	end := endScan{out: committed, base: base, window: committed.Window}
+	if !found {
+		end, err = r.endScan(ctx, start)
+		if err != nil {
+			return SavepointResult{}, err
+		}
 	}
 	outcome, err := r.commitSavepointWith(ctx, start, end, completion)
 	if err != nil {

@@ -219,6 +219,14 @@ func (w *Workspace) acquireProject(ctx context.Context) (func(), error) {
 // The store's own mutating calls take the project lock themselves, so they
 // must not run while this handle holds it.
 func (w *Workspace) withProject(ctx context.Context, fn func(idx *index) error) error {
+	// A context marked by UnderProject already holds the project lock of
+	// this handle for the whole span; the call runs under that hold.
+	if held, _ := ctx.Value(projectHeldKey{}).(*Workspace); held == w && w.holdsProject() {
+		if err := w.store.refresh(); err != nil {
+			return err
+		}
+		return fn(w.store.idx)
+	}
 	release, err := w.acquireProject(ctx)
 	if err != nil {
 		return err
@@ -228,6 +236,17 @@ func (w *Workspace) withProject(ctx context.Context, fn func(idx *index) error) 
 		return err
 	}
 	return fn(w.store.idx)
+}
+
+// projectHeldKey marks a context that runs under the project lock a
+// Workspace.UnderProject hold took.
+type projectHeldKey struct{}
+
+// holdsProject reports whether this handle holds the project lock.
+func (w *Workspace) holdsProject() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.held.project
 }
 
 // copyLock takes the stable copy lock of a copy. The lock file lives in the

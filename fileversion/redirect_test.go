@@ -10,6 +10,7 @@ package fileversion
 // from the facts the freeze recorded is refused.
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -113,10 +114,6 @@ func TestRedirectFreezeNeedsTheExactOpenDuty(t *testing.T) {
 		name string
 		ask  *RedirectFreezeAsk
 	}{
-		{"another redirect for the same duty", &RedirectFreezeAsk{
-			Project: operationProject, RedirectID: "rd-2", Obligation: c.duty.Obligation, HostRunNo: c.duty.HostRunNo,
-			Thread: c.thread(), Owner: c.duty.Owner, SourceC: c.copy(), SaveOp: SaveOperation(c.duty.Obligation), Stage: RedirectStageW, Frozen: true,
-		}},
 		{"another holder", &RedirectFreezeAsk{
 			Project: operationProject, RedirectID: "rd-3", Obligation: c.duty.Obligation, HostRunNo: c.duty.HostRunNo,
 			Thread: c.thread(), Owner: Owner{HolderID: "holder-2", ClaimEpoch: 1}, SourceC: c.copy(), SaveOp: SaveOperation(c.duty.Obligation), Stage: RedirectStageW, Frozen: true,
@@ -125,16 +122,30 @@ func TestRedirectFreezeNeedsTheExactOpenDuty(t *testing.T) {
 			Project: operationProject, RedirectID: "rd-4", Obligation: c.duty.Obligation, HostRunNo: c.duty.HostRunNo,
 			Thread: ThreadRef{StoreNamespace: "ns", ThreadID: "th-2"}, Owner: c.duty.Owner, SourceC: c.copy(), SaveOp: SaveOperation(c.duty.Obligation), Stage: RedirectStageW, Frozen: true,
 		}},
-		{"an unfrozen freeze", &RedirectFreezeAsk{
-			Project: operationProject, RedirectID: "rd-5", Obligation: c.duty.Obligation, HostRunNo: c.duty.HostRunNo,
-			Thread: c.thread(), Owner: c.duty.Owner, SourceC: c.copy(), SaveOp: SaveOperation(c.duty.Obligation), Stage: RedirectStageW, Frozen: false,
-		}},
 	}
 	for _, refusal := range refusals {
 		_, _, err := c.f.store.AppendOperation(t.Context(), refusal.ask.RedirectID+":freeze", refusal.ask, &RedirectFreezeOut{AtUTCns: 90})
 		if err == nil {
 			t.Fatalf("%s was frozen", refusal.name)
 		}
+	}
+	// A freeze recorded unfrozen freezes nothing: the marker another lane
+	// leaves for its refusal cases holds neither the duty nor the thread.
+	appendRecord(t, c.f.store, "rd-5:freeze", &RedirectFreezeAsk{
+		Project: operationProject, RedirectID: "rd-5", Obligation: c.duty.Obligation, HostRunNo: c.duty.HostRunNo,
+		Thread: c.thread(), Owner: c.duty.Owner, SourceC: c.copy(), SaveOp: SaveOperation(c.duty.Obligation), Stage: RedirectStageW, Frozen: false,
+	}, &RedirectFreezeOut{AtUTCns: 91})
+	view, err := c.f.workspace.Redirect(t.Context(), "rd-5")
+	requireOK(t, err)
+	if view.Frozen || view.Stage != RedirectStageW {
+		t.Fatalf("an unfrozen freeze is frozen: %+v", view)
+	}
+	// Another redirect for the same open duty is refused at the workspace
+	// entry, with the conflict class.
+	other := c.freezeRequest()
+	other.Operation, other.RedirectID = "rd-2:freeze", "rd-2"
+	if _, err := c.f.workspace.FreezeRedirect(t.Context(), other); !errors.Is(err, ErrRedirectConflict) {
+		t.Fatalf("another redirect for the frozen duty returned %v, want the conflict", err)
 	}
 }
 
@@ -282,6 +293,9 @@ func TestRedirectDecisionAndConfirmationNameTheirEvidence(t *testing.T) {
 		ask := &ObligationFinishAsk{
 			Project: operationProject, Obligation: c.duty.Obligation, Owner: who, LastC: c.copy(),
 			SaveOp: SaveOperation(c.duty.Obligation), Reason: FinishSaved, RedirectComplete: completion,
+			OpeningRef:     &c.duty.Start,
+			EndObservation: &Observation{BaseTree: c.f.tree, ResultTree: c.f.tree, ClassificationTree: c.f.tree, Window: ScanWindow{Attempt: 1, StartUTCns: 1, EndUTCns: 2, ElapsedNS: 1}},
+			SessionProof:   &SessionRef{Thread: c.thread(), Seq: 7, RecordID: "run-1-cancel", Kind: "run_cancelled", Schema: 2, PayloadSHA256: "cancel-digest"},
 		}
 		_, _, err := c.f.store.AppendOperation(t.Context(), "ob-run:finish:1", ask, &ObligationFinishOut{AtUTCns: 95, Node: c.f.node, Line: c.f.line, Generation: 1})
 		return err
