@@ -314,6 +314,10 @@ type approvalMachine struct {
 	// grants counts the grants the run issued.
 	grants uint64
 
+	// switchSerial counts the switch requests of the run: every request
+	// plans under its own operation, refused or approved.
+	switchSerial uint64
+
 	// stage is the permission to execute inside the bounded stage of an
 	// unknown write set.
 	stage *ScopeGrant
@@ -436,6 +440,20 @@ func (m *approvalMachine) nextOrdinal() uint64 {
 	defer m.mu.Unlock()
 	m.ordinal++
 	return m.ordinal
+}
+
+// nextSwitchSerial numbers the next switch request of the run.
+//
+// The number names the operation of the request. It grows with every
+// request, so a retry after a refusal plans under a fresh operation: the
+// refused request was withdrawn under its own identifier, and a retry
+// that reused it would meet the cancelled request and never reach the
+// owner again.
+func (m *approvalMachine) nextSwitchSerial() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.switchSerial++
+	return m.switchSerial
 }
 
 // nextGrantID names the next grant of the run.

@@ -286,6 +286,11 @@ func (r *Run) finishFiles(ctx context.Context, completion *fileversion.RedirectC
 	if err != nil {
 		return SavepointResult{}, err
 	}
+	// The intents of the reply wait for the duty to finish: a frozen run
+	// finishes its file side here, and the handoff follows the frame. A
+	// handoff the ledger refuses is recorded as the save failure; the
+	// frame itself landed.
+	r.handoffBranchIntents(ctx)
 	return SavepointResult{Saved: true, Node: outcome.Node, Line: outcome.Line, Opening: start.Node}, nil
 }
 

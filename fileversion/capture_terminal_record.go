@@ -36,6 +36,12 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 	if ask.Reason == FinishSwitched && !obligation.Switched {
 		return recordRefs{}, nil, fmt.Errorf("no switch commit moved the copy of the duty %q", ask.Obligation)
 	}
+	// A switched finish closes a run like a saved finish does: the duty
+	// established its run and the run joined, and only its file side is
+	// the switch frame instead of an end scan.
+	if ask.Reason == FinishSwitched && (!obligation.Established || !obligation.Exited) {
+		return recordRefs{}, nil, fmt.Errorf("a switched obligation has no established run or no joined run")
+	}
 	if ask.Reason == FinishSaved && !obligation.Established {
 		return recordRefs{}, nil, fmt.Errorf("a saved obligation has no established run")
 	}

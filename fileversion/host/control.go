@@ -223,6 +223,36 @@ type CancelBranchCommand struct {
 // duty that never establishes a run and closes when the operation is over.
 const idleLaneMode = "interface"
 
+// The seams of the lane at the version layer. A test substitutes a
+// failure to observe how the front ends classify it, or observes a call.
+var (
+	// planSwitch plans a switch at the seat.
+	planSwitch = func(ctx context.Context, seat *fileversion.Seat, req fileversion.SwitchRequest) (fileversion.SwitchPlan, error) {
+		return seat.PlanSwitch(ctx, req)
+	}
+	// rollbackFile rolls one file back at the seat.
+	rollbackFile = func(ctx context.Context, seat *fileversion.Seat, req fileversion.RollbackRequest,
+		approve func(fileversion.SwitchPlan) (fileversion.RollbackApproval, error)) (fileversion.RollbackResult, error) {
+		return seat.RollbackFile(ctx, req, approve)
+	}
+	// planBranch plans the first phase of a branch at the seat.
+	planBranch = func(ctx context.Context, seat *fileversion.Seat, req fileversion.BranchRequest) (fileversion.BranchIntent, error) {
+		return seat.PlanBranch(ctx, req)
+	}
+	// cancelBranch withdraws or cancels an operation of the branch lane.
+	cancelBranch = func(ctx context.Context, w *fileversion.Workspace, req fileversion.BranchCancel) (fileversion.RecordRef, error) {
+		return w.CancelBranch(ctx, req)
+	}
+	// handoffBranch hands a registered branch over to its second phase.
+	handoffBranch = func(ctx context.Context, w *fileversion.Workspace, req fileversion.BranchHandoff) (fileversion.RecordRef, error) {
+		return w.HandoffBranch(ctx, req)
+	}
+	// closeObligation closes the duty of an interface operation.
+	closeObligation = func(ctx context.Context, w *fileversion.Workspace, req fileversion.CloseObligationRequest) error {
+		return w.CloseObligation(ctx, req)
+	}
+)
+
 // requireIdle refuses an interface operation while the session is not
 // idle: a run owns the session, the session owes a prepared record or
 // the recovery is not over. A duty of the copy that did not finish is
@@ -375,7 +405,7 @@ func (l *switchLane) close(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		return l.session.workspace.CloseObligation(work, fileversion.CloseObligationRequest{
+		return closeObligation(work, l.session.workspace, fileversion.CloseObligationRequest{
 			Operation:  fileversion.OperationID(string(l.duty.Obligation) + ":close"),
 			Obligation: l.duty.Obligation,
 			Owner:      l.duty.Owner,
@@ -603,7 +633,7 @@ func (l *switchLane) cancel(ctx context.Context, op fileversion.OperationID, rea
 		return nil
 	}
 	return l.session.withProject(func() error {
-		_, err := l.session.workspace.CancelBranch(ctx, fileversion.BranchCancel{
+		_, err := cancelBranch(ctx, l.session.workspace, fileversion.BranchCancel{
 			Intent:     op,
 			Seat:       l.seat,
 			DecisionID: "refused",
@@ -625,7 +655,7 @@ func (l *switchLane) plan(ctx context.Context, op fileversion.OperationID, selec
 	var plan fileversion.SwitchPlan
 	err := l.session.withProject(func() error {
 		var err error
-		plan, err = l.seat.PlanSwitch(ctx, l.request(op, selection, frontEnd))
+		plan, err = planSwitch(ctx, l.seat, l.request(op, selection, frontEnd))
 		return err
 	})
 	return plan, err
@@ -676,7 +706,7 @@ func (l *switchLane) planBranch(ctx context.Context, req fileversion.BranchReque
 	var intent fileversion.BranchIntent
 	err := l.session.withProject(func() error {
 		var err error
-		intent, err = l.seat.PlanBranch(ctx, req)
+		intent, err = planBranch(ctx, l.seat, req)
 		return err
 	})
 	if err != nil {
@@ -700,7 +730,7 @@ func (l *switchLane) rollback(ctx context.Context, req fileversion.RollbackReque
 	var result fileversion.RollbackResult
 	err := l.session.withProject(func() error {
 		var err error
-		result, err = l.seat.RollbackFile(ctx, req, func(plan fileversion.SwitchPlan) (fileversion.RollbackApproval, error) {
+		result, err = rollbackFile(ctx, l.seat, req, func(plan fileversion.SwitchPlan) (fileversion.RollbackApproval, error) {
 			approval, err := confirm(plan)
 			if err != nil {
 				return fileversion.RollbackApproval{}, err
@@ -784,7 +814,7 @@ func (l *switchLane) branch(ctx context.Context, req fileversion.BranchRequest, 
 		return fileversion.BranchIntent{}, err
 	}
 	err = l.session.withProject(func() error {
-		_, err := l.session.workspace.HandoffBranch(ctx, fileversion.BranchHandoff{
+		_, err := handoffBranch(ctx, l.session.workspace, fileversion.BranchHandoff{
 			Intent:  req.Operation,
 			Seat:    l.seat,
 			Owner:   l.duty.Owner,
@@ -827,9 +857,9 @@ func (s *Session) runIdleSwitch(ctx context.Context, op fileversion.OperationID,
 		return OperationStatus{}, err
 	}
 	result, runErr := lane.run(ctx, op, selection, "ui", lane.interfaceApproval(confirm))
-	if closeErr := lane.close(ctx); runErr == nil {
-		runErr = closeErr
-	}
+	// The lane gives the seat and the duty back after every outcome; a
+	// failure of the close is kept beside the failure of the operation.
+	runErr = errors.Join(runErr, lane.close(ctx))
 	if runErr != nil {
 		return OperationStatus{ID: op, Kind: "switch", Err: runErr}, runErr
 	}
@@ -857,9 +887,9 @@ func (s *Session) RollbackFile(ctx context.Context, cmd RollbackCommand, confirm
 		Path:      cmd.Path,
 		FrontEnd:  "ui",
 	}, lane.interfaceApproval(confirm))
-	if closeErr := lane.close(ctx); runErr == nil {
-		runErr = closeErr
-	}
+	// The lane gives the seat and the duty back after every outcome; a
+	// failure of the close is kept beside the failure of the operation.
+	runErr = errors.Join(runErr, lane.close(ctx))
 	if runErr != nil {
 		return OperationStatus{ID: cmd.Operation, Kind: "rollback", Err: runErr}, runErr
 	}
@@ -891,9 +921,9 @@ func (s *Session) PlanBranch(ctx context.Context, cmd BranchCommand, confirm Bra
 		Leaf:        cmd.Leaf,
 		BranchesDir: cmd.BranchesDir,
 	}, confirm)
-	if closeErr := lane.close(ctx); runErr == nil {
-		runErr = closeErr
-	}
+	// The lane gives the seat and the duty back after every outcome; a
+	// failure of the close is kept beside the failure of the operation.
+	runErr = errors.Join(runErr, lane.close(ctx))
 	if runErr != nil {
 		return OperationStatus{ID: cmd.Operation, Kind: "dir_intent", Err: runErr}, runErr
 	}

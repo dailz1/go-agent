@@ -104,6 +104,17 @@ type Run struct {
 	// switch owns its own capture, so the hook prepares no second one.
 	switching bool
 
+	// switchFailure is the failure of the version layer the approval
+	// closure of the switch tool met while it planned the call in
+	// flight. The closure cannot return an error to the kernel, so the
+	// tool reads it and fails hard; the next closure call clears it.
+	switchFailure error
+
+	// branchIntents are the branch intents the reply registered. The
+	// finishing work hands them over to the second phase once the duty
+	// finished.
+	branchIntents []fileversion.OperationID
+
 	// obligation is the duty the run serves.
 	obligation fileversion.RunObligation
 

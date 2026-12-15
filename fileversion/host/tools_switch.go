@@ -126,7 +126,15 @@ func (t *switchTool) Execute(ctx context.Context, args json.RawMessage) (*tool.T
 	}
 	op, err := OperationFromContext(ctx)
 	if err != nil || op.Switch == nil {
-		return tool.NewErrorResult("the switch_version call carries no approval: the owner was not asked, refused the plan or the plan failed"), nil
+		if run := t.session.currentRun(); run != nil {
+			// The closure met a failure of the version layer while it
+			// planned this call: the kernel never learns of it through
+			// the boolean, so the tool fails hard here.
+			if failure := run.takeSwitchFailure(); failure != nil {
+				return nil, failure
+			}
+		}
+		return tool.NewErrorResult("the switch_version call carries no approval: the owner refused the plan"), nil
 	}
 	permit := op.Switch
 	result, err := t.run(ctx, permit, request)
@@ -270,6 +278,7 @@ func (t *switchTool) run(ctx context.Context, permit *switchPermit, request swit
 		if err != nil {
 			return "", err
 		}
+		permit.run.rememberBranchIntent(operation)
 		return fmt.Sprintf("%s\nintent %s\ndestination %s\n", branchAwaiting,
 			escapePath(intent.IntentID), escapePath(intent.Plan.Destination.CanonicalPath)), nil
 	}
@@ -313,6 +322,7 @@ var switchPermitSeam func(permit *switchPermit)
 // and records nothing: the tool reports it as a soft result.
 func (r *Run) approvalSwitch(info tool.ToolInfo, args json.RawMessage) bool {
 	copied := bytes.Clone(args)
+	r.setSwitchFailure(nil)
 	if r.approvals.switchedNow() {
 		r.approvals.destroy()
 		return false
@@ -336,14 +346,14 @@ func (r *Run) approvalSwitch(info tool.ToolInfo, args json.RawMessage) bool {
 	}
 	lane, err := r.session.runSwitchLane(r)
 	if err != nil {
-		return false
+		return r.failSwitch(lane, "", err)
 	}
 	target := fileversion.VersionRef{LineID: request.Line, NodeID: request.Node}
 	if request.Line == 0 {
 		target.LineID = lane.base.LineID
 	}
 	operation := fileversion.OperationID(string(lane.duty.Obligation) + ":" + request.Mode + ":" +
-		strconv.FormatUint(r.approvals.grants+1, 10))
+		strconv.FormatUint(r.approvals.nextSwitchSerial(), 10))
 	// The plan is made before the owner is asked: the dry run refuses
 	// the approval the lane asks for, which leaves the plan committed
 	// and nothing applied. The tool re-plans under the same operation
@@ -358,7 +368,7 @@ func (r *Run) approvalSwitch(info tool.ToolInfo, args json.RawMessage) bool {
 		}
 		planned, err := lane.plan(context.Background(), operation, selection, "model")
 		if err != nil {
-			return false
+			return r.failSwitch(lane, operation, err)
 		}
 		dry.plan = &planned
 	case switchModeRollback:
@@ -370,11 +380,11 @@ func (r *Run) approvalSwitch(info tool.ToolInfo, args json.RawMessage) bool {
 		}, "model")
 		dryCtx := context.Background()
 		err = r.session.withProject(func() error {
-			_, err := lane.seat.RollbackFile(dryCtx, req, dry.refuseRollback)
+			_, err := rollbackFile(dryCtx, lane.seat, req, dry.refuseRollback)
 			return err
 		})
 		if err != nil && !errors.Is(err, errDryRun) {
-			return false
+			return r.failSwitch(lane, operation, err)
 		}
 	case switchModeBranch:
 		req := lane.fillBranch(fileversion.BranchRequest{
@@ -384,11 +394,11 @@ func (r *Run) approvalSwitch(info tool.ToolInfo, args json.RawMessage) bool {
 		req.Approve = dry.refuseBranch
 		dryCtx := context.Background()
 		err = r.session.withProject(func() error {
-			_, err := lane.seat.PlanBranch(dryCtx, req)
+			_, err := planBranch(dryCtx, lane.seat, req)
 			return err
 		})
 		if err != nil && !errors.Is(err, errDryRun) {
-			return false
+			return r.failSwitch(lane, operation, err)
 		}
 	}
 	preview := dry.preview(result, lane)
@@ -402,10 +412,10 @@ func (r *Run) approvalSwitch(info tool.ToolInfo, args json.RawMessage) bool {
 	}
 	refuse := func() bool {
 		// The owner refused: the plan the dry run committed holds the
-		// saved source, and the refusal withdraws its request.
-		_ = lane.cancel(context.Background(), operation, "the owner refused the plan")
-		r.approvals.destroy()
-		return false
+		// saved source, and the refusal withdraws its request. A
+		// withdrawal the ledger fails is a failure of the run, reported
+		// by the tool and never hidden behind the refusal.
+		return r.failSwitch(lane, operation, nil)
 	}
 	if r.session.approval == nil {
 		return refuse()
@@ -415,13 +425,64 @@ func (r *Run) approvalSwitch(info tool.ToolInfo, args json.RawMessage) bool {
 	}
 	permit, err := dry.permit(r, lane, operation, copied, request, target)
 	if err != nil {
-		return refuse()
+		return r.failSwitch(lane, operation, err)
 	}
 	if switchPermitSeam != nil {
 		switchPermitSeam(permit)
 	}
 	r.approvals.install(permit.pending(copied))
 	return true
+}
+
+// failSwitch ends the approval closure of the switch tool with a failure
+// of the version layer or with the owner's refusal, and reports what the
+// closure returns to the kernel.
+//
+// A refusal (err nil) withdraws the request the dry run committed and
+// answers the kernel with false: the owner declined, and the kernel says
+// so. Any other failure, the planning failure or a withdrawal the ledger
+// refused, is recorded for the tool and the closure answers true: the
+// call runs without a permit, the tool reads the failure and fails hard,
+// and the kernel never reports it as a refusal by the user. The request
+// is withdrawn when one was planned, so the copy is not held.
+func (r *Run) failSwitch(lane *switchLane, operation fileversion.OperationID, err error) bool {
+	if lane != nil && operation.Valid() {
+		if cancelErr := lane.cancel(context.Background(), operation, "the switch request did not reach an approval"); cancelErr != nil {
+			err = errors.Join(err, fmt.Errorf("fileversion/host: the switch request %q could not be withdrawn: %w", operation, cancelErr))
+		}
+	}
+	r.approvals.destroy()
+	if err == nil {
+		return false
+	}
+	r.setSwitchFailure(fmt.Errorf("fileversion/host: the switch_version call failed at the version layer: %w", err))
+	return true
+}
+
+// setSwitchFailure records the failure of the version layer the closure
+// of the call in flight met. nil clears it.
+func (r *Run) setSwitchFailure(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.switchFailure = err
+}
+
+// takeSwitchFailure returns the failure the closure recorded and clears
+// it: the call that met it is the one that reports it.
+func (r *Run) takeSwitchFailure() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	err := r.switchFailure
+	r.switchFailure = nil
+	return err
+}
+
+// rememberBranchIntent records a branch intent the reply registered, for
+// the finishing work to hand over.
+func (r *Run) rememberBranchIntent(operation fileversion.OperationID) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.branchIntents = append(r.branchIntents, operation)
 }
 
 // switchRegistrationID returns the frozen identity of the switch tool.
@@ -583,6 +644,9 @@ type switchPermit struct {
 
 	// branchGrant is the model grant a branch consent carries.
 	branchGrant fileversion.Grant
+
+	// branchCall is the call the Pre bound, for the branch consent.
+	branchCall *fileversion.ToolCall
 }
 
 // pending returns the approval the Pre of the call consumes: the grant
@@ -623,6 +687,9 @@ func (p *switchPermit) bind(consumed ConsumedGrant, round int) {
 		}
 		return
 	}
+	call := consumed.Call
+	call.Request = guard
+	p.branchCall = &call
 	grant := p.branchGrant
 	grant.GrantID = consumed.Grant.GrantID
 	grant.Request = guard
@@ -657,6 +724,10 @@ func (p *switchPermit) branchConsent(plan fileversion.BranchPlan) (fileversion.C
 	grant := p.branchGrant
 	call := fileversion.ToolCall{Request: grant.Request, RegistrationID: grant.RegistrationID, ToolName: switchToolName,
 		ArgsByteLength: grant.ArgsByteLength, ArgsSHA256: grant.ArgsSHA256}
+	if p.branchCall != nil {
+		call = *p.branchCall
+		call.Request = grant.Request
+	}
 	return fileversion.Consent{
 		Principal:       "model",
 		DecisionID:      grant.GrantID,

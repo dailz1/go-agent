@@ -134,6 +134,45 @@ func (r *Run) closeSwitchedDuty(ctx context.Context) {
 	r.setSavepoint(SavepointResult{Reason: "a reply switched lines: the switch commit is the file side of the run"})
 }
 
+// handoffBranchIntents hands the branch intents the reply registered over
+// to their second phase.
+//
+// The handoff record is written once the duty finished: the version
+// layer checks that the run of the duty exited and that its end save is
+// the record the handoff names, so a model intent becomes materializable
+// exactly when the run's save settled. The seat is not handed over here
+// (the run never released the copy for the intent); the finishing work
+// gives the seat back after this. A handoff the ledger refuses is a save
+// failure of the run: the intent stays in its intent stage for the
+// recovery lane, and the owner learns it through WaitSaved.
+func (r *Run) handoffBranchIntents(ctx context.Context) {
+	r.mu.Lock()
+	intents := append([]fileversion.OperationID(nil), r.branchIntents...)
+	duty := r.obligation
+	r.mu.Unlock()
+	if len(intents) == 0 || duty.Obligation == "" {
+		return
+	}
+	state, err := r.session.copyState(ctx)
+	if err != nil {
+		r.setSaveError(err)
+		return
+	}
+	endSave := fileversion.RecordRef{Op: string(r.finishOperation(duty)), Step: "obligation_finish"}
+	for _, intent := range intents {
+		_, err := handoffBranch(ctx, r.session.workspace, fileversion.BranchHandoff{
+			Intent:     intent,
+			Owner:      duty.Owner,
+			SourceC:    state,
+			EndSaveRef: &endSave,
+		})
+		if err != nil {
+			r.setSaveError(fmt.Errorf("fileversion/host: the branch intent %q the reply registered was not handed over: %w", intent, err))
+			return
+		}
+	}
+}
+
 // markEstablished records that the invocation entered the session.
 func (r *Run) markEstablished() {
 	r.mu.Lock()
@@ -285,6 +324,10 @@ func (r *Run) finish(ctx context.Context, class string) {
 	} else {
 		r.closeSwitchedDuty(work)
 	}
+	// The branch intents the reply registered are handed over to their
+	// second phase now that the duty finished; the owner materializes
+	// them from there.
+	r.handoffBranchIntents(work)
 	// The description of the round goes on the node the run installed.
 	// The nodes the run inherited keep the description they have.
 	r.describeRound(work, class)
