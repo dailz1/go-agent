@@ -56,9 +56,11 @@ func (f *operationFixture) dirIntent(t *testing.T, op string, p NodeID) {
 	t.Helper()
 	source := holderRef(t, f.store, "op:switch", "switch_request")
 	appendRecord(t, f.store, op, &DirIntentAsk{
-		Project:      operationProject,
-		SourceRef:    source,
-		Registration: Registration{RegistrationID: "reg-2", CanonicalPath: "/tmp/other", FsID: "fs-1", HandleType: "dir"},
+		Project:   operationProject,
+		SourceRef: source,
+		// The registration the intent names is the root of the source
+		// copy, not the destination.
+		Registration: Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
 		Copy:         f.copyState(),
 		P:            p,
 		TargetV:      VersionRef{LineID: f.second.Line, NodeID: f.second.ID},

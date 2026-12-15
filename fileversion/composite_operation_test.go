@@ -219,17 +219,20 @@ func TestCompositeDirCompletePublishesNewCopy(t *testing.T) {
 		FsID:           "fs-1",
 		HandleType:     "dir",
 	}, &DirIdentityOut{AtUTCns: 25})
-	// The new copy of the intent is installed unpublished before the
-	// completion publishes it: the completion binds that copy, at
-	// generation one, on the new thread of the intent, at the head of
-	// the new line.
+	// The new copy of the intent is installed unpublished at the node
+	// below the head before the completion publishes it: the completion
+	// is what moves that copy to the head of the line, so a completion
+	// that installed no node would leave it at v1.
+	// The completion opens the line the intent reserved at the target
+	// and pins its first node.
+	opened := commitNode(t, f.store, "op:dir-line", NodeRequest{NewLine: "other", Parent: f.second.ID})
 	appendRecord(t, f.store, "op:dir-copy", &CopyRegisterAsk{
 		Project: operationProject, CopyID: "copy-2", Visibility: "unpublished", ScopeHash: "scope-1",
 		Registration:      &Registration{RegistrationID: "reg-2", CanonicalPath: "/tmp/other", FsID: "fs-1", HandleType: "dir"},
-		InitialV:          VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
-		BaselineImage:     NodeImage{Kind: "existing", NodeID: f.second.ID, Tree: f.treeSecond},
+		InitialV:          VersionRef{LineID: f.first.Line, NodeID: f.first.ID},
+		BaselineImage:     NodeImage{Kind: "existing", NodeID: f.first.ID, Tree: f.treeFirst},
 		DirectoryIntentID: "op:dir-intent",
-	}, &CopyRegisterOut{AtUTCns: 25, Generation: 1, CopyCode: 2, Node: f.second.ID, Line: f.second.Line})
+	}, &CopyRegisterOut{AtUTCns: 25, Generation: 1, CopyCode: 2, Node: f.first.ID, Line: f.first.Line})
 	appendRecord(t, f.store, "op:dir-complete", &DirCompleteAsk{
 		Project:    operationProject,
 		IntentRef:  holderRef(t, f.store, "op:dir-intent", "dir_intent"),
@@ -241,24 +244,25 @@ func TestCompositeDirCompletePublishesNewCopy(t *testing.T) {
 			ObservationTree: f.treeSecond,
 			Window:          ScanWindow{Attempt: 1, StartUTCns: 10, EndUTCns: 11, ElapsedNS: 1},
 		},
-		PinnedNode: f.second.ID,
-		NewLineID:  f.second.Line,
+		PinnedNode: opened.ID,
+		NewLineID:  opened.Line,
 		NewT:       ThreadRef{StoreNamespace: "ns", ThreadID: "th-2"},
 		Bind: BindPlus{
 			Reason: "relocate", CopyID: "copy-2",
 			NewR:          Registration{RegistrationID: "reg-2", CanonicalPath: "/tmp/other", FsID: "fs-1", HandleType: "dir"},
 			NewGeneration: 1,
-			NewV:          VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+			NewV:          VersionRef{LineID: opened.Line, NodeID: opened.ID},
 			Thread:        ThreadRef{StoreNamespace: "ns", ThreadID: "th-2"},
-			ExpectedAfter: Expectation{CopyID: "copy-2", ExpectedLine: f.second.Line, ExpectedGeneration: 1, AnchorNode: f.second.ID},
+			ExpectedAfter: Expectation{CopyID: "copy-2", ExpectedLine: opened.Line, ExpectedGeneration: 1, AnchorNode: opened.ID},
 		},
 		ProgramState: "clean",
-	}, &DirCompleteOut{AtUTCns: 26, CopyCode: 2, Line: f.second.Line})
+	}, &DirCompleteOut{AtUTCns: 26, CopyCode: 2, Line: opened.Line})
 
 	reopened := reopen(t, f)
 	requireOK(t, reopened.withReadIndex(t.Context(), func(idx *index) error {
 		copyState := idx.ext.copies["copy-2"]
-		if copyState.Registration.RegistrationID != "reg-2" || copyState.Node != f.second.ID || copyState.Visibility != "online" {
+		if copyState.Registration.RegistrationID != "reg-2" || copyState.Node == f.first.ID || copyState.Node != opened.ID ||
+			copyState.Visibility != "online" || copyState.Line != opened.Line || idx.lines[opened.Line].Head != opened.ID {
 			t.Fatalf("the new copy is registered as %q at node %v with visibility %q",
 				copyState.Registration.RegistrationID, copyState.Node, copyState.Visibility)
 		}

@@ -228,6 +228,9 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 	if err := idx.checkDirectoryDecision(ask, intent, named); err != nil {
 		return recordRefs{}, nil, err
 	}
+	if err := idx.checkDirectoryReservations(ask, intent, named); err != nil {
+		return recordRefs{}, nil, err
+	}
 	copyState, ok := idx.ext.copies[ask.Bind.CopyID]
 	if !ok {
 		return recordRefs{}, nil, fmt.Errorf("copy %q is not registered", ask.Bind.CopyID)
@@ -332,6 +335,49 @@ func (idx *index) checkDirectoryDecision(ask *DirCompleteAsk, intent recordInfo,
 	if state.Decision == "" || state.Decision != named.Consent.DecisionID || finish.DecisionID != state.Decision {
 		return fmt.Errorf("the conflict %q holds the decision %q, the consent of the intent %q approved %q and the completion finishes %q",
 			recorded.ConflictID, state.Decision, intent.Op, named.Consent.DecisionID, finish.DecisionID)
+	}
+	return nil
+}
+
+// checkDirectoryReservations checks at the completion that the intent
+// still holds what it reserved and that nothing it depends on moved.
+//
+// The target place, the copy and the thread key are held by this intent
+// alone; the thread key is still unbound, so a bind that took it after
+// the intent is refused instead of being overwritten; the source copy is
+// at the generation and the registration the intent named, so a switch
+// or a relocation of the source between the preparation and this record
+// invalidates the intent; and the line the completion binds carries the
+// name the intent reserved.
+func (idx *index) checkDirectoryReservations(ask *DirCompleteAsk, intent recordInfo, named DirIntentAsk) error {
+	for _, held := range []string{
+		reservationSeat + "/" + named.NewCopyID,
+		reservationTarget + "/" + named.Destination.CanonicalPath,
+		reservationThread + "/" + threadKey(named.NewT),
+	} {
+		if !idx.ext.resPins[held][intent.Op] {
+			return fmt.Errorf("the intent %q no longer holds its reservation %s", intent.Op, held)
+		}
+	}
+	if _, bound := idx.ext.threads[threadKey(named.NewT)]; bound {
+		return fmt.Errorf("the thread %q/%q was bound after the intent %q reserved it",
+			named.NewT.StoreNamespace, named.NewT.ThreadID, intent.Op)
+	}
+	source, ok := idx.ext.copies[named.Copy.CopyID]
+	if !ok {
+		return fmt.Errorf("the source copy %q of the intent %q is not registered", named.Copy.CopyID, intent.Op)
+	}
+	if source.Generation != named.Copy.Generation {
+		return fmt.Errorf("the source copy %q is at generation %d, the intent %q named %d",
+			named.Copy.CopyID, source.Generation, intent.Op, named.Copy.Generation)
+	}
+	if source.Registration != named.Registration {
+		return fmt.Errorf("the source copy %q belongs to another root than the intent %q named",
+			named.Copy.CopyID, intent.Op)
+	}
+	if line := idx.lines[ask.NewLineID]; line.Name != named.NewLineName {
+		return fmt.Errorf("the line %v carries the name %q, the intent %q reserved %q",
+			ask.NewLineID, line.Name, intent.Op, named.NewLineName)
 	}
 	return nil
 }

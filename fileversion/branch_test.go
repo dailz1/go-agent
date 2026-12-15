@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -328,12 +329,16 @@ func TestBranchPlanRegistersTheIntentAndCreatesNothing(t *testing.T) {
 		if plan == nil || plan.Digest != intent.Plan.Seal.Digest || plan.Rows != uint64(len(intent.Plan.Rows)) {
 			return errors.New("the plan part does not seal the rows of the intent")
 		}
-		line := idx.lines[intent.Plan.Line]
-		if line.ID == 0 || line.Name != defaultLeaf("op:branch") || line.Head != intent.Plan.Node {
-			return errors.New("the new line does not point at the pinned node")
+		// The new line opens at the completion: phase one reserves its
+		// name through the request alone and exposes no line.
+		if _, public := idx.names[defaultLeaf("op:branch")]; public {
+			return errors.New("the first phase exposed the new line")
 		}
-		if idx.nodes[intent.Plan.Node].Parent != f.target.NodeID || idx.nodes[intent.Plan.Node].root.String() != nodeTreeHash(t, f.store, f.target.NodeID) {
-			return errors.New("the pinned node is not a child of the target with the tree of the target")
+		if taken, where := branchLineNameTaken(idx, "op:other", defaultLeaf("op:branch")); !taken || where != "the request op:branch" {
+			return errors.New("the request does not hold the name of the new line privately")
+		}
+		if idx.nodes[intent.Plan.Node] != idx.nodes[f.target.NodeID] {
+			return errors.New("the plan pins another node than the exact target")
 		}
 		if idx.ext.copies["copy-1"].Generation != 1 || idx.ext.copies["copy-1"].Line != f.line {
 			return errors.New("the registration moved the source binding")
@@ -344,6 +349,11 @@ func TestBranchPlanRegistersTheIntentAndCreatesNothing(t *testing.T) {
 	requireOK(t, err)
 	if after != head {
 		t.Fatal("the registration moved the head of the source line")
+	}
+	lines, err := f.store.Lines(t.Context())
+	requireOK(t, err)
+	if len(lines) != 1 {
+		t.Fatalf("the first phase exposes %d lines, the source line alone expected", len(lines))
 	}
 	// A retry answers with the intent the operation committed.
 	again := f.plan(t, "op:branch")
@@ -615,7 +625,7 @@ func TestBranchMaterializePublishesTheCopyAndPublishesItOnce(t *testing.T) {
 		t.Fatalf("the outcome names the destination %s, the plan named %s", outcome.Destination, dest)
 	}
 	if outcome.Copy != (CopyState{CopyID: intent.Plan.NewCopyID, RegistrationID: outcome.Registration.RegistrationID, Generation: 1}) ||
-		outcome.Code != intent.CopyCode || outcome.Line != intent.Plan.Line || outcome.Node != intent.Plan.Node || outcome.Thread != f.newThread {
+		outcome.Code != intent.CopyCode || outcome.Thread != f.newThread || outcome.Node == intent.Plan.Node {
 		t.Fatalf("the outcome names another copy, line, node or thread: %+v", outcome)
 	}
 	if outcome.Components != 2 || len(outcome.Writes) != len(intent.Plan.Rows) {
@@ -650,13 +660,19 @@ func TestBranchMaterializePublishesTheCopyAndPublishesItOnce(t *testing.T) {
 			return errors.New("the materialization moved the source binding")
 		}
 		copy := idx.ext.copies[intent.Plan.NewCopyID]
-		if copy.Visibility != copyVisibilityOnline || copy.Generation != 1 || copy.Line != intent.Plan.Line ||
-			copy.Node != intent.Plan.Node || copy.Code != intent.CopyCode ||
+		node := idx.nodes[outcome.Node]
+		if node == nil || node.Parent != intent.Plan.Node || node.Line != outcome.Line ||
+			idx.lines[outcome.Line].Name != intent.Plan.LineName || idx.lines[outcome.Line].Head != outcome.Node ||
+			node.root.String() != nodeTreeHash(t, f.store, intent.Plan.Node) {
+			return errors.New("the published node is not a child of the target with its tree, at the head of the named line")
+		}
+		if copy.Visibility != copyVisibilityOnline || copy.Generation != 1 || copy.Line != outcome.Line ||
+			copy.Node != outcome.Node || copy.Code != intent.CopyCode ||
 			copy.Registration.RegistrationID != outcome.Registration.RegistrationID {
 			return errors.New("the completion did not publish the copy as the outcome names it")
 		}
 		expect := idx.ext.threads[threadKey(f.newThread)]
-		if expect.CopyID != intent.Plan.NewCopyID || expect.ExpectedGeneration != 1 || expect.AnchorNode != intent.Plan.Node {
+		if expect.CopyID != intent.Plan.NewCopyID || expect.ExpectedGeneration != 1 || expect.AnchorNode != outcome.Node {
 			return errors.New("the completion installed no binding for the new thread")
 		}
 		if idx.ext.pins[intent.Plan.Source]["op:full"] {
@@ -725,10 +741,13 @@ func TestBranchMaterializeKeepsThePinnedTargetAfterASameGenerationSave(t *testin
 	requireOK(t, seat.Release(t.Context()))
 	outcome, err := f.materialize(t, intent)
 	requireOK(t, err)
-	if outcome.Node != intent.Plan.Node || outcome.Line != intent.Plan.Line {
-		t.Fatalf("the materialization pinned the node %v on the line %v, the intent pinned %v on %v",
-			outcome.Node, outcome.Line, intent.Plan.Node, intent.Plan.Line)
-	}
+	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+		node := idx.nodes[outcome.Node]
+		if node == nil || node.Parent != intent.Plan.Node || node.Line != outcome.Line || node.root.String() != nodeTreeHash(t, f.store, intent.Plan.Node) {
+			return errors.New("the materialization published another node than a child of the target with its tree on a new line")
+		}
+		return nil
+	}))
 	if data, err := os.ReadFile(filepath.Join(outcome.Destination, "a.txt")); err != nil || string(data) != "one" {
 		t.Fatalf("the destination holds %q, %v: the pinned target changed", data, err)
 	}
@@ -956,7 +975,7 @@ func TestBranchInventoryParksOnAnUnknownEntry(t *testing.T) {
 	blob := contentIDOf([]byte("one"))
 	row := PlanRow{Path: "a.txt", AllowedActions: []string{writeActionCreate}, DesiredF: &FileState{Type: fileTypeRegular, Blob: &blob, Size: 3, Mode: 0o644}}
 	prepared := branchPreparation{rows: []switchRow{
-		{path: "src", action: writeActionEnsureParent, row: PlanRow{Path: "src", AllowedActions: []string{writeActionEnsureParent}}},
+		{path: "src", action: writeActionEnsureParent, row: PlanRow{Path: "src", AllowedActions: []string{writeActionEnsureParent}, DesiredF: &FileState{Type: fileTypeDirectory, Mode: 0o755}}},
 		{path: "a.txt", action: writeActionCreate, row: row},
 	}}
 	place := branchPlace{registration: Registration{RegistrationID: "reg-1", CanonicalPath: dir, MarkerID: "0123456789abcdef0123456789abcdef"}}
@@ -998,6 +1017,27 @@ func TestBranchInventoryParksOnAnUnknownEntry(t *testing.T) {
 	requireOK(t, os.WriteFile(filepath.Join(dir, rootMarkerName), []byte("foreign"), 0o600))
 	err = inventoryBranch(prepared, place, writes)
 	requireError(t, err, ErrWriteConflict)
+	requireOK(t, os.WriteFile(filepath.Join(dir, rootMarkerName), []byte(place.registration.MarkerID), 0o600))
+	// A directory in another mode than the plan sealed parks the branch.
+	requireOK(t, os.Chmod(filepath.Join(dir, "src"), 0o700))
+	err = inventoryBranch(prepared, place, writes)
+	requireError(t, err, ErrWriteConflict)
+	requireOK(t, os.Chmod(filepath.Join(dir, "src"), 0o755))
+	// A missing marker parks the branch.
+	requireOK(t, os.Remove(filepath.Join(dir, rootMarkerName)))
+	err = inventoryBranch(prepared, place, writes)
+	requireError(t, err, ErrWriteConflict)
+	// A directory of the marker's name is not the control entry.
+	requireOK(t, os.Mkdir(filepath.Join(dir, rootMarkerName), 0o755))
+	err = inventoryBranch(prepared, place, writes)
+	requireError(t, err, ErrWriteConflict)
+	requireOK(t, os.Remove(filepath.Join(dir, rootMarkerName)))
+	requireOK(t, os.WriteFile(filepath.Join(dir, rootMarkerName), []byte(place.registration.MarkerID), 0o600))
+	// A file in another mode than the plan sealed parks the branch.
+	requireOK(t, os.Chmod(filepath.Join(dir, "a.txt"), 0o700))
+	err = inventoryBranch(prepared, place, writes)
+	requireError(t, err, ErrWriteConflict)
+	requireOK(t, os.Chmod(filepath.Join(dir, "a.txt"), 0o644))
 	// An unapproved directory parks the branch as well.
 	requireOK(t, os.Mkdir(filepath.Join(dir, "other"), 0o755))
 	requireOK(t, os.Remove(filepath.Join(dir, "a.txt")))
@@ -1107,6 +1147,14 @@ func TestBranchLockOrderSameProcess(t *testing.T) {
 	requireError(t, err, ErrLockOrder)
 	releaseCopy()
 	f.requireNoRecord(t, "op:order:prepare", "dir_prepare")
+	// With nothing held, the locks come in ascending copy order.
+	order := armCopyOrderRecorder(t)
+	_, err = f.materialize(t, intent)
+	requireOK(t, err)
+	want := []string{intent.Plan.NewCopyID, "copy-1"}
+	if !slices.Equal(*order, want) {
+		t.Fatalf("the copy locks came as %v, ascending %v expected", *order, want)
+	}
 }
 
 // TestDirectoryHandoffGenerationAndPinnedHead covers the fences of the
@@ -1143,25 +1191,20 @@ func TestDirectoryHandoffGenerationAndPinnedHead(t *testing.T) {
 	_, err = moved.materialize(t, movedIntent)
 	requireError(t, err, ErrGenerationChanged)
 	moved.requireNoRecord(t, "op:generation:prepare", "dir_prepare")
-	// The new line advanced past the pinned node.
-	advanced := newBranchFixture(t)
-	advancedIntent := advanced.plan(t, "op:advanced")
-	advanced.handoff(t, advancedIntent)
-	commitNode(t, advanced.store, "op:advanced-line", NodeRequest{
-		Line: advancedIntent.Plan.Line, Parent: advancedIntent.Plan.Node,
-		Changes: []Change{blobChange("b.txt", "later", 0o644)},
-	})
-	_, err = advanced.materialize(t, advancedIntent)
-	requireError(t, err, ErrLineAdvanced)
-	advanced.requireNoRecord(t, "op:advanced:prepare", "dir_prepare")
-	// A line that moves between the preparation and the completion is
-	// refused by the completion record itself.
+	// The new line exists only from the completion on; a line that
+	// moves between its opening and the completion record is refused by
+	// the completion record itself.
 	late := newBranchFixture(t)
 	lateIntent := late.plan(t, "op:late-head")
 	late.handoff(t, lateIntent)
-	armCut(t, branchCutWrites, func() {
+	var opened LineID
+	armCut(t, branchCutAfterLine, func() {
+		requireOK(t, late.store.withReadIndex(t.Context(), func(idx *index) error {
+			opened = idx.names[lateIntent.Plan.LineName]
+			return nil
+		}))
 		commitNode(t, late.store, "op:late-head-line", NodeRequest{
-			Line: lateIntent.Plan.Line, Parent: lateIntent.Plan.Node,
+			Line: opened, Parent: late.store.idx.lines[opened].Head,
 			Changes: []Change{blobChange("b.txt", "later", 0o644)},
 		})
 	}, false)
@@ -1183,6 +1226,40 @@ func TestDirectoryHandoffGenerationAndPinnedHead(t *testing.T) {
 	early.requireNoRecord(t, "op:early-dir:prepare", "dir_prepare")
 }
 
+// armSyncRecorder wraps the sync seam of the second phase and returns
+// the set of directories that were synced.
+func armSyncRecorder(t *testing.T) map[string]bool {
+	t.Helper()
+	prior := branchSync
+	synced := map[string]bool{}
+	branchSync = func(dir string) error {
+		if err := prior(dir); err != nil {
+			return err
+		}
+		synced[dir] = true
+		return nil
+	}
+	t.Cleanup(func() { branchSync = prior })
+	return synced
+}
+
+// armCopyOrderRecorder wraps the copy-lock seam of the second phase and
+// returns the record of the copy identifiers it locked, in order.
+func armCopyOrderRecorder(t *testing.T) *[]string {
+	t.Helper()
+	prior := branchAcquireCopy
+	var order []string
+	branchAcquireCopy = func(w *Workspace, ctx context.Context, copyID string) (func(), error) {
+		release, err := prior(w, ctx, copyID)
+		if err == nil {
+			order = append(order, copyID)
+		}
+		return release, err
+	}
+	t.Cleanup(func() { branchAcquireCopy = prior })
+	return &order
+}
+
 // TestDirectoryPowerCutsIdentityThroughPublication covers the cuts of
 // the second phase: after the place the root carries its marker only
 // once every component is confirmed and no file is there yet; after the
@@ -1196,6 +1273,7 @@ func TestDirectoryPowerCutsIdentityThroughPublication(t *testing.T) {
 			intent := f.plan(t, "op:cut")
 			f.handoff(t, intent)
 			dest := intent.Plan.Destination.CanonicalPath
+			synced := armSyncRecorder(t)
 			armCut(t, stage, nil, true)
 			_, err := f.materialize(t, intent)
 			requireError(t, err, ErrRecoveryRequired)
@@ -1213,6 +1291,14 @@ func TestDirectoryPowerCutsIdentityThroughPublication(t *testing.T) {
 				}))
 			}
 			if stage == branchCutPlace {
+				// Every created component and its parent was synced
+				// before the next step relied on it.
+				for _, dir := range []string{intent.Plan.Destination.ExistingAncestorPath,
+					filepath.Join(intent.Plan.Destination.ExistingAncestorPath, branchesDirName), dest} {
+					if !synced[dir] {
+						t.Fatalf("the directory %s was not synced before the place was relied on", dir)
+					}
+				}
 				// Every component is confirmed by its own record, the
 				// marker is in the root, and no file is.
 				entries, err := os.ReadDir(dest)
@@ -1440,9 +1526,8 @@ func (f *branchFixture) conflictIntent(t *testing.T, op, leaf, decision string) 
 		Project: operationProject, Obligation: f.obligation, Copy: f.state, Owner: f.owner,
 		SourceV: f.base, DecisionRef: holderRef(t, f.store, "op:switch-decision", "conflict_decision"),
 	}, &SourceFinishedOut{AtUTCns: 65})
-	line := commitNode(t, f.store, op+":line", NodeRequest{NewLine: op + "-line", Parent: f.target.NodeID})
 	copyState := CopyState{CopyID: "copy-" + leaf, Generation: 1}
-	rows, err := f.workspace.branchRows(t.Context(), line.ID, copyState)
+	rows, err := f.workspace.branchRows(t.Context(), f.target.NodeID, copyState)
 	requireOK(t, err)
 	seal, err := SealPlanRows(op+":plan", rows)
 	requireOK(t, err)
@@ -1469,12 +1554,12 @@ func (f *branchFixture) conflictIntent(t *testing.T, op, leaf, decision string) 
 		Consent:     Consent{Principal: "ui", DecisionID: decision, ScopeHash: "scope-" + leaf, SealDigest: seal.Digest},
 		Destination: destination, NewCopyID: copyState.CopyID, NewT: thread, NewLineName: op + "-line",
 		Obligation: &obligation, ConflictRef: &conflict,
-	}, &DirIntentOut{AtUTCns: 68, NewCopyCodes: []uint64{2}, IntentID: op, CopyCode: 2, Line: line.Line})
+	}, &DirIntentOut{AtUTCns: 68, NewCopyCodes: []uint64{2}, IntentID: op, CopyCode: 2})
 	confirmed := f.settledRedirect(t, op+":redirect", "S", refPtr(holderRef(t, f.store, "op:switch-exit", "run_exit")), nil)
 	_, err = f.workspace.HandoffBranch(t.Context(), BranchHandoff{Intent: OperationID(op), Seat: f.seat, Owner: f.owner, SessionTerminalRef: &confirmed})
 	requireOK(t, err)
 	return BranchIntent{IntentID: op, Status: BranchRegistered, CopyCode: 2,
-		Plan: BranchPlan{Operation: OperationID(op), Line: line.Line, Node: line.ID, NewCopyID: copyState.CopyID, NewT: thread, Destination: destination}}
+		Plan: BranchPlan{Operation: OperationID(op), LineName: op + "-line", Node: f.target.NodeID, NewCopyID: copyState.CopyID, NewT: thread, Destination: destination}}
 }
 
 // TestDirectoryCompletionFinishesTheDecidedConflict covers the decision
@@ -1569,4 +1654,221 @@ func TestBranchCancelKeepsTheSiblingIntentWhole(t *testing.T) {
 	if !outcome.Completed || outcome.Copy.CopyID != "copy-sibling-b" {
 		t.Fatalf("the sibling branch did not materialize: %+v", outcome)
 	}
+}
+
+// TestDirectoryReservationsStayPrivateAndExclusiveUntilCompletion covers
+// the reservations of the first phase: the new line is not public before
+// the completion and a cancelled branch leaves none; the requested name
+// is held by the request alone; two intents never reserve one canonical
+// destination, whatever copy, thread or line they name, nor the same
+// place reached through another path; and once an intent is cancelled
+// its place is free again.
+func TestDirectoryReservationsStayPrivateAndExclusiveUntilCompletion(t *testing.T) {
+	f := newBranchFixture(t)
+	first := f.plan(t, "op:private")
+	leaf := filepath.Base(first.Plan.Destination.CanonicalPath)
+	lines, err := f.store.Lines(t.Context())
+	requireOK(t, err)
+	if len(lines) != 1 {
+		t.Fatalf("the first phase exposes %d lines", len(lines))
+	}
+	// A second intent over the same destination is refused.
+	same := f.request("op:same-destination")
+	same.Leaf = leaf
+	same.NewCopyID = "copy-same"
+	same.NewLineName = "same-line"
+	same.NewThread = ThreadRef{StoreNamespace: "ns", ThreadID: "th-same"}
+	same.Approve = f.approve
+	_, err = f.seat.PlanBranch(t.Context(), same)
+	requireError(t, err, ErrLineNameTaken)
+	f.requireNoRecord(t, "op:same-destination", "dir_intent")
+	// The same place through a link to the same directory is the same
+	// canonical destination.
+	link := filepath.Join(f.root, "..", "elsewhere")
+	requireOK(t, os.Symlink(filepath.Join(f.root, ".."), link))
+	t.Cleanup(func() { _ = os.Remove(link) })
+	viaLink := f.request("op:via-link")
+	viaLink.Leaf = leaf
+	viaLink.BranchesDir = filepath.Join(link, branchesDirName)
+	viaLink.NewCopyID = "copy-via-link"
+	viaLink.NewLineName = "via-link-line"
+	viaLink.NewThread = ThreadRef{StoreNamespace: "ns", ThreadID: "th-via-link"}
+	viaLink.Approve = f.approve
+	_, err = f.seat.PlanBranch(t.Context(), viaLink)
+	requireError(t, err, ErrLineNameTaken)
+	f.requireNoRecord(t, "op:via-link", "dir_intent")
+	// The cancelled branch leaves no line and frees its name and place.
+	if _, err := f.workspace.CancelBranch(t.Context(), BranchCancel{
+		Intent: "op:private", Seat: f.seat, DecisionID: "cancel-private", Owner: f.owner, Reason: "user",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lines, err = f.store.Lines(t.Context())
+	requireOK(t, err)
+	if len(lines) != 1 {
+		t.Fatalf("the cancelled branch left %d lines", len(lines))
+	}
+	freed := f.request("op:freed")
+	freed.NewThread = ThreadRef{StoreNamespace: "ns", ThreadID: "th-freed"}
+	freed.Approve = f.approve
+	_, err = f.seat.PlanBranch(t.Context(), freed)
+	requireOK(t, err)
+	if _, err := f.workspace.CancelBranch(t.Context(), BranchCancel{
+		Intent: "op:freed", Seat: f.seat, DecisionID: "cancel-freed", Owner: f.owner, Reason: "user",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDirectoryCompletionRechecksThreadSourceAndReservations covers the
+// recheck at the completion: between the preparation and the completion
+// record, a bind that takes the new thread for another copy, a bind that
+// moves the source to another generation, a release that drops the
+// intent's reservations and a bind of the new thread to the new copy
+// itself each stop the publication, and nothing of the competing state is
+// overwritten.
+func TestDirectoryCompletionRechecksThreadSourceAndReservations(t *testing.T) {
+	t.Run("thread taken for the source copy", func(t *testing.T) {
+		f := newBranchFixture(t)
+		intent := f.plan(t, "op:recheck-thread")
+		f.handoff(t, intent)
+		reg := f.workspace.Registration()
+		armCut(t, branchCutBeforeComplete, func() {
+			appendRecord(t, f.store, "op:competing-bind", &BindAsk{
+				Project: operationProject,
+				Effect: BindEffect{Reason: "notice", CopyID: "copy-1", NewR: reg, NewGeneration: 1,
+					NewV: f.base, Thread: f.newThread,
+					ExpectedAfter: Expectation{CopyID: "copy-1", ExpectedLine: f.line, ExpectedGeneration: 1, AnchorNode: f.node}},
+			}, &BindOut{AtUTCns: 90, Generation: 1})
+		}, false)
+		_, err := f.materialize(t, intent)
+		requireError(t, err, ErrCorruptLog)
+		f.requireNoRecord(t, "op:recheck-thread:complete", "dir_complete")
+		requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+			if expect := idx.ext.threads[threadKey(f.newThread)]; expect.CopyID != "copy-1" {
+				return errors.New("the refused completion replaced the competing expectation")
+			}
+			if copy := idx.ext.copies[intent.Plan.NewCopyID]; copy.Visibility != copyVisibilityUnpublished {
+				return errors.New("the refused completion published the copy")
+			}
+			return nil
+		}))
+	})
+	t.Run("source moved to another generation", func(t *testing.T) {
+		f := newBranchFixture(t)
+		intent := f.plan(t, "op:recheck-generation")
+		f.handoff(t, intent)
+		armCut(t, branchCutBeforeComplete, func() {
+			other := commitNode(t, f.store, "op:recheck-other-line", NodeRequest{NewLine: "recheck-other", Parent: f.node})
+			reg := f.workspace.Registration()
+			appendRecord(t, f.store, "op:recheck-bind", &BindAsk{
+				Project: operationProject,
+				Effect: BindEffect{Reason: "switch", CopyID: "copy-1", OldR: &reg, NewR: reg, NewGeneration: 2, OldV: &f.base,
+					NewV:          VersionRef{LineID: other.Line, NodeID: other.ID},
+					Thread:        ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"},
+					ExpectedAfter: Expectation{CopyID: "copy-1", ExpectedLine: other.Line, ExpectedGeneration: 2, AnchorNode: other.ID}},
+			}, &BindOut{AtUTCns: 91, Generation: 2})
+		}, false)
+		_, err := f.materialize(t, intent)
+		requireError(t, err, ErrCorruptLog)
+		f.requireNoRecord(t, "op:recheck-generation:complete", "dir_complete")
+	})
+	t.Run("line renamed after it opened", func(t *testing.T) {
+		f := newBranchFixture(t)
+		intent := f.plan(t, "op:recheck-rename")
+		f.handoff(t, intent)
+		armCut(t, branchCutAfterLine, func() {
+			var opened LineID
+			requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+				opened = idx.names[intent.Plan.LineName]
+				return nil
+			}))
+			requireOK(t, f.store.RenameLine(t.Context(), "op:recheck-rename-other", opened, "renamed-away"))
+		}, false)
+		_, err := f.materialize(t, intent)
+		requireError(t, err, ErrCorruptLog)
+		f.requireNoRecord(t, "op:recheck-rename:complete", "dir_complete")
+	})
+	t.Run("reservations released", func(t *testing.T) {
+		f := newBranchFixture(t)
+		intent := f.plan(t, "op:recheck-release")
+		f.handoff(t, intent)
+		armCut(t, branchCutBeforeComplete, func() {
+			appendRecord(t, f.store, "op:recheck-retained", &RetainedReleaseAsk{
+				Project: operationProject,
+				HoldRef: f.refOf(t, "op:recheck-release", "dir_intent"), UserDecisionID: "release-foreign",
+			}, &RetainedReleaseOut{AtUTCns: 92})
+		}, false)
+		_, err := f.materialize(t, intent)
+		requireError(t, err, ErrCorruptLog)
+		f.requireNoRecord(t, "op:recheck-release:complete", "dir_complete")
+	})
+	t.Run("thread bound to the new copy before the completion", func(t *testing.T) {
+		f := newBranchFixture(t)
+		intent := f.plan(t, "op:recheck-own")
+		f.handoff(t, intent)
+		var destination Registration
+		armCut(t, branchCutBeforeComplete, func() {
+			requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+				copy := idx.ext.copies[intent.Plan.NewCopyID]
+				destination = copy.Registration
+				return nil
+			}))
+			appendRecord(t, f.store, "op:recheck-own-bind", &BindAsk{
+				Project: operationProject,
+				Effect: BindEffect{Reason: "early", CopyID: intent.Plan.NewCopyID, NewR: destination, NewGeneration: 1,
+					NewV: f.target, Thread: f.newThread,
+					ExpectedAfter: Expectation{CopyID: intent.Plan.NewCopyID, ExpectedLine: f.target.LineID, ExpectedGeneration: 1, AnchorNode: f.target.NodeID}},
+			}, &BindOut{AtUTCns: 93, Generation: 1})
+		}, false)
+		_, err := f.materialize(t, intent)
+		requireError(t, err, ErrCorruptLog)
+		f.requireNoRecord(t, "op:recheck-own:complete", "dir_complete")
+	})
+}
+
+// TestDirectoryPublicationRequiresTheExactInventory covers the exact
+// inventory: a destination that lost its marker on resume, a file that
+// changed its mode between the writes and the publication, and a
+// directory in another mode than the plan sealed are not published, and
+// the refusal cleans nothing.
+func TestDirectoryPublicationRequiresTheExactInventory(t *testing.T) {
+	t.Run("marker removed on resume", func(t *testing.T) {
+		f := newBranchFixture(t)
+		intent := f.plan(t, "op:no-marker")
+		f.handoff(t, intent)
+		dest := intent.Plan.Destination.CanonicalPath
+		armCut(t, branchCutCopy, nil, true)
+		_, err := f.materialize(t, intent)
+		requireError(t, err, ErrRecoveryRequired)
+		requireOK(t, os.Remove(filepath.Join(dest, rootMarkerName)))
+		branchCut = nil
+		// The registry refuses a root whose marker was replaced before
+		// the inventory would; the publication never happens.
+		_, err = f.materialize(t, intent)
+		requireError(t, err, ErrRootChanged)
+		f.requireNoRecord(t, "op:no-marker:complete", "dir_complete")
+		if info, err := os.Lstat(dest); err != nil || !info.IsDir() {
+			t.Fatal("the refused publication cleaned the destination")
+		}
+	})
+	t.Run("file mode changed before the publication", func(t *testing.T) {
+		f := newBranchFixture(t)
+		intent := f.plan(t, "op:mode")
+		f.handoff(t, intent)
+		dest := intent.Plan.Destination.CanonicalPath
+		armCut(t, branchCutWrites, nil, true)
+		_, err := f.materialize(t, intent)
+		requireError(t, err, ErrRecoveryRequired)
+		requireOK(t, os.Chmod(filepath.Join(dest, "a.txt"), 0o700))
+		branchCut = nil
+		_, err = f.materialize(t, intent)
+		requireError(t, err, ErrWriteConflict)
+		f.requireNoRecord(t, "op:mode:complete", "dir_complete")
+		info, err := os.Stat(filepath.Join(dest, "a.txt"))
+		requireOK(t, err)
+		if info.Mode().Perm() != 0o700 {
+			t.Fatal("the refused publication changed the file")
+		}
+	})
 }

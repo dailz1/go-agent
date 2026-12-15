@@ -86,6 +86,9 @@ const (
 	branchCutWrites = "writes"
 	// branchCutBeforeComplete is right before the completion record.
 	branchCutBeforeComplete = "beforeComplete"
+	// branchCutAfterLine is right after the new line is opened and before
+	// the completion record.
+	branchCutAfterLine = "afterLine"
 )
 
 // branchCut is the power-cut seam of the second phase: the tests stop
@@ -100,6 +103,16 @@ func cutBranch(stage string) error {
 	}
 	return branchCut(stage)
 }
+
+// branchSync syncs a directory of the destination and branchAcquireCopy
+// takes a copy lock for the second phase. Both are the library's own
+// functions; the tests wrap them to observe that every created component
+// and its parent are synced and that the copy locks come in ascending
+// order.
+var (
+	branchSync        = syncDirectory
+	branchAcquireCopy = (*Workspace).acquireCopy
+)
 
 // BranchRequest is one request to plan a directory branch.
 //
@@ -254,15 +267,16 @@ type BranchPlan struct {
 	// TargetV is the exact live target the request selected.
 	TargetV VersionRef
 
-	// Node is the pinned node the new copy shows: the first node of the
-	// new line, opened at the target with the tree of the target.
+	// Node is the exact target the new copy shows. The new line opens
+	// at the completion with a child of this node, so the target stays
+	// the pinned content and the line is public only with the copy.
 	Node NodeID
 
-	// Tree is the tree of the pinned node.
+	// Tree is the tree of the target.
 	Tree string
 
-	// Line is the new independent line, and LineName its name.
-	Line     LineID
+	// LineName is the name of the new independent line the completion
+	// opens; the line itself has no identifier before that.
 	LineName string
 
 	// NewCopyID is the identifier of the new copy, and NewCopy its
@@ -352,17 +366,18 @@ func validBranchLeaf(leaf string) bool {
 //
 // The plan takes the existing seat of the source copy. The source is
 // saved as a switch saves it, under the bounded window of the capture
-// contract, and the request record of the operation is committed. A new
-// independent line is opened at the exact target: its first node is a
-// child of the target with the tree of the target, so the line points at
-// a node of its own and the source line keeps its head.
+// contract, and the request record of the operation is committed. The
+// exact target is pinned; the new independent line is opened only at the
+// completion, with a child of the target as its first node, so no line
+// is public before the copy is and a cancelled branch leaves none.
 //
-// The plan from the empty destination to that node is sealed, the
+// The plan from the empty destination to that target is sealed, the
 // approval names the seal, and the intent is written under the project
 // lock: it reserves the copy code, the line name, the thread key and the
-// target place, all private. The plan takes no root registration lock,
-// creates no .branches/, opens no session and does not wait for the
-// second phase. A retry answers with the intent the operation committed.
+// target place, all private and exclusive. The plan takes no root
+// registration lock, creates no .branches/, opens no session and does
+// not wait for the second phase. A retry answers with the intent the
+// operation committed.
 func (s *Seat) PlanBranch(ctx context.Context, req BranchRequest) (BranchIntent, error) {
 	w := s.workspace
 	if w == nil {
@@ -445,16 +460,17 @@ func (s *Seat) PlanBranch(ctx context.Context, req BranchRequest) (BranchIntent,
 	// opens a line with a node, so the first node of the line is a
 	// child of the target that changes nothing: the line points at a
 	// node of its own, and the pinned node has the tree of the target.
-	node, line, err := w.branchLine(ctx, req.Operation, lineName, req.TargetV.NodeID)
+	// The new independent line is opened at the completion, not here:
+	// phase one reserves its name privately through the request and the
+	// intent, and nothing of the line is public before the copy is. The
+	// plan is built from the exact target; the first node of the line is
+	// its child with the same tree, so the rows are the same.
+	tree, err := w.nodeRoot(ctx, req.TargetV.NodeID)
 	if err != nil {
-		return BranchIntent{}, err
-	}
-	tree, err := w.nodeRoot(ctx, node)
-	if err != nil {
-		return BranchIntent{}, fmt.Errorf("fileversion: read the tree of the pinned node: %w", err)
+		return BranchIntent{}, fmt.Errorf("fileversion: read the tree of the target: %w", err)
 	}
 	newCopy := CopyState{CopyID: newCopyID, Generation: 1}
-	rows, err := w.branchRows(ctx, node, newCopy)
+	rows, err := w.branchRows(ctx, req.TargetV.NodeID, newCopy)
 	if err != nil {
 		return BranchIntent{}, err
 	}
@@ -482,9 +498,8 @@ func (s *Seat) PlanBranch(ctx context.Context, req BranchRequest) (BranchIntent,
 		Attempts:     plan.Attempts,
 		HandEdits:    plan.HandEdits,
 		TargetV:      req.TargetV,
-		Node:         node,
+		Node:         req.TargetV.NodeID,
 		Tree:         tree.String(),
-		Line:         line,
 		LineName:     lineName,
 		NewCopyID:    newCopyID,
 		NewCopy:      newCopy,
@@ -559,13 +574,42 @@ func branchDestination(branches, leaf string) (Destination, error) {
 	}, nil
 }
 
+// branchLineNameTaken reports whether the name of the new line is held by
+// a live line or by the request of another operation. The request of
+// this operation holds the name privately until the completion opens the
+// line under it.
+func branchLineNameTaken(idx *index, op, name string) (bool, string) {
+	if line, ok := idx.names[name]; ok {
+		return true, fmt.Sprintf("the line %v", line)
+	}
+	for requestID := range idx.ext.switches {
+		if requestID == op {
+			continue
+		}
+		stored, ok := idx.receipts[receiptKey{requestID, "switch_request"}]
+		if !ok {
+			continue
+		}
+		var ask SwitchRequestAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			continue
+		}
+		if ask.Selection.NewLineName == name {
+			return true, fmt.Sprintf("the request %s", requestID)
+		}
+	}
+	return false, ""
+}
+
 // branchLine opens the new independent line of a branch at the target.
 //
 // The storage core opens a line with a node. The first node of the new
 // line is a child of the target and holds the tree of the target, so the
 // exact live target the request selected is the content the new copy
-// shows and the line points at a node of its own. The commit is keyed by
-// the operation, so a retry finds the same node.
+// shows and the line points at a node of its own. The line is opened at
+// the completion, so it is public exactly when the copy is; the commit
+// is keyed by the operation, so a retry of an interrupted publication
+// finds the same node.
 func (w *Workspace) branchLine(ctx context.Context, op OperationID, name string, target NodeID) (NodeID, LineID, error) {
 	result, err := w.store.CommitNode(ctx, string(op)+":line", NodeRequest{
 		NewLine: name, Parent: target,
@@ -820,6 +864,15 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 			return fmt.Errorf("fileversion: the thread %q/%q is reserved by another intent: %w",
 				plan.NewT.StoreNamespace, plan.NewT.ThreadID, ErrLineNameTaken)
 		}
+		// The target place is exclusive: two intents never reserve one
+		// canonical destination, whatever copy, thread or line they name.
+		if holders := idx.ext.resPins[reservationTarget+"/"+plan.Destination.CanonicalPath]; len(holders) > 0 {
+			return fmt.Errorf("fileversion: the destination %s is reserved by another intent: %w",
+				plan.Destination.CanonicalPath, ErrLineNameTaken)
+		}
+		if taken, where := branchLineNameTaken(idx, string(op), plan.LineName); taken {
+			return fmt.Errorf("fileversion: the line name %q is taken by %s: %w", plan.LineName, where, ErrLineNameTaken)
+		}
 		if _, err := os.Lstat(plan.Destination.CanonicalPath); err == nil {
 			return fmt.Errorf("fileversion: the destination %s already exists: %w",
 				plan.Destination.CanonicalPath, ErrWriteConflict)
@@ -836,9 +889,11 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 		if _, err := w.appendSwitchRecord(switchPlanOp(op), partAsk, partOut, nil); err != nil {
 			return err
 		}
+		// The line of the copy is opened at the completion; the intent
+		// reserves its name and pins the target it opens at.
 		out := &DirIntentOut{
 			AtUTCns: timeNow().UnixNano(), NewCopyCodes: []uint64{code},
-			IntentID: string(op), CopyCode: code, Line: plan.Line,
+			IntentID: string(op), CopyCode: code,
 		}
 		result, err := w.appendSwitchRecord(op, ask, out, nil)
 		if err != nil {
@@ -1198,7 +1253,7 @@ func (w *Workspace) MaterializeBranch(ctx context.Context, req BranchMaterialize
 		}
 	}()
 	for _, copyID := range copies {
-		release, err := w.acquireCopy(ctx, copyID)
+		release, err := branchAcquireCopy(w, ctx, copyID)
 		if err != nil {
 			return BranchOutcome{}, err
 		}
@@ -1351,10 +1406,10 @@ type branchPreparation struct {
 	rows      []switchRow
 	newCopy   CopyState
 
-	// node is the pinned node the new copy shows, on the new line, with
-	// its tree; code is the number the intent reserved for the copy.
+	// node is the pinned target the new copy shows, with its tree; the
+	// line opens at the completion. code is the number the intent
+	// reserved for the copy.
 	node NodeID
-	line LineID
 	tree string
 	code uint64
 }
@@ -1448,31 +1503,18 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 		if !idx.alive(ask.P) || !idx.alive(ask.TargetV.NodeID) {
 			return fmt.Errorf("fileversion: a node the intent %q pinned is not alive: %w", op, ErrNotFound)
 		}
-		// The pinned node is the first node of the new line: the child of
-		// the exact target on the line the intent named. A later save on
-		// the source line moves neither of them.
-		lineInfo, ok := idx.lines[out.Line]
-		if !ok || lineInfo.ID == 0 {
-			return fmt.Errorf("fileversion: the line %v of the intent %q does not exist: %w", out.Line, op, ErrNotFound)
+		// The target the intent pinned is the content the copy shows; the
+		// line it opens at the completion does not exist yet, and the
+		// name it will carry is still free.
+		target := idx.nodes[ask.TargetV.NodeID]
+		if target == nil || target.deleted {
+			return fmt.Errorf("fileversion: the target %v of the intent %q is not alive: %w", ask.TargetV.NodeID, op, ErrNotFound)
 		}
-		for id, node := range idx.nodes {
-			if node.Line == out.Line && node.Parent == ask.TargetV.NodeID && !node.deleted {
-				prepared.node = id
-				prepared.tree = node.root.String()
-				break
-			}
+		if taken, where := branchLineNameTaken(idx, string(op), ask.NewLineName); taken {
+			return fmt.Errorf("fileversion: the line name %q is taken by %s: %w", ask.NewLineName, where, ErrLineNameTaken)
 		}
-		if prepared.node == 0 {
-			return fmt.Errorf("fileversion: the line %v of the intent %q holds no node at the target %v: %w",
-				out.Line, op, ask.TargetV.NodeID, ErrNotFound)
-		}
-		// The new line is the copy's own and nobody writes on it before
-		// the publication: its head is still the node the intent pinned.
-		if lineInfo.Head != prepared.node {
-			return fmt.Errorf("fileversion: the head of the line %v moved to %v, the intent pinned %v: %w",
-				out.Line, lineInfo.Head, prepared.node, ErrLineAdvanced)
-		}
-		prepared.line = out.Line
+		prepared.node = ask.TargetV.NodeID
+		prepared.tree = target.root.String()
 		prepared.code = out.CopyCode
 		prepared.intent = ask
 		prepared.intentRef = RecordRef{Seq: intentInfo.Seq, Op: string(op), Step: "dir_intent"}
@@ -2003,11 +2045,11 @@ func (w *Workspace) createBranchPlace(ctx context.Context, prepared branchPrepar
 					component, ErrRootChanged)
 			}
 		} else {
-			if err := syncDirectory(component); err != nil {
+			if err := branchSync(component); err != nil {
 				file.Close()
 				return branchPlace{}, fmt.Errorf("fileversion: sync the component %s of the destination: %w", component, err)
 			}
-			if err := syncDirectory(parent); err != nil {
+			if err := branchSync(parent); err != nil {
 				file.Close()
 				return branchPlace{}, fmt.Errorf("fileversion: sync the parent of the component %s: %w", component, err)
 			}
@@ -2173,13 +2215,13 @@ func (w *Workspace) registerBranchCopy(ctx context.Context, prepared branchPrepa
 			Registration:      &registration,
 			ScopeHash:         prepared.intent.Consent.ScopeHash,
 			Visibility:        copyVisibilityUnpublished,
-			InitialV:          VersionRef{LineID: prepared.line, NodeID: prepared.node},
+			InitialV:          prepared.intent.TargetV,
 			BaselineImage:     NodeImage{Kind: "existing", NodeID: prepared.node, Tree: prepared.tree},
 			DirectoryIntentID: OperationID(prepared.intentRef.Op),
 		}
 		out := &CopyRegisterOut{
 			AtUTCns: timeNow().UnixNano(), Generation: 1,
-			CopyCode: prepared.code, Node: prepared.node, Line: prepared.line,
+			CopyCode: prepared.code, Node: prepared.node, Line: prepared.intent.TargetV.LineID,
 		}
 		_, err := w.appendSwitchRecord(copyOp, ask, out, nil)
 		return err
@@ -2219,7 +2261,7 @@ func (w *Workspace) materializeBranch(ctx context.Context, prepared branchPrepar
 		GrantID:           string(ChildOperationID(op, "destination", 1)),
 		RegistrationID:    place.registration.RegistrationID,
 		SourceC:           CopyState{CopyID: prepared.newCopy.CopyID, RegistrationID: place.registration.RegistrationID, Generation: 1},
-		SourceV:           VersionRef{LineID: prepared.line, NodeID: target},
+		SourceV:           prepared.intent.TargetV,
 		TargetNode:        &target,
 		PlanOrScopeDigest: prepared.intent.Seal.Digest,
 	}
@@ -2321,8 +2363,15 @@ func inventoryBranch(prepared branchPreparation, place branchPlace, writes []Wri
 			byPath[receipt.Path] = receipt
 		}
 	}
+	parentModes := map[string]uint32{}
+	for i := range prepared.rows {
+		if row := &prepared.rows[i]; row.action == writeActionEnsureParent && row.row.DesiredF != nil {
+			parentModes[row.path] = row.row.DesiredF.Mode
+		}
+	}
 	seenFiles := map[string]bool{}
 	seenDirs := map[string]bool{}
+	seenMarker := false
 	pathOf := func(rel string) string { return filepath.Join(place.registration.CanonicalPath, rel) }
 	err := filepath.WalkDir(place.registration.CanonicalPath, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -2343,11 +2392,20 @@ func inventoryBranch(prepared branchPreparation, place branchPlace, writes []Wri
 			if strings.TrimSpace(string(data)) != place.registration.MarkerID {
 				return fmt.Errorf("fileversion: the marker of the destination is not the one the registration minted: %w", ErrWriteConflict)
 			}
+			seenMarker = true
 			return nil
 		}
 		if entry.IsDir() {
 			if !parents[rel] {
 				return fmt.Errorf("fileversion: the destination holds the unknown directory %q: %w", rel, ErrWriteConflict)
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().Perm() != os.FileMode(parentModes[rel]) {
+				return fmt.Errorf("fileversion: the directory %q of the destination holds the mode %o, the plan sealed %o: %w",
+					rel, info.Mode().Perm(), parentModes[rel], ErrWriteConflict)
 			}
 			seenDirs[rel] = true
 			return nil
@@ -2368,6 +2426,10 @@ func inventoryBranch(prepared branchPreparation, place branchPlace, writes []Wri
 		if !ok || identity != receipt.InstalledIdentity {
 			return fmt.Errorf("fileversion: the file %q of the destination is not the inode the write installed: %w", rel, ErrWriteConflict)
 		}
+		if info.Mode().Perm() != os.FileMode(row.DesiredF.Mode) || info.Size() != int64(row.DesiredF.Size) {
+			return fmt.Errorf("fileversion: the file %q of the destination holds the mode %o and %d bytes, the plan sealed %o and %d: %w",
+				rel, info.Mode().Perm(), info.Size(), row.DesiredF.Mode, row.DesiredF.Size, ErrWriteConflict)
+		}
 		data, err := os.ReadFile(pathOf(rel))
 		if err != nil {
 			return err
@@ -2380,6 +2442,9 @@ func inventoryBranch(prepared branchPreparation, place branchPlace, writes []Wri
 	})
 	if err != nil {
 		return err
+	}
+	if !seenMarker {
+		return fmt.Errorf("fileversion: the marker of the destination is missing: %w", ErrWriteConflict)
 	}
 	for name := range files {
 		if !seenFiles[name] {
@@ -2409,8 +2474,20 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 	writes []WriteReceipt) (BranchOutcome, error) {
 	op := OperationID(prepared.intentRef.Op)
 	copyState := CopyState{CopyID: prepared.newCopy.CopyID, RegistrationID: place.registration.RegistrationID, Generation: 1}
-	version := VersionRef{LineID: prepared.line, NodeID: prepared.node}
-	expected := Expectation{CopyID: copyState.CopyID, ExpectedLine: prepared.line, ExpectedGeneration: 1, AnchorNode: prepared.node}
+	// The new line opens now, under the name the intent reserved, with a
+	// child of the pinned target as its first node: the line is public
+	// exactly when the completion makes the copy public. The commit is
+	// keyed by the operation, so a retry of a publication interrupted
+	// here finds the same node.
+	node, line, err := w.branchLine(ctx, op, prepared.intent.NewLineName, prepared.node)
+	if err != nil {
+		return BranchOutcome{}, err
+	}
+	if err := cutBranch(branchCutAfterLine); err != nil {
+		return BranchOutcome{}, err
+	}
+	version := VersionRef{LineID: line, NodeID: node}
+	expected := Expectation{CopyID: copyState.CopyID, ExpectedLine: line, ExpectedGeneration: 1, AnchorNode: node}
 	control := make([]string, 0, len(place.components))
 	for _, component := range place.components {
 		control = append(control, fmt.Sprintf("%d %s %s", component.index, component.path, component.handle))
@@ -2437,15 +2514,15 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 		PrepareRef:   prepared.prepare,
 		Copy:         copyState,
 		Code:         prepared.code,
-		Line:         prepared.line,
-		Node:         prepared.node,
+		Line:         line,
+		Node:         node,
 		Thread:       prepared.intent.NewT,
 		Registration: place.registration,
 		Destination:  place.registration.CanonicalPath,
 		Components:   len(place.components),
 		Writes:       writes,
 	}
-	err := w.withProject(ctx, func(idx *index) error {
+	err = w.withProject(ctx, func(idx *index) error {
 		if bind.DecisionFinish != nil {
 			// The directory decision completes with the directory: the
 			// conflict and the decision the intent answered are named.
@@ -2468,13 +2545,13 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 				ControlSetDigest:   controlSetDigest(control),
 				RootRegistrationID: place.registration.RegistrationID,
 			},
-			PinnedNode:   prepared.node,
-			NewLineID:    prepared.line,
+			PinnedNode:   node,
+			NewLineID:    line,
 			NewT:         prepared.intent.NewT,
 			Bind:         bind,
 			ProgramState: branchProgramStateUnloaded,
 		}
-		out := &DirCompleteOut{AtUTCns: timeNow().UnixNano(), CopyCode: prepared.code, Line: prepared.line}
+		out := &DirCompleteOut{AtUTCns: timeNow().UnixNano(), CopyCode: prepared.code, Line: line}
 		if _, err := w.appendSwitchRecord(completeOp, ask, out, nil); err != nil {
 			return err
 		}
@@ -2650,7 +2727,7 @@ func (w *Workspace) cancelBranchSuccessor(ctx context.Context, req BranchCancel)
 		}
 	}()
 	for _, copyID := range copies {
-		release, err := w.acquireCopy(ctx, copyID)
+		release, err := branchAcquireCopy(w, ctx, copyID)
 		if err != nil {
 			return RecordRef{}, err
 		}
