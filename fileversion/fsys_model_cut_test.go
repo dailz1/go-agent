@@ -14,11 +14,19 @@ import (
 // and cuts the run after the k-th of them.
 
 type modelEvents struct {
-	mu    sync.Mutex
-	count int
-	cut   int
-	hook  func()
-	trace []string
+	mu     sync.Mutex
+	count  int
+	cut    int
+	hook   func()
+	trace  []string
+	writes []string
+}
+
+// noteWrite records one write that reached the page cache, in order.
+func (e *modelEvents) noteWrite(path string) {
+	e.mu.Lock()
+	e.writes = append(e.writes, path)
+	e.mu.Unlock()
 }
 
 func newModelEvents() *modelEvents { return &modelEvents{} }
@@ -37,7 +45,7 @@ func (e *modelEvents) record(kind, path string) {
 func (e *modelEvents) reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.count, e.trace = 0, nil
+	e.count, e.trace, e.writes = 0, nil, nil
 }
 
 func (e *modelEvents) arm(k int, hook func()) {

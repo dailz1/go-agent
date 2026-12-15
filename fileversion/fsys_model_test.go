@@ -59,6 +59,10 @@ type modelFS struct {
 	survive          bool
 	cutBeforeDirSync bool
 	capacity         int64
+
+	// afterWrite, when set, runs after every tracked write with the path
+	// written: the seam between a frame in the page cache and its sync.
+	afterWrite func(path string)
 }
 
 type modelInode struct {

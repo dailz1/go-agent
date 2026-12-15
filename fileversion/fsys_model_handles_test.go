@@ -83,6 +83,10 @@ func (f *modelFile) WriteAt(p []byte, off int64) (int, error) {
 		f.m.mu.Lock()
 		f.node.setVolatile(off, p[:n])
 		f.m.mu.Unlock()
+		f.m.events.noteWrite(f.path)
+		if f.m.afterWrite != nil {
+			f.m.afterWrite(f.path)
+		}
 	}
 	return n, err
 }
