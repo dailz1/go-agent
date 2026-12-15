@@ -149,6 +149,11 @@ func (w *Workspace) resolveAgainstLedger(idx *index, seat *Seat, req WriteReques
 	if err != nil {
 		return err
 	}
+	if kind == "rehome_prepared" {
+		if err := checkRelocationMarkerWrite(idx, req, *plan); err != nil {
+			return err
+		}
+	}
 	if err := checkOwnerGrant(idx, req.Operation, kind, req.Grant); err != nil {
 		return err
 	}

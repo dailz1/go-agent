@@ -1,6 +1,9 @@
 package fileversion
 
-import "fmt"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // The relocate lane holds the cancellation of a switch, the relocation of a
 // registration and the explicit release of a retained hold.
@@ -84,16 +87,35 @@ func (idx *index) planRehomePrepared(r record, ask *RehomePreparedAsk, _ *Rehome
 		if ask.Kind == "move" && (ask.NewMarkerF.Blob == nil || ask.OldMarkerF.Blob == nil || *ask.NewMarkerF.Blob != *ask.OldMarkerF.Blob) {
 			return recordRefs{}, nil, fmt.Errorf("a move keeps its marker: both marker ends must be the same object")
 		}
+		if ask.BaselineI.Kind != "existing" || !idx.alive(ask.BaselineI.NodeID) {
+			return recordRefs{}, nil, fmt.Errorf("a %s keeps the node of the copy, the preparation images %+v", ask.Kind, ask.BaselineI)
+		}
 	case "copy":
 		if ask.DestCopyID == "" || ask.DestCopyID == ask.OldC.CopyID {
 			return recordRefs{}, nil, fmt.Errorf("a copy registers another copy, the preparation names %q", ask.DestCopyID)
 		}
+		if _, registered := idx.ext.copies[ask.DestCopyID]; registered {
+			return recordRefs{}, nil, fmt.Errorf("the copy %q is already registered", ask.DestCopyID)
+		}
 		if ask.NewT == nil || ask.NewT.ThreadID == "" || !validLineName(ask.NewLineName) {
 			return recordRefs{}, nil, fmt.Errorf("a copy names no thread or no line name")
 		}
-		baseline := idx.nodes[ask.BaselineI.NodeID]
-		if baseline == nil || baseline.deleted || baseline.Line == 0 || idx.names[ask.NewLineName] != baseline.Line {
-			return recordRefs{}, nil, fmt.Errorf("the line name %q does not name the line of the baseline %v", ask.NewLineName, ask.BaselineI.NodeID)
+		// The new thread is fresh and in the namespace the acting thread
+		// owns: the original thread keeps its own expectation.
+		if ask.NewT.StoreNamespace != ask.ActorT.StoreNamespace || ask.NewT.ThreadID == ask.ActorT.ThreadID {
+			return recordRefs{}, nil, fmt.Errorf("the new thread %q is the acting thread or lives in another namespace", ask.NewT.ThreadID)
+		}
+		if _, recorded := idx.ext.threads[threadKey(*ask.NewT)]; recorded {
+			return recordRefs{}, nil, fmt.Errorf("the thread %q already holds an expectation", ask.NewT.ThreadID)
+		}
+		if idx.names[ask.NewLineName] != 0 || idx.ext.resPins[reservationLineName+"/"+ask.NewLineName] != nil {
+			return recordRefs{}, nil, fmt.Errorf("the line name %q is taken or reserved", ask.NewLineName)
+		}
+		// The candidate baseline is a new node on that line, based on the
+		// selected node; the terminal frame allocates it.
+		if ask.BaselineI.Kind != "new" || ask.BaselineI.NodeID != 0 || !validRecordHash(ask.BaselineI.Tree) ||
+			ask.BaselineI.Origin == nil || !idx.alive(ask.BaselineI.Origin.NodeID) {
+			return recordRefs{}, nil, fmt.Errorf("a copy prepares a new baseline image, the preparation images %+v", ask.BaselineI)
 		}
 	default:
 		return recordRefs{}, nil, fmt.Errorf("unknown relocation kind %q", ask.Kind)
@@ -118,13 +140,14 @@ func (idx *index) planRehomePrepared(r record, ask *RehomePreparedAsk, _ *Rehome
 	}
 	refs := recordRefs{
 		Nodes:        compactNodes(ask.OldV.NodeID, ask.BaselineI.NodeID),
-		Objects:      append(observationRoots(&ask.Observation), fileStateRoots(&ask.OldMarkerF)...),
+		Objects:      append(observationRoots(&ask.Observation), append(fileStateRoots(&ask.OldMarkerF), rootHash(ask.BaselineI.Tree)...)...),
 		Reservations: []reservationRef{{Class: reservationTarget, ID: ask.CandidateR.CanonicalPath}},
 	}
 	if ask.Kind == "copy" {
 		refs.Reservations = append(refs.Reservations,
 			reservationRef{Class: reservationSeat, ID: ask.DestCopyID},
-			reservationRef{Class: reservationThread, ID: ask.NewT.ThreadID})
+			reservationRef{Class: reservationThread, ID: ask.NewT.ThreadID},
+			reservationRef{Class: reservationLineName, ID: ask.NewLineName})
 	} else {
 		refs.Reservations = append(refs.Reservations, reservationRef{Class: reservationSeat, ID: ask.OldC.CopyID})
 	}
@@ -136,8 +159,10 @@ func (idx *index) planRehomePrepared(r record, ask *RehomePreparedAsk, _ *Rehome
 // planRehomeCommit is the terminal frame of a relocation. Only this
 // frame opens the new registration: a move and a migration retire the
 // old registration of the same copy and raise its generation; a copy
+// allocates its line, its baseline node and its number here and
 // publishes the new copy at generation one. The preparation of this
-// relocation is released here, exactly that one.
+// relocation and the holders of its marker write are released here,
+// exactly those.
 func (idx *index) planRehomeCommit(r record, ask *RehomeCommitAsk, out *RehomeCommitOut) (recordRefs, func(), error) {
 	prepared, err := idx.resolveRef(ask.PrepareRef)
 	if err != nil {
@@ -165,10 +190,8 @@ func (idx *index) planRehomeCommit(r record, ask *RehomeCommitAsk, out *RehomeCo
 	if ask.Bind.NewGeneration != out.Generation {
 		return recordRefs{}, nil, fmt.Errorf("the binding names generation %d, the commit installs %d", ask.Bind.NewGeneration, out.Generation)
 	}
-	if ask.Bind.NewV.NodeID != 0 && !idx.alive(ask.Bind.NewV.NodeID) {
-		return recordRefs{}, nil, fmt.Errorf("node %v is not alive", ask.Bind.NewV.NodeID)
-	}
 	sameCopy := ask.Bind.CopyID == preparedAsk.OldC.CopyID
+	var nodeApply func()
 	switch {
 	case sameCopy && (preparedAsk.Kind == "move" || preparedAsk.Kind == "migrate"):
 		if copyState.Registration.RegistrationID != preparedAsk.OldR.RegistrationID {
@@ -177,12 +200,49 @@ func (idx *index) planRehomeCommit(r record, ask *RehomeCommitAsk, out *RehomeCo
 		if out.Generation != copyState.Generation+1 {
 			return recordRefs{}, nil, fmt.Errorf("the generation %d does not follow %d", out.Generation, copyState.Generation)
 		}
-	case !sameCopy && preparedAsk.Kind == "copy" && ask.Bind.CopyID == preparedAsk.DestCopyID:
-		if copyState.Registration.RegistrationID != ask.CandidateR.RegistrationID || copyState.Generation != 1 {
-			return recordRefs{}, nil, fmt.Errorf("copy %q is not registered to the candidate at generation 1", ask.Bind.CopyID)
+		if ask.Bind.NewV.NodeID != 0 && !idx.alive(ask.Bind.NewV.NodeID) {
+			return recordRefs{}, nil, fmt.Errorf("node %v is not alive", ask.Bind.NewV.NodeID)
 		}
-		if out.Generation != 1 {
-			return recordRefs{}, nil, fmt.Errorf("a copied copy starts at generation 1, not %d", out.Generation)
+	case !sameCopy && preparedAsk.Kind == "copy" && ask.Bind.CopyID == preparedAsk.DestCopyID:
+		if copyState.Registration.RegistrationID != ask.CandidateR.RegistrationID || copyState.Generation != 1 ||
+			copyState.Visibility == copyVisibilityOnline {
+			return recordRefs{}, nil, fmt.Errorf("copy %q is not registered unpublished to the candidate at generation 1", ask.Bind.CopyID)
+		}
+		if out.Generation != 1 || len(out.NewNodes) != 1 || len(out.NewLines) != 1 || len(out.NewCopyCodes) != 1 {
+			return recordRefs{}, nil, fmt.Errorf("a copied copy commits one node, one line and one copy code at generation 1")
+		}
+		if ask.Bind.NewV != (VersionRef{LineID: out.NewLines[0], NodeID: out.NewNodes[0]}) ||
+			ask.LineEffect.Kind != "newReservedLine" || ask.LineEffect.Line != out.NewLines[0] || ask.LineEffect.Name != preparedAsk.NewLineName {
+			return recordRefs{}, nil, fmt.Errorf("the binding and the line effect do not name the allocated line and node")
+		}
+		if ask.Bind.Thread != *preparedAsk.NewT {
+			return recordRefs{}, nil, fmt.Errorf("the commit binds the thread %q, the preparation reserved %q", ask.Bind.Thread.ThreadID, preparedAsk.NewT.ThreadID)
+		}
+		if _, recorded := idx.ext.threads[threadKey(ask.Bind.Thread)]; recorded {
+			return recordRefs{}, nil, fmt.Errorf("the thread %q already holds an expectation", ask.Bind.Thread.ThreadID)
+		}
+		// A line a pending preparation reserved is not allocated here,
+		// the same rule the storage core's publication holds.
+		if idx.ext.resPins[reservationLine+"/"+lineReservationID(out.NewLines[0])] != nil {
+			return recordRefs{}, nil, fmt.Errorf("the line %v is reserved by a pending preparation: %w", out.NewLines[0], ErrBusy)
+		}
+		// The line and the baseline node come into existence with this
+		// frame, from the image the preparation pinned.
+		author, err := descAuthor(ByAuto)
+		if err != nil {
+			return recordRefs{}, nil, err
+		}
+		name, err := json.Marshal(preparedAsk.NewLineName)
+		if err != nil {
+			return recordRefs{}, nil, err
+		}
+		origin := *preparedAsk.BaselineI.Origin
+		nodeApply, err = idx.planNode(r.Seq, nodeAsk{
+			Parent: &origin.NodeID, Line: name, Origin: &originAsk{From: origin.NodeID, Paths: origin.Paths},
+			Desc: describeText{By: author, Text: "copy at " + preparedAsk.CandidateR.CanonicalPath},
+		}, nodeOut{ID: out.NewNodes[0], Line: out.NewLines[0], Created: out.AtUTCns, Root: preparedAsk.BaselineI.Tree})
+		if err != nil {
+			return recordRefs{}, nil, err
 		}
 	default:
 		return recordRefs{}, nil, fmt.Errorf("the %s relocation of copy %q cannot commit copy %q",
@@ -198,6 +258,11 @@ func (idx *index) planRehomeCommit(r record, ask *RehomeCommitAsk, out *RehomeCo
 		Objects: rootHash(ask.MarkerCheck.ObservationTree),
 	}
 	return refs, func() {
+		if nodeApply != nil {
+			nodeApply()
+			idx.ext.nextCopyCode++
+			copyState.Code = out.NewCopyCodes[0]
+		}
 		copyState.Generation = out.Generation
 		copyState.Registration = ask.CandidateR
 		copyState.Line = ask.Bind.NewV.LineID
@@ -208,8 +273,10 @@ func (idx *index) planRehomeCommit(r record, ask *RehomeCommitAsk, out *RehomeCo
 		if ask.Bind.Thread.ThreadID != "" {
 			idx.ext.threads[threadKey(ask.Bind.Thread)] = ask.Bind.ExpectedAfter
 		}
-		delete(idx.ext.holders, prepared.Op)
-		idx.ext.releaseRefs(prepared.Op)
+		idx.releaseHolder(prepared.Op)
+		for _, purpose := range []string{writePurposeIntent, writePurposeReceipt} {
+			idx.releaseHolder(writeOpID(OperationID(prepared.Op), purpose, 1))
+		}
 		idx.addHolder(r.Op, "rehome_commit", r.Seq, refs, "the relocation holds the new registration")
 	}, nil
 }

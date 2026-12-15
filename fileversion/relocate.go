@@ -96,10 +96,11 @@ const (
 var relocateFault func(stage string) error
 
 const (
-	relocateStagePrepared = "prepared"
-	relocateStageMarker   = "marker"
-	relocateStageRegistry = "registry"
-	relocateStageCommit   = "commit"
+	relocateStagePrepared  = "prepared"
+	relocateStageMarker    = "marker"
+	relocateStageRegistry  = "registry"
+	relocateStageCommit    = "commit"
+	relocateStageRechecked = "rechecked"
 )
 
 // RelocateRequest is one explicit relocation of a copy.
@@ -270,6 +271,14 @@ func (w *Workspace) Relocate(ctx context.Context, req RelocateRequest) (Relocate
 		return RelocateResult{}, err
 	}
 	newCopyID := relocateCopyID(req)
+	if req.NewT != nil && req.NewT.ThreadID == req.Thread.ThreadID && req.NewT.StoreNamespace == req.Thread.StoreNamespace {
+		return RelocateResult{}, fmt.Errorf("fileversion: the new copy would take the thread %q of the original: a copy needs a fresh thread: %w",
+			req.NewT.ThreadID, ErrInvalid)
+	}
+	if req.NewT != nil && req.NewT.StoreNamespace != w.thread.StoreNamespace {
+		return RelocateResult{}, fmt.Errorf("fileversion: the new thread %q lives in the namespace %q, this workspace owns %q: %w",
+			req.NewT.ThreadID, req.NewT.StoreNamespace, w.thread.StoreNamespace, ErrInvalid)
+	}
 	locked := &relocateLocks{w: w}
 	defer locked.release()
 	seatCopy := req.Copy.CopyID
@@ -385,6 +394,9 @@ type relocateSite struct {
 
 // run performs the relocation in its fixed order.
 func (r *relocation) run(ctx context.Context) error {
+	if r.req.Kind == RelocateCopy {
+		r.newT = relocateThread(r.req)
+	}
 	if err := r.readLedger(ctx); err != nil {
 		return err
 	}
@@ -412,6 +424,11 @@ func (r *relocation) run(ctx context.Context) error {
 	if err := r.cut(relocateStagePrepared); err != nil {
 		return err
 	}
+	if r.req.Kind == RelocateCopy {
+		if err := r.registerPlaceholder(ctx); err != nil {
+			return err
+		}
+	}
 	if err := r.installMarker(ctx); err != nil {
 		return err
 	}
@@ -419,6 +436,9 @@ func (r *relocation) run(ctx context.Context) error {
 		return err
 	}
 	if err := r.recheck(ctx); err != nil {
+		return err
+	}
+	if err := r.cut(relocateStageRechecked); err != nil {
 		return err
 	}
 	if err := r.commit(ctx); err != nil {
@@ -447,24 +467,34 @@ func (r *relocation) cut(stage string) error {
 	return nil
 }
 
-// readLedger checks the copy, the thread and the earlier work of the
-// copy against the ledger and finds a preparation or a commit of this
-// operation. A committed operation fills the result; a prepared one
-// turns the call into a reconciliation at the candidate.
+// readLedger checks the copy, the registration the request names, the
+// thread, the other copies of the root and the earlier work of the copy
+// against the ledger, and finds a preparation or a commit of this
+// operation. A committed operation answers only while its registration is
+// still the copy's: a retired registration never replays. A request that
+// names another registration than the ledger holds is refused. A prepared
+// operation turns the call into a reconciliation, which runs the same
+// admission as a fresh one.
 func (r *relocation) readLedger(ctx context.Context) error {
 	w, req := r.w, r.req
 	return w.withProject(ctx, func(idx *index) error {
-		// The terminal frame of this operation answers the call before any
-		// mutable fact is read: the committed relocation is the result.
+		state, ok := idx.ext.copies[req.Copy.CopyID]
+		if !ok {
+			return fmt.Errorf("fileversion: the copy %q is not registered: %w", req.Copy.CopyID, ErrNotFound)
+		}
 		if err := r.findCommitted(idx); err != nil {
 			return err
 		}
 		if r.result.CommitRef.Seq != 0 {
+			if r.result.Registration.RegistrationID != state.Registration.RegistrationID {
+				return fmt.Errorf("fileversion: the copy %q moved on after the relocation %q: the retired registration %q does not replay: %w",
+					req.Copy.CopyID, req.Operation, r.result.Registration.RegistrationID, ErrRootChanged)
+			}
 			return nil
 		}
-		state, ok := idx.ext.copies[req.Copy.CopyID]
-		if !ok {
-			return fmt.Errorf("fileversion: the copy %q is not registered: %w", req.Copy.CopyID, ErrNotFound)
+		if req.Copy.RegistrationID != "" && req.Copy.RegistrationID != state.Registration.RegistrationID {
+			return fmt.Errorf("fileversion: the copy %q is registered to %q, the request names %q: %w",
+				req.Copy.CopyID, state.Registration.RegistrationID, req.Copy.RegistrationID, ErrRootChanged)
 		}
 		if state.Generation != req.Copy.Generation {
 			return fmt.Errorf("fileversion: the copy %q is at generation %d, the request names %d: %w",
@@ -494,21 +524,65 @@ func (r *relocation) readLedger(ctx context.Context) error {
 		if err := r.findPrior(idx); err != nil {
 			return err
 		}
-		if r.reconciling {
-			return nil
-		}
 		if req.Kind != RelocateCopy {
-			return checkRelocateIdle(idx, req.Copy.CopyID)
+			if err := checkAffectedCopies(idx, state.Registration.RegistrationID, req.Copy.CopyID); err != nil {
+				return err
+			}
+			return checkRelocateIdle(idx, req.Copy.CopyID, string(req.Operation))
 		}
-		if _, taken := idx.ext.copies[r.newCopyID]; taken {
-			return fmt.Errorf("fileversion: the copy %q is already registered: %w", r.newCopyID, ErrLineNameTaken)
+		if _, taken := idx.ext.threads[threadKey(*r.newT)]; taken {
+			return fmt.Errorf("fileversion: the thread %q already holds an expectation: a copy needs a fresh thread: %w",
+				r.newT.ThreadID, ErrBindingConfirmationRequired)
+		}
+		if !r.reconciling {
+			if _, taken := idx.ext.copies[r.newCopyID]; taken {
+				return fmt.Errorf("fileversion: the copy %q is already registered: %w", r.newCopyID, ErrLineNameTaken)
+			}
+			if err := checkNextLineFree(idx); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
 }
 
-// findCommitted finds the terminal frame of this operation. A terminal
-// frame answers the call with the relocation it committed.
+// checkNextLineFree reports whether the terminal frame can allocate its
+// line: a line a pending preparation reserved is never allocated here,
+// the rule the storage core's publication holds.
+func checkNextLineFree(idx *index) error {
+	if idx.ext.resPins[reservationLine+"/"+lineReservationID(idx.nextLine)] != nil {
+		return fmt.Errorf("fileversion: the next line %v is reserved by a pending preparation: the copy waits for it: %w", idx.nextLine, ErrBusy)
+	}
+	return nil
+}
+
+// checkAffectedCopies refuses the relocation of one copy of a root the
+// ledger shows other copies of: the registration of the whole root moves,
+// and the terminal frame moves one copy.
+func checkAffectedCopies(idx *index, registrationID, self string) error {
+	var others []string
+	for id, state := range idx.ext.copies {
+		if state.Registration.RegistrationID == registrationID && id != self {
+			others = append(others, id)
+		}
+	}
+	if len(others) == 0 {
+		return nil
+	}
+	slices.Sort(others)
+	return fmt.Errorf("fileversion: the root of the copy %q holds the copies %v: a relocation moves the registration of the whole root: %w",
+		self, others, ErrBusy)
+}
+
+// relocateThread returns the thread of the new copy of a copy relocation:
+// the one the request names, or a derived one in the namespace of the
+// acting thread.
+func relocateThread(req RelocateRequest) *ThreadRef {
+	if req.NewT != nil {
+		return req.NewT
+	}
+	return &ThreadRef{StoreNamespace: req.Thread.StoreNamespace, ThreadID: string(ChildOperationID(req.Operation, "thread", 1))[:16]}
+}
 func (r *relocation) findCommitted(idx *index) error {
 	for key, stored := range idx.receipts {
 		if stored.kind != "rehome_commit" {
@@ -586,10 +660,12 @@ func (r *relocation) findPrior(idx *index) error {
 // an export save whose intent stands without a start, a restore write
 // without a receipt, a pending restore, directory change or relocation,
 // and a resident program with unsaved changes or a live writer
-// credential. Each refusal names the record that has to be settled at
-// the verified original registration or disposed of explicitly, with
-// its evidence kept; nothing here settles or disposes it.
-func checkRelocateIdle(idx *index, copyID string) error {
+// credential. A write whose receipt is verified is completed marker
+// work, not pending recovery. The relocation's own preparation is not
+// pending work to itself. Each refusal names the record that has to be
+// settled at the verified original registration or disposed of
+// explicitly, with its evidence kept; nothing here settles or disposes it.
+func checkRelocateIdle(idx *index, copyID, self string) error {
 	for id, duty := range idx.ext.obligations {
 		if duty.Copy.CopyID != copyID {
 			continue
@@ -602,6 +678,9 @@ func checkRelocateIdle(idx *index, copyID string) error {
 		}
 	}
 	for op, holder := range idx.ext.holders {
+		if op == self {
+			continue
+		}
 		switch holder.Kind {
 		case "save_intent":
 			ask, ok := idx.saveIntentAsk(op)
@@ -613,7 +692,7 @@ func checkRelocateIdle(idx *index, copyID string) error {
 					op, copyID, ErrPendingWork)
 			}
 		case "write_intent":
-			if copyOfWriteIntent(idx, op) == copyID {
+			if copy, verified := copyOfWriteIntent(idx, op); copy == copyID && !verified {
 				return fmt.Errorf("fileversion: the write %q of the copy %q left no receipt: recover it at its registration first: %w",
 					op, copyID, ErrRecoveryRequired)
 			}
@@ -637,9 +716,6 @@ func checkRelocateIdle(idx *index, copyID string) error {
 	}
 	return nil
 }
-
-// copyOfPreparation returns the copy a pending preparation of a switch,
-// a directory change or a relocation belongs to.
 func copyOfPreparation(idx *index, op, kind string) string {
 	stored, ok := idx.receipts[receiptKey{op, kind}]
 	if !ok {
@@ -672,21 +748,20 @@ func copyOfPreparation(idx *index, op, kind string) string {
 	return ""
 }
 
-// copyOfWriteIntent returns the copy a write intent belongs to.
-func copyOfWriteIntent(idx *index, op string) string {
+// copyOfWriteIntent returns the copy a write intent belongs to and
+// whether its receipt verified the write.
+func copyOfWriteIntent(idx *index, op string) (string, bool) {
 	stored, ok := idx.receipts[receiptKey{op, "write_intent"}]
 	if !ok {
-		return ""
+		return "", false
 	}
 	var ask WriteIntentAsk
 	if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
-		return ""
+		return "", false
 	}
-	return ask.Copy.CopyID
+	state, ok := idx.ext.intents[intentKey(string(ask.OwnerOp), ask.Ordinal)]
+	return ask.Copy.CopyID, ok && state.Verified
 }
-
-// inspectSite checks both named roots against the persistent physical
-// identities, the marker contents, the overlaps and the aliases.
 func (r *relocation) inspectSite() error {
 	w, req, oldR := r.w, r.req, r.oldR
 	canonical, identity, fsID, err := resolveRootPath(req.Destination)
@@ -769,9 +844,21 @@ func (r *relocation) inspectSite() error {
 				canonical, existing.Registration.CanonicalPath, ErrRootOverlap)
 		}
 	}
-	if req.Kind != RelocateCopy && len(w.copies) > 1 {
-		return fmt.Errorf("fileversion: the root %s holds the copies %v: a %s moves the registration of the whole root: %w",
-			oldR.CanonicalPath, w.copies, req.Kind, ErrBusy)
+	if req.Kind != RelocateCopy {
+		copies, err := w.registry.copyIDs(oldR.RegistrationID)
+		if err != nil {
+			return err
+		}
+		var others []string
+		for _, id := range copies {
+			if id != req.Copy.CopyID {
+				others = append(others, id)
+			}
+		}
+		if len(others) > 0 {
+			return fmt.Errorf("fileversion: the root %s holds the copies %v: a %s moves the registration of the whole root: %w",
+				oldR.CanonicalPath, others, req.Kind, ErrBusy)
+		}
 	}
 	r.site = relocateSite{canonical: canonical, identity: identity, fsID: fsID, markerID: id, markerBytes: data, markerMode: mode}
 	return nil
@@ -876,7 +963,7 @@ func (r *relocation) prepareCandidate(ctx context.Context) error {
 }
 
 // reconcileCandidate takes the candidate of a reconciliation from its
-// preparation.
+// preparation. The version of a copy is allocated by the terminal frame.
 func (r *relocation) reconcileCandidate(ctx context.Context) error {
 	prior, req, site := r.preparedAsk, r.req, r.site
 	r.candidateR, r.destCopyID, r.newT, r.lineName = prior.CandidateR, prior.DestCopyID, prior.NewT, prior.NewLineName
@@ -891,15 +978,7 @@ func (r *relocation) reconcileCandidate(ctx context.Context) error {
 	}
 	switch req.Kind {
 	case RelocateCopy:
-		state, err := r.newCopyState(ctx)
-		if err != nil {
-			return err
-		}
-		r.newV, r.newGeneration = VersionRef{LineID: state.Line, NodeID: state.Node}, 1
-		if state.Registration.RegistrationID != prior.CandidateR.RegistrationID {
-			return fmt.Errorf("fileversion: the copy %q is registered to another root than the candidate of the relocation %q: %w",
-				r.newCopyID, req.Operation, ErrRootChanged)
-		}
+		r.newV, r.newGeneration = VersionRef{}, 1
 	default:
 		r.newV, r.newGeneration = r.oldV, r.oldC.Generation+1
 	}
@@ -918,18 +997,15 @@ func (r *relocation) markerEndpoints() error {
 	if err != nil {
 		return fmt.Errorf("fileversion: stage the old marker of the relocation %q: %w", r.req.Operation, err)
 	}
-	r.staged = map[Hash]stagedObject{hash: {tmp: tmp, stored: stored, raw: raw}}
+	if r.staged == nil {
+		r.staged = map[Hash]stagedObject{}
+	}
+	r.staged[hash] = stagedObject{tmp: tmp, stored: stored, raw: raw}
 	oldHash := hash.String()
 	r.oldMarkerF = FileState{Type: fileTypeRegular, Blob: &oldHash, Size: uint64(len(r.site.markerBytes)), Mode: r.site.markerMode}
 	r.newMarkerF = candidateState(writeActionReplace, WriteRequest{Data: data, Mode: r.site.markerMode})
 	return nil
 }
-
-// verifyMigrateContents verifies the candidate of a migration against
-// the accepted saved manifest: a complete scan of the destination
-// against the current node of the copy must find no difference. The
-// scan reads the destination and nothing else; a failed verification
-// changes nothing and copies nothing.
 func (r *relocation) verifyMigrateContents(ctx context.Context) error {
 	dest, seat := r.destination()
 	scan, err := dest.FullScan(ctx, seat, ScanRequest{
@@ -946,33 +1022,64 @@ func (r *relocation) verifyMigrateContents(ctx context.Context) error {
 	return nil
 }
 
-// prepareCopy scans the actual content of the destination, commits the
-// baseline on a line of its own based on the selected node with the
-// differences the scan found, and registers the new copy unpublished at
-// generation one.
+// prepareCopy scans the actual content of the destination and stages the
+// candidate baseline: a new node on a line of its own, based on the
+// selected node, with the differences the scan found. The preparation
+// frame publishes the content objects and pins the tree; the line, the
+// node and the current registration exist only after the terminal frame.
 func (r *relocation) prepareCopy(ctx context.Context) error {
-	w, req := r.w, r.req
+	req := r.req
 	r.lineName = req.NewLineName
 	if r.lineName == "" {
 		r.lineName = r.newCopyID
 	}
-	r.newT = req.NewT
-	if r.newT == nil {
-		r.newT = &ThreadRef{StoreNamespace: req.Thread.StoreNamespace, ThreadID: string(ChildOperationID(req.Operation, "thread", 1))[:16]}
-	}
-	dest, seat := r.destination()
-	scan, err := dest.FullScan(ctx, seat, ScanRequest{
-		Occasion: ScanFirstBaseline, Rules: req.Rules, Never: req.Never, Base: req.SourceV,
-	})
+	scan, err := r.scanDestination(ctx, req.SourceV)
 	if err != nil {
 		return fmt.Errorf("fileversion: scan the destination of the copy %q: %w", req.Operation, err)
 	}
 	r.observation = Observation{Window: scan.Window}
+	root, staged, err := r.stageBaseline(ctx, scan)
+	if err != nil {
+		return err
+	}
+	if r.staged == nil {
+		r.staged = map[Hash]stagedObject{}
+	}
+	for hash, object := range staged {
+		r.staged[hash] = object
+	}
+	r.baselineI = NodeImage{Kind: "new", Tree: root.String(), Origin: &ImageOrigin{NodeID: req.SourceV.NodeID, Paths: changedPaths(scan)}}
+	r.newV, r.newGeneration = VersionRef{}, 1
+	return nil
+}
+
+// scanDestination scans the destination for its baseline against the
+// selected node.
+func (r *relocation) scanDestination(ctx context.Context, base VersionRef) (ScanResult, error) {
+	dest, seat := r.destination()
+	return dest.FullScan(ctx, seat, ScanRequest{
+		Occasion: ScanFirstBaseline, Rules: r.req.Rules, Never: r.req.Never, Base: base,
+	})
+}
+
+// changedPaths lists the paths the scan found different from the base.
+func changedPaths(scan ScanResult) []string {
+	paths := slices.Clone(scan.Added)
+	paths = append(paths, scan.Modified...)
+	paths = append(paths, scan.Removed...)
+	slices.Sort(paths)
+	return paths
+}
+
+// stageBaseline stages the candidate baseline of a copy from a scan of
+// the destination: the tree of the selected node with the differences
+// applied. It reads the destination and nothing else.
+func (r *relocation) stageBaseline(ctx context.Context, scan ScanResult) (Hash, map[Hash]stagedObject, error) {
 	changes := make([]Change, 0, len(scan.Added)+len(scan.Modified)+len(scan.Removed))
 	for _, path := range slices.Concat(scan.Added, scan.Modified) {
 		file, ok := scan.Files[path]
 		if !ok {
-			return fmt.Errorf("fileversion: the scan found no file for %q: %w", path, ErrInvalid)
+			return Hash{}, nil, fmt.Errorf("fileversion: the scan found no file for %q: %w", path, ErrInvalid)
 		}
 		changes = append(changes, Change{
 			Path: path, Src: Source{Path: filepath.Join(r.site.canonical, path)}, Hash: file.Hash, Mode: file.Mode,
@@ -981,61 +1088,55 @@ func (r *relocation) prepareCopy(ctx context.Context) error {
 	for _, path := range scan.Removed {
 		changes = append(changes, Change{Path: path, Delete: true})
 	}
-	result, err := w.store.CommitNode(ctx, string(req.Operation)+":baseline", NodeRequest{
-		NewLine: r.lineName, Parent: req.SourceV.NodeID, Changes: changes,
-		Desc: Description{By: ByAuto, Text: "copy at " + r.site.canonical},
-	})
+	parentRoot, err := r.w.nodeRoot(ctx, r.req.SourceV.NodeID)
 	if err != nil {
-		return fmt.Errorf("fileversion: commit the baseline of the copy %q: %w", req.Operation, err)
+		return Hash{}, nil, err
 	}
-	r.newV, r.newGeneration = VersionRef{LineID: result.Line, NodeID: result.ID}, 1
-	tree, err := w.nodeRoot(ctx, result.ID)
+	staged, root, err := r.w.store.nodeStage(NodeRequest{
+		NewLine: r.lineName, Parent: r.req.SourceV.NodeID, Changes: changes,
+		Desc: Description{By: ByAuto, Text: "copy at " + r.site.canonical},
+	}, nodeState{parentRoot: parentRoot})
+	if err != nil {
+		return Hash{}, nil, fmt.Errorf("fileversion: stage the baseline of the copy %q: %w", r.req.Operation, err)
+	}
+	return root, staged, nil
+}
+
+// registerPlaceholder reserves the number of the new copy of a copy
+// relocation in the ledger, unpublished, so the common writer has a copy
+// to install the marker through. The copy shows the selected node of the
+// source until the terminal frame moves it to its own line; nothing of
+// it is current, and no line exists before that frame.
+func (r *relocation) registerPlaceholder(ctx context.Context) error {
+	w, req := r.w, r.req
+	source := req.SourceV
+	tree, err := w.nodeRoot(ctx, source.NodeID)
 	if err != nil {
 		return err
 	}
-	r.baselineI = NodeImage{Kind: "existing", NodeID: result.ID, Tree: tree.String()}
 	return w.withProject(ctx, func(idx *index) error {
+		if state, taken := idx.ext.copies[r.newCopyID]; taken {
+			if state.Registration.RegistrationID != r.candidateR.RegistrationID || state.Visibility != copyVisibilityUnpublished {
+				return fmt.Errorf("fileversion: the copy %q is registered to another root or already current: %w", r.newCopyID, ErrRootChanged)
+			}
+			return nil
+		}
 		code := idx.ext.nextCopyCode + 1
 		ask := &CopyRegisterAsk{
 			Project: w.project, CopyID: r.newCopyID, Registration: &r.candidateR,
 			ScopeHash: r.scope.Hash, Visibility: copyVisibilityUnpublished,
-			InitialV: r.newV, BaselineImage: r.baselineI, DirectoryIntentID: req.Operation,
+			InitialV: source, BaselineImage: NodeImage{Kind: "existing", NodeID: source.NodeID, Tree: tree.String()},
+			DirectoryIntentID: req.Operation,
 		}
 		out := &CopyRegisterOut{
 			AtUTCns: timeNow().UnixNano(), Generation: 1,
-			NewCopyCodes: []uint64{code}, CopyCode: code, Node: r.newV.NodeID, Line: r.newV.LineID,
+			NewCopyCodes: []uint64{code}, CopyCode: code, Node: source.NodeID, Line: source.LineID,
 		}
 		_, err := w.appendSwitchRecord(OperationID(string(req.Operation)+":copy"), ask, out, nil)
 		return err
 	})
 }
 
-// newCopyState reads the ledger state of the new copy of a copy
-// relocation.
-func (r *relocation) newCopyState(ctx context.Context) (*copyState, error) {
-	var state *copyState
-	err := r.w.withProject(ctx, func(idx *index) error {
-		found, ok := idx.ext.copies[r.newCopyID]
-		if !ok {
-			return fmt.Errorf("fileversion: the copy %q of the relocation %q is not registered: %w", r.newCopyID, r.req.Operation, ErrNotFound)
-		}
-		state = found
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return state, nil
-}
-
-// destination returns the handle over the destination root and the seat
-// of the copy the relocation writes through.
-//
-// The handle carries the registration the ledger names for that copy
-// right now: the old one until the terminal frame, the candidate of a
-// copy that was registered unpublished. Its root descriptor is the
-// destination's, so the write service compares, installs and verifies
-// through the object the site described.
 func (r *relocation) destination() (*Workspace, *Seat) {
 	w := r.w
 	registration := r.oldR
@@ -1175,6 +1276,43 @@ func (r *relocation) recordMarkerRef(ctx context.Context) error {
 	})
 }
 
+// checkRelocationMarkerWrite confines a write the common writer admits
+// under a relocation preparation to that preparation's exact marker
+// change: the administrative name, the replace action, the first
+// ordinal, the destination copy, the registration the ledger names for it
+// and the marker ends the preparation pinned. The tagged authorization is
+// checked here, where the write is resolved, so the relocation's parent
+// never authorizes an ordinary write.
+func checkRelocationMarkerWrite(idx *index, req WriteRequest, plan writePlan) error {
+	stored, ok := idx.receipts[receiptKey{string(req.Operation), "rehome_prepared"}]
+	if !ok {
+		return fmt.Errorf("fileversion: the operation %q holds no relocation preparation: %w", req.Operation, ErrApprovalRequired)
+	}
+	var prepared RehomePreparedAsk
+	if err := decodeCanonicalShape(stored.ask, &prepared); err != nil {
+		return err
+	}
+	if prepared.Kind == RelocateMove {
+		return fmt.Errorf("fileversion: a move keeps its marker and writes none at %q: %w", req.Row.Path, ErrApprovalStale)
+	}
+	registration := prepared.OldR.RegistrationID
+	if prepared.Kind == RelocateCopy {
+		registration = prepared.CandidateR.RegistrationID
+	}
+	switch {
+	case plan.path != rootMarkerName || plan.action != writeActionReplace || req.Ordinal != 1:
+		return fmt.Errorf("fileversion: the relocation %q authorizes only its marker change at %q, not %s %q at ordinal %d: %w",
+			req.Operation, rootMarkerName, plan.action, plan.path, req.Ordinal, ErrApprovalStale)
+	case req.Read.Copy.CopyID != prepared.DestCopyID || req.Grant.RegistrationID != registration:
+		return fmt.Errorf("fileversion: the relocation %q authorizes the copy %q at registration %q, not copy %q at %q: %w",
+			req.Operation, prepared.DestCopyID, registration, req.Read.Copy.CopyID, req.Grant.RegistrationID, ErrApprovalStale)
+	case prepared.OldMarkerF.Blob == nil || prepared.NewMarkerF.Blob == nil ||
+		!sameFileState(plan.old, prepared.OldMarkerF) || plan.candidate.Blob == nil || *plan.candidate.Blob != *prepared.NewMarkerF.Blob:
+		return fmt.Errorf("fileversion: the write of %q is not the marker change the relocation %q prepared: %w", plan.path, req.Operation, ErrApprovalStale)
+	}
+	return nil
+}
+
 // checkRelocationAuthorization checks the labeled authorization of a
 // marker write: it must be the relocation marker of the preparation it
 // names, carry the parent reference of that preparation, and carry no
@@ -1194,10 +1332,11 @@ func checkRelocationAuthorization(auth WriteAuthorization, prepared RecordRef) e
 }
 
 // recheck checks the identities and the contents again after the marker
-// write: the destination is still the candidate object, its marker is
-// the one the candidate names, the old name is still absent, the
-// original of a copy is still the registered root, and the ledger still
-// holds the copy where the preparation saw it.
+// write, on a fresh relocation and on a reconciliation alike: the
+// destination is still the candidate object, its marker is the one the
+// candidate names, the old name is still absent, the original of a copy
+// is still the registered root, the contents are still the accepted ones,
+// and the ledger still holds the copy where the preparation saw it.
 func (r *relocation) recheck(ctx context.Context) error {
 	canonical, identity, fsID, err := resolveRootPath(r.site.canonical)
 	if err != nil || canonical != r.site.canonical || identity != r.site.identity || fsID != r.site.fsID {
@@ -1221,31 +1360,54 @@ func (r *relocation) recheck(ctx context.Context) error {
 	} else if _, err := os.Lstat(r.oldR.CanonicalPath); !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("fileversion: the old name %s came back under the relocation %q: %w", r.oldR.CanonicalPath, r.req.Operation, ErrRootChanged)
 	}
+	switch r.req.Kind {
+	case RelocateMigrate:
+		if err := r.verifyMigrateContents(ctx); err != nil {
+			return err
+		}
+	case RelocateCopy:
+		if err := r.verifyBaseline(ctx); err != nil {
+			return err
+		}
+	}
 	return r.w.withProject(ctx, func(idx *index) error {
 		state, ok := idx.ext.copies[r.destCopyID]
 		if !ok {
 			return fmt.Errorf("fileversion: the copy %q is not registered: %w", r.destCopyID, ErrNotFound)
 		}
-		if state.Registration.RegistrationID != r.oldR.RegistrationID && state.Registration.RegistrationID != r.candidateR.RegistrationID {
-			return fmt.Errorf("fileversion: the copy %q moved under the relocation %q: %w", r.destCopyID, r.req.Operation, ErrRootChanged)
+		if r.req.Kind == RelocateCopy {
+			if state.Registration.RegistrationID != r.candidateR.RegistrationID || state.Visibility != copyVisibilityUnpublished ||
+				idx.names[r.lineName] != 0 {
+				return fmt.Errorf("fileversion: the copy %q or the line name %q moved under the relocation %q: %w",
+					r.destCopyID, r.lineName, r.req.Operation, ErrRootChanged)
+			}
+			return nil
 		}
-		if r.req.Kind != RelocateCopy && state.Registration.RegistrationID != r.oldR.RegistrationID {
+		if state.Registration.RegistrationID != r.oldR.RegistrationID || state.Generation != r.oldC.Generation {
 			return fmt.Errorf("fileversion: the copy %q moved under the relocation %q: %w", r.destCopyID, r.req.Operation, ErrRootChanged)
 		}
 		return nil
 	})
 }
 
-// publishRegistration teaches the registry the candidate registration
-// and forgets the retired one. It runs after the terminal frame, under
-// the registry lock the caller holds, so no other process registers or
-// looks up a root in between: before the frame the registry does not
-// know the candidate, and the new location is unavailable to ordinary
-// writes. A cut between the frame and this write leaves the candidate
-// refused by the registry until a retry of the same operation, which
-// finds the frame and publishes the registry again. An entry another
-// host registered at the candidate object after a cut is the
-// candidate's alias and is replaced.
+// verifyBaseline stages the destination again and compares the tree with
+// the candidate baseline the preparation pinned. The staged objects are
+// discarded: the published ones are the preparation's.
+func (r *relocation) verifyBaseline(ctx context.Context) error {
+	scan, err := r.scanDestination(ctx, r.req.SourceV)
+	if err != nil {
+		return fmt.Errorf("fileversion: rescan the destination of the copy %q: %w", r.req.Operation, err)
+	}
+	root, staged, err := r.stageBaseline(ctx, scan)
+	r.w.store.discardStaged(staged)
+	if err != nil {
+		return err
+	}
+	if root.String() != r.baselineI.Tree {
+		return fmt.Errorf("fileversion: the destination %s changed under the relocation %q: %w", r.site.canonical, r.req.Operation, ErrWriteConflict)
+	}
+	return nil
+}
 func (r *relocation) publishRegistration() error {
 	w := r.w
 	w.registry.mu.Lock()
@@ -1282,21 +1444,57 @@ func (r *relocation) publishRegistration() error {
 	return w.registry.write(file)
 }
 
-// commit appends and syncs the terminal frame. Only this frame opens
-// the new registration.
+// commit appends and syncs the terminal frame under the project lock,
+// after the writer exclusion holds there once more. Only this frame
+// opens the new registration: a move and a migration retire the old one,
+// a copy allocates its line, its node and its number here.
 func (r *relocation) commit(ctx context.Context) error {
+	w, req := r.w, r.req
+	commitOp := OperationID(string(req.Operation) + ":commit")
+	return w.withProject(ctx, func(idx *index) error {
+		if req.Kind != RelocateCopy {
+			if err := checkRelocateIdle(idx, req.Copy.CopyID, string(req.Operation)); err != nil {
+				return err
+			}
+		} else if err := checkNextLineFree(idx); err != nil {
+			return err
+		}
+		ask, out := r.commitAsk(idx)
+		if _, err := w.appendSwitchRecord(commitOp, ask, out, nil); err != nil {
+			return err
+		}
+		r.result = RelocateResult{
+			Operation: req.Operation, Kind: req.Kind,
+			Copy:         CopyState{CopyID: r.destCopyID, RegistrationID: r.candidateR.RegistrationID, Generation: r.newGeneration},
+			Registration: r.candidateR, Version: r.newV, Thread: ask.Bind.Thread, Expectation: ask.Bind.ExpectedAfter,
+			PrepareRef: r.preparedRef, CommitRef: foldedRef(idx, string(commitOp), "rehome_commit"),
+			Marker: r.markerReceipt, Authorization: r.auth,
+		}
+		return nil
+	})
+}
+
+// commitAsk builds the terminal frame against the projection the caller
+// holds. A copy allocates the next node, the next line and the next copy
+// code; the other kinds change the generation of the copy only.
+func (r *relocation) commitAsk(idx *index) (*RehomeCommitAsk, *RehomeCommitOut) {
 	w, req := r.w, r.req
 	thread := req.Thread
 	var before *Expectation
-	after := Expectation{CopyID: r.destCopyID, ExpectedLine: r.newV.LineID, ExpectedGeneration: r.newGeneration, AnchorNode: r.newV.NodeID}
 	reason := BindCauseMigration
-	effect := LineEffect{Kind: "unchanged", Line: r.newV.LineID, Head: r.newV.NodeID, NewHead: r.newV.NodeID}
+	effect := LineEffect{Kind: "unchanged"}
+	out := &RehomeCommitOut{AtUTCns: timeNow().UnixNano(), Generation: r.newGeneration}
 	if req.Kind == RelocateCopy {
+		node, line, code := idx.nextNode, idx.nextLine, idx.ext.nextCopyCode+1
+		r.newV = VersionRef{LineID: line, NodeID: node}
 		thread, before, reason = *r.newT, nil, BindCauseRegister
-		effect = LineEffect{Kind: "newReservedLine", Line: r.newV.LineID, Name: r.lineName, Head: r.newV.NodeID, NewHead: r.newV.NodeID}
+		effect = LineEffect{Kind: "newReservedLine", Line: line, Name: r.lineName}
+		out.NewLines, out.NewNodes, out.NewCopyCodes = []LineID{line}, []NodeID{node}, []uint64{code}
 	} else {
 		before = &r.oldE
+		effect.Line, effect.Head, effect.NewHead = r.newV.LineID, r.newV.NodeID, r.newV.NodeID
 	}
+	after := Expectation{CopyID: r.destCopyID, ExpectedLine: r.newV.LineID, ExpectedGeneration: r.newGeneration, AnchorNode: r.newV.NodeID}
 	contentRef := r.preparedRef
 	if r.markerRef.Seq != 0 {
 		contentRef = r.markerRef
@@ -1315,19 +1513,5 @@ func (r *relocation) commit(ctx context.Context) error {
 		},
 		LineEffect: effect,
 	}
-	commitOp := OperationID(string(req.Operation) + ":commit")
-	return w.withProject(ctx, func(idx *index) error {
-		out := &RehomeCommitOut{AtUTCns: timeNow().UnixNano(), Generation: r.newGeneration}
-		if _, err := w.appendSwitchRecord(commitOp, ask, out, nil); err != nil {
-			return err
-		}
-		r.result = RelocateResult{
-			Operation: req.Operation, Kind: req.Kind,
-			Copy:         CopyState{CopyID: r.destCopyID, RegistrationID: r.candidateR.RegistrationID, Generation: r.newGeneration},
-			Registration: r.candidateR, Version: r.newV, Thread: thread, Expectation: after,
-			PrepareRef: r.preparedRef, CommitRef: foldedRef(idx, string(commitOp), "rehome_commit"),
-			Marker: r.markerReceipt, Authorization: r.auth,
-		}
-		return nil
-	})
+	return ask, out
 }
