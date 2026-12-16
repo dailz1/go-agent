@@ -999,8 +999,14 @@ func TestBranchInventoryParksOnAnUnknownEntry(t *testing.T) {
 	// The same bytes under another inode are not the file the write installed.
 	requireOK(t, os.Remove(filepath.Join(dir, "a.txt")))
 	requireOK(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("one"), 0o644))
-	err = inventoryBranch(prepared, place, writes)
-	requireError(t, err, ErrWriteConflict)
+	replaced, err := os.Stat(filepath.Join(dir, "a.txt"))
+	requireOK(t, err)
+	if again, ok := identityOf(replaced); ok && again == identity {
+		t.Logf("this file system gave the recreated file the inode of the removed one (%s); the identity cannot tell them apart here", identity)
+	} else {
+		err = inventoryBranch(prepared, place, writes)
+		requireError(t, err, ErrWriteConflict)
+	}
 	// A missing planned file parks the branch and is never invented.
 	requireOK(t, os.Remove(filepath.Join(dir, "a.txt")))
 	err = inventoryBranch(prepared, place, writes)
