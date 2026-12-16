@@ -62,6 +62,26 @@ func hasReason(reasons []Reason, code string) bool {
 	return false
 }
 
+// skipForMachineReasons skips the test when the probe answered Neither
+// only because of the machine it runs on: its own confinement policy, a
+// kernel without unprivileged user namespaces, or a platform the stage
+// does not confine. Outside a certified run such a machine proves
+// nothing about the probe; a certified run turns the skip into a failure.
+func skipForMachineReasons(t *testing.T, reasons []Reason) {
+	t.Helper()
+	for _, reason := range reasons {
+		switch reason.Code {
+		case ReasonCoreDumpUnverified, ReasonCoreDumpWriteChannel,
+			ReasonUntrustedExecutable, ReasonRootUnverified,
+			ReasonIsolationUnproven, ReasonUnsupportedPlatform:
+			if os.Getenv("FILEVERSION_CERTIFY") == "1" {
+				t.Fatalf("the certified deployment cannot confine: %s: %s", reason.Code, reason.Detail)
+			}
+			t.Skipf("this machine cannot confine (%s): %s", reason.Code, reason.Detail)
+		}
+	}
+}
+
 func TestProbeIdentityByReachability(t *testing.T) {
 	visible := groupWritableDir(t)
 	stager, scope := testStaging(t, visible)
@@ -78,13 +98,7 @@ func TestProbeOffersReadOnlyWhenNothingBlocks(t *testing.T) {
 	stager, scope := testMeasuredStaging(t)
 	capability := stager.Probe(context.Background(), Requirements{Tool: "test", Target: scope.Root})
 	if capability.Mode == ModeNeither {
-		for _, reason := range capability.Reasons {
-			switch reason.Code {
-			case ReasonCoreDumpUnverified, ReasonCoreDumpWriteChannel,
-				ReasonUntrustedExecutable, ReasonRootUnverified:
-				t.Skipf("this machine's own policy blocks the confinement: %s", reason.Detail)
-			}
-		}
+		skipForMachineReasons(t, capability.Reasons)
 		t.Fatalf("the probe answered Neither without a machine reason: %v", capability.Reasons)
 	}
 	if capability.Mode != ModeReadOnly {

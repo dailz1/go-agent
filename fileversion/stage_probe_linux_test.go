@@ -26,13 +26,7 @@ func TestProbeReadOnlyFallsBackPrecisely(t *testing.T) {
 	stager, scope := testMeasuredStaging(t)
 	capability := stager.Probe(context.Background(), Requirements{Tool: "test", Target: scope.Root})
 	if capability.Mode == ModeNeither {
-		for _, reason := range capability.Reasons {
-			switch reason.Code {
-			case ReasonCoreDumpUnverified, ReasonCoreDumpWriteChannel,
-				ReasonUntrustedExecutable, ReasonRootUnverified:
-				t.Skipf("this machine's own policy blocks the confinement: %s", reason.Detail)
-			}
-		}
+		skipForMachineReasons(t, capability.Reasons)
 		t.Fatalf("the probe answered Neither: %v", capability.Reasons)
 	}
 	if capability.Mode != ModeReadOnly {
