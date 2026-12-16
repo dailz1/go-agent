@@ -23,7 +23,7 @@ jobs:
       - name: test
         run: go test -count=1 ./...
       - name: race
-        run: go test -race -shuffle=on -count=1 ./agent ./store
+        run: go test -race -shuffle=on -count=1 ./agent ./store ./fileversion ./fileversion/host
       - name: gofmt
         run: test -z "$(gofmt -l .)"
 

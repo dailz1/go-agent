@@ -56,25 +56,37 @@ func (s *JSONLStore) Append(ctx context.Context, thread string, expected int64, 
 		buf.Write(line)
 		buf.WriteByte('\n')
 	}
-	if th.file == nil {
-		f, err := os.OpenFile(th.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err != nil {
-			return 0, fmt.Errorf("store: open log: %w", err)
-		}
-		if err := syncDir(s.dir); err != nil {
-			f.Close()
-			return 0, err
-		}
-		th.file = f
+	if err := th.ensureFile(s.dir, s.syncDirFn, true); err != nil {
+		return 0, err
 	}
 	if n, err := th.file.Write(buf.Bytes()); err != nil || n != buf.Len() {
 		return 0, s.reconcile(th, fmt.Errorf("store: write log: %w", err))
 	}
-	if err := th.file.Sync(); err != nil {
+	if err := s.syncFile(th.file); err != nil {
 		return 0, s.reconcile(th, fmt.Errorf("store: sync log: %w", err))
 	}
 	th.records = append(th.records, stamped...)
 	return head, nil
+}
+
+func (th *jsonlThread) ensureFile(dir string, syncDir func(string) error, create bool) error {
+	if th.file != nil {
+		return nil
+	}
+	flags := os.O_WRONLY | os.O_APPEND
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(th.path, flags, 0o644)
+	if err != nil {
+		return fmt.Errorf("store: open log: %w", err)
+	}
+	if err := syncDir(dir); err != nil {
+		f.Close()
+		return err
+	}
+	th.file = f
+	return nil
 }
 
 // reconcile re-derives the in-memory view from durable bytes after an
@@ -161,7 +173,7 @@ func (s *JSONLStore) Delete(ctx context.Context, thread string) error {
 		if err := os.Remove(th.path); err != nil {
 			return fmt.Errorf("store: remove log: %w", err)
 		}
-		if err := syncDir(s.dir); err != nil {
+		if err := s.syncDirFn(s.dir); err != nil {
 			return err
 		}
 	case !os.IsNotExist(statErr):

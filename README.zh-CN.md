@@ -50,6 +50,12 @@ module path 是 `github.com/dailz1/go-agent`，本仓库要求 Go 1.26.1。将�
 
 升级说明：调用者须检查成功 Resume 的 `RunResult.Cancelled`；`RunInterruptedError` 新增 `Settlement`。自定义 Store 必须支持 Schema 2。新取消记录和 checkpoint 使用 Schema 2（checkpoint 另带 `codec_version:2`）；旧日志无需迁移仍可读取，但旧二进制不能读取新格式。七种事件与非持久 history 入口不变。
 
+## 工具执行 hook 与落盘确认
+
+`agent.WithToolExecutionHook` 安装一个同步回调，内核在两个固定时机调用它：Pre 在获准的工具执行前，Post 在工具执行返回后。装了它即强制串行派发，`WithToolConcurrency` 配置更高也按串行；不新增事件、不写会话日志，七种事件不变。Pre 拒绝的文字以 soft error result 交给模型；Post 不能改写已返回的结果。回调只看到本 Agent 直接派发的工具：codemode 脚本内调用、`agenttool` 包装的 child agent、以及工具返回后仍在运行的后台副作用都不在覆盖范围内。
+
+`(*store.JSONLStore).SyncThreadRecord` 确认一条已追加的记录确实落盘。它不追加任何记录：在 `want.Seq` 位置比对记录（ID、Kind、Schema、Payload），线程或记录缺失按错误返回且不创建，内容不符返回 `ErrRecordMismatch`，然后同步线程文件及其父目录。`Store` 接口不变，该方法只存在于 `*JSONLStore`；没有该方法的后端不得解冻已结算改向的线程，也不得出箱清除排队的切换通知。
+
 ## 可选的工具与审批观察
 
 quickstart 包含一个简单的 echo tool。请明确要求使用它，但将模型的工具选择视为 best-effort 的手工观察。要获得确定性的 allow/reject 行为，请运行：
@@ -82,6 +88,8 @@ v1/v2/v3。APIError 新增字段要求外部无字段名的结构体字面量同
 [M1 契约](harness/DESIGN.md) 覆盖 Linux-first 流式聊天、代码/shell 工具、审批、持久会话、取消改向和 edit/write 快照。MCP、agenttool、模型切换和全工作区快照延后。UI 依赖不进入 stdlib-only 内核编译闭包。`examples/agentcli` 保留演示身份；应用入口为 `harness/cmd/go-agent`。
 
 [skills 卫星](skills/README.md) 是 stdlib-only 的技能目录加载器：把技能目录（每个子目录一个 `SKILL.md`）变成单个分发工具——模型在工具描述里看到目录，按需通过 `skills.Load` + `Set.Tool()` 加载技能正文；刷新 = 重新 `Load` + `Registry.Replace`。
+
+[fileversion 卫星](fileversion/README.md) 是分成两个包的文件版本层。[`fileversion`](fileversion/README.md) 是存储核心及其上层：content-addressed object store, checksummed node log, lines, descriptions, quota and reachability reclamation, bounded diff，再加上工作区事务、版本切换、通知出箱、程序适配器契约、恢复、受限暂存区及其能力探测——只依赖标准库。[`fileversion/host`](fileversion/host/README.md) 是面向 agent 的一半：持有会话库、受管运行、冻结的工具登记、审批与五个面向模型的工具。参考接线见 [examples/fileversion](examples/fileversion/README.md)。
 
 ## 示例
 
