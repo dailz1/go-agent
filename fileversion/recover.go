@@ -1459,6 +1459,13 @@ func (w *Workspace) recoverStagedImport(ctx context.Context, step RecoveryStep, 
 	if acquired {
 		defer func() { _ = seat.Release(context.WithoutCancel(ctx)) }()
 	}
+	// The three facts may hold while the staged plan itself cannot be read
+	// back: the extraction failed or its seal differs from the sealed plan
+	// of the stage. Nothing is imported then; the candidate stays for an
+	// explicit decision.
+	if extracted == nil {
+		return false, fmt.Errorf("fileversion: the staged plan of %q could not be read back from the stage: %w", step.Op, ErrRecoveryDecisionRequired)
+	}
 	// Only the rows the import may check against the live tree and the
 	// scope are written: the validation of the owning service names the
 	// accepted subset, exactly as the original import did, and a row it

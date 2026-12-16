@@ -613,7 +613,7 @@ func (l *redirectLane) reclaim(ctx context.Context, duty *fileversion.Obligation
 		return fmt.Errorf("fileversion/host: the seat of the copy %q for the duty %q: %w", s.copyID, duty.Obligation, err)
 	}
 	run := &Run{
-		session: s, request: RunRequest{ThreadID: s.thread, HostRequestID: "recover:" + string(duty.Obligation)},
+		session: s, slot: s.registry.slot, request: RunRequest{ThreadID: s.thread, HostRequestID: "recover:" + string(duty.Obligation)},
 		barrier: newStartBarrier(), establishedCh: make(chan struct{}), over: make(chan struct{}), scanDone: make(chan struct{}),
 		finished: make(chan struct{}), seat: seat, base: duty.Version, expectations: map[string]expectedRecord{},
 		obligation: fileversion.RunObligation{

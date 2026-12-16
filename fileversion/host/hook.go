@@ -579,7 +579,7 @@ func (g *writeGate) Write(ctx context.Context, path string, content []byte) (fil
 		Grant:     g.grant,
 		Limits:    g.limits,
 		Data:      content,
-		Mode:      row.ExpectedF.Mode,
+		Mode:      targetMode(row, action),
 	}
 	var receipt fileversion.WriteReceipt
 	err := g.run.session.withProject(func() error {
@@ -601,6 +601,21 @@ func (g *writeGate) Write(ctx context.Context, path string, content []byte) (fil
 }
 
 // rowOfPath returns the approved row of one path.
+// targetMode is the mode the written file gets. The expected state of a
+// creation row is the absent entry, so its mode is zero: the mode of the
+// file comes from the state the plan wants when it names one, otherwise
+// from the regular-file default for a creation and from the mode the file
+// already has for a replacement.
+func targetMode(row fileversion.PlanRow, action string) uint32 {
+	if row.DesiredF != nil && row.DesiredF.Mode != 0 {
+		return row.DesiredF.Mode
+	}
+	if action == "create" {
+		return 0o644
+	}
+	return row.ExpectedF.Mode
+}
+
 func rowOfPath(rows []fileversion.PlanRow, path string) (fileversion.PlanRow, bool) {
 	for _, row := range rows {
 		if row.Path == path {

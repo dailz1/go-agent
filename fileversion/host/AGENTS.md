@@ -62,7 +62,7 @@ FILEVERSION_CERTIFY=1 FILEVERSION_TEST_SLOT=/mnt/slot FILEVERSION_EVIDENCE_DIR=D
 - Do not say a notice was read by the model, and do not build a report that implies it.
 - Do not invent a final sentence for a description: a cut-short reply, an interrupted run and a cancelled read-only resume contribute none.
 - Do not hand an unescaped path, argument, description or reason to the owner or the model.
-- Do not create a file through the write gate and assume it is readable: the gate installs the mode of the plan row's old state, which for an absent path is 0.
+- Do not read the mode of the written file off the plan row's expected state: for a creation that state is the absent entry and its mode is 0. The write gate takes the mode from the wanted state, else from the regular-file default for a creation (`targetMode`).
 
 ## NOTES
 - `fileversion/host` is the only package that wires the version layer to the kernel; `examples/fileversion` is the only main that wires the host. The kernel is used as it is.

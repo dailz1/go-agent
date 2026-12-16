@@ -35,7 +35,12 @@ func prepareCandidate(dir writeDir, plan writePlan, req WriteRequest) (*prepared
 	if err != nil {
 		return nil, fmt.Errorf("fileversion: create the candidate of %q: %w", plan.path, err)
 	}
-	temp := &preparedTemp{name: name, file: file, data: append([]byte(nil), req.Data...)}
+	// A zero-length write keeps an empty, non-nil slice: the object store
+	// takes the presence of the data as the source of the object, and a nil
+	// slice would read as no source at all.
+	data := make([]byte, len(req.Data))
+	copy(data, req.Data)
+	temp := &preparedTemp{name: name, file: file, data: data}
 	if err := writeCandidate(temp, plan); err != nil {
 		temp.close()
 		_ = dir.Remove(name)
