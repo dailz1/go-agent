@@ -8,6 +8,27 @@
 
 An embeddable Go agent runtime, not an orchestration framework. It provides Agents, Providers, Tools, Events, and Stores as small composable building blocks.
 
+## The kernel and its satellites
+
+The kernel is four packages — [`agent`](agent/), [`llm`](llm/), [`store`](store/), [`tool`](tool/) — about 17k lines of production code that import nothing third-party; `scripts/kernel-closure-guard.sh` keeps it that way. Everything else is a satellite that imports the kernel and is never imported by it.
+
+| Package | What it is | Production lines |
+|---|---|---|
+| [`fileversion/`](fileversion/README.md) (+ [`host/`](fileversion/host/README.md)) | File version management for agent-edited files: every committed version of a managed tree, crash-consistent writes through one service, switching, recovery, and a confined staging area. 69k + 13k lines, stdlib-only below `host`. Design: [FILEVERSION-DESIGN.md](docs/FILEVERSION-DESIGN.md) | 82k |
+| [`writer/`](writer/README.md) | The writing agent built on the kernel: a TUI that researches a topic, has you approve an outline, drafts and reviews section by section, and keeps every article's conversation, evidence and progress on disk so an interrupted run resumes. Design: [WRITER-DESIGN.md](docs/WRITER-DESIGN.md) | 11k |
+| [`codemode/`](docs/CODEMODE-DESIGN.md) | Lets the model run JavaScript against the tools instead of calling them one by one; the subprocess executor isolates each run in a cgroup v2 leaf. | 9k |
+| [`harness/`](harness/) | A reference coding-assistant TUI that wires the kernel together; the business layer, not part of the runtime. | 7k |
+| [`mcp/`](docs/MCP-DESIGN.md) | MCP client bridge: remote MCP servers become tools in a registry. | 1k |
+| [`toolsearch/`](docs/TOOLSEARCH-DESIGN.md) | Search over a large tool registry, so the model sees the tools it needs rather than all of them. | 1k |
+| [`agenttest/`](agenttest/) | Deterministic public test doubles: a scripted provider and record/replay. | 2k |
+| [`agenttool/`](agenttool/) | Wraps a child Agent as a Tool. | 0.1k |
+| [`skills/`](docs/SKILLS-DESIGN.md) | A directory of SKILL.md files loaded as one distributor tool. | 0.6k |
+| [`codexauth/`](codexauth/) | Login and token refresh for the Codex subscription provider. | 0.6k |
+| [`modelmeta/`](modelmeta/) | A snapshot of model metadata and the tool that updates it. | 0.7k |
+| [`examples/`](examples/) | Runnable mains for each of the above. | 5k |
+
+The two largest satellites are the ones this repository exists for. **fileversion** gives an agent that edits files the guarantees an editor user expects: a write either lands whole or not at all, a crash leaves a state the next startup can classify without guessing, and every version of every file is addressable afterwards. **writer** is a complete agent product on top of the kernel — the proof that the building blocks compose into something a person uses.
+
 ## 10-minute streaming quickstart
 
 This is the checkout-based quickstart. It calls a real OpenAI-compatible API and may incur provider charges.

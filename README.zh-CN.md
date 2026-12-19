@@ -8,6 +8,27 @@
 
 一个可嵌入的 Go agent runtime，不是 orchestration framework。它以小而可组合的构件提供 Agent、Provider、Tool、Event 和 Store。
 
+## 内核与卫星
+
+内核是四个包——[`agent`](agent/)、[`llm`](llm/)、[`store`](store/)、[`tool`](tool/)——约 1.7 万行生产代码，不引入任何第三方依赖；`scripts/kernel-closure-guard.sh` 守着这一点。其余每个包都是卫星：它们引用内核，内核从不引用它们。
+
+| 包 | 是什么 | 生产代码行数 |
+|---|---|---|
+| [`fileversion/`](fileversion/README.md)（含 [`host/`](fileversion/host/README.md)） | 为 agent 编辑的文件做版本管理：托管目录树的每一个已提交版本、经单一服务的崩溃一致写入、切换、恢复，以及一个受限的暂存区。6.9 万 + 1.3 万行，`host` 以下只依赖标准库。设计：[FILEVERSION-DESIGN.md](docs/FILEVERSION-DESIGN.md) | 8.2 万 |
+| [`writer/`](writer/README.md) | 建在内核上的写作 agent：一个 TUI，先收集资料，由你批准大纲，再逐节写稿与审校；每篇文章的对话、证据和进度都在磁盘上，中断后可继续。设计：[WRITER-DESIGN.md](docs/WRITER-DESIGN.md) | 1.1 万 |
+| [`codemode/`](docs/CODEMODE-DESIGN.md) | 让模型用 JavaScript 一次性操作多个工具，而不是逐个调用；子进程执行器把每次运行隔离在一个 cgroup v2 叶子里。 | 0.9 万 |
+| [`harness/`](harness/) | 把内核接起来的编码助手 TUI 参考应用；它是业务层，不属于 runtime。 | 0.7 万 |
+| [`mcp/`](docs/MCP-DESIGN.md) | MCP 客户端桥：远端 MCP server 变成注册表里的工具。 | 0.1 万 |
+| [`toolsearch/`](docs/TOOLSEARCH-DESIGN.md) | 在很大的工具注册表上做搜索，模型只看到需要的工具，而不是全部。 | 0.1 万 |
+| [`agenttest/`](agenttest/) | 确定性的公开测试替身：脚本化 provider 与录制/回放。 | 0.2 万 |
+| [`agenttool/`](agenttool/) | 把子 Agent 包成一个 Tool。 | 0.01 万 |
+| [`skills/`](docs/SKILLS-DESIGN.md) | 把一个 SKILL.md 目录加载成一个分发器工具。 | 0.06 万 |
+| [`codexauth/`](codexauth/) | Codex 订阅 provider 的登录与令牌刷新。 | 0.06 万 |
+| [`modelmeta/`](modelmeta/) | 模型元数据快照及更新它的工具。 | 0.07 万 |
+| [`examples/`](examples/) | 上述每一项的可运行入口。 | 0.5 万 |
+
+最大的两个卫星是这个仓库存在的理由。**fileversion** 给一个会编辑文件的 agent 提供编辑器用户习以为常的保证：一次写入要么完整落地要么不发生，一次崩溃留下的是下次启动能无歧义分类的状态，每个文件的每个版本之后都可寻址。**writer** 是内核之上一个完整的 agent 产品——证明这些构件能组合成一个人真正使用的东西。
+
 ## 10 分钟流式快速开始
 
 这是基于 checkout 的快速开始。它会调用真实的 OpenAI-compatible API，可能产生供应商费用。
