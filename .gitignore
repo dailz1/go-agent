@@ -18,3 +18,10 @@
 # Agent tooling state
 .omo/
 .senpi/
+
+# Docs kept local
+docs/manual/
+docs/interview/
+docs/CODEMODE-WALKTHROUGH.md
+docs/TOOLSEARCH-WALKTHROUGH.md
+docs/PAWBENCH-EVAL-DESIGN.md

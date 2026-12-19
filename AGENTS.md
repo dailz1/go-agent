@@ -18,7 +18,7 @@ Embeddable Go agent runtime kernel ("net/http of Go agents"): streaming-first to
 ├── agenttest/            # public deterministic test doubles (scripted provider, record/replay)
 ├── agenttool/            # wraps a child Agent as a Tool
 ├── skills/               # skill-directory loader → distributor Tool (SKILL.md, stdlib-only)
-├── mcp/                  # MCP client bridge — package name is mcpbridge; only SDK importer
+├── mcp/                  # MCP client bridge — package name is mcpbridge; SDK importer（writer/internal/searchmcp 自 2026-11-30 起为第二个设计内 SDK 导入方，闭包守卫白名单已含两者）
 ├── examples/             # runnable mains (quickstart, agentcli, resume, parallel, codexauth, ...)
 ├── harness/              # business-layer reference application (TUI agent; NOT part of the kernel)
 └── scripts/              # CI guards: kernel-closure-guard.sh, check-readme-contract.sh
