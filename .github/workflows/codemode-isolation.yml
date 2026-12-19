@@ -46,18 +46,26 @@ jobs:
         # the root's children, then runs the tests from inside that leaf. The
         # tests create their execution leaves as siblings of the process leaf.
         # Missing capability fails, never skips. Explicit bash gives -o pipefail,
-        # so a failing go test cannot hide behind tee.
+        # so a failing go test cannot hide behind tee. The shell runs from a
+        # script file: systemd-run turns its arguments into the ExecStart of a
+        # transient unit, and the unit syntax reads $$ as an escaped $, so a
+        # $$ passed inline would reach the shell as a lone $.
         shell: bash
         run: |
           unit="codemode-it-$$"
           root="/sys/fs/cgroup/system.slice/$unit.service"
-          sudo systemd-run --unit="$unit" --wait --collect --pipe             -p Delegate=yes -p User="$(id -un)" -p Group="$(id -gn)"             --working-directory="$PWD" --setenv="PATH=$PATH" --setenv="HOME=$HOME"             --setenv="CODEMODE_TEST_CGROUP_ROOT=$root"             bash -c '
-              set -euxo pipefail
-              mkdir "$CODEMODE_TEST_CGROUP_ROOT/proc"
-              echo $$ > "$CODEMODE_TEST_CGROUP_ROOT/proc/cgroup.procs"
-              echo "+cpu +memory +pids" > "$CODEMODE_TEST_CGROUP_ROOT/cgroup.subtree_control"
-              go test -tags integration -count=1 -v -timeout 10m ./codemode/...
-            ' 2>&1 | tee integration.log
+          cat > codemode-integration.sh <<'EOF'
+          set -euxo pipefail
+          mkdir "$CODEMODE_TEST_CGROUP_ROOT/proc"
+          echo $$ > "$CODEMODE_TEST_CGROUP_ROOT/proc/cgroup.procs"
+          echo "+cpu +memory +pids" > "$CODEMODE_TEST_CGROUP_ROOT/cgroup.subtree_control"
+          go test -tags integration -count=1 -v -timeout 10m ./codemode/...
+          EOF
+          sudo systemd-run --unit="$unit" --wait --collect --pipe \
+            -p Delegate=yes -p User="$(id -un)" -p Group="$(id -gn)" \
+            --working-directory="$PWD" --setenv="PATH=$PATH" --setenv="HOME=$HOME" \
+            --setenv="CODEMODE_TEST_CGROUP_ROOT=$root" \
+            bash "$PWD/codemode-integration.sh" 2>&1 | tee integration.log
       - name: report
         if: always()
         run: |
