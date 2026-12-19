@@ -52,15 +52,20 @@ func (m *modelFS) OpenFile(name string, flag int, perm os.FileMode) (file, error
 	var node *modelInode
 	if m.tracked(realPath) {
 		ino := inodeOf(info)
-		switch node = m.inodes[ino]; {
-		case node != nil:
-		case existed:
-			m.ingestFile(realPath)
-			node = m.inodes[ino]
-		default:
+		switch {
+		case !existed:
+			// A fresh file may carry the inode number of one the directory let
+			// go of earlier: ext4 hands a freed number out again at once, while
+			// tmpfs and btrfs do not. The node under that number is the old
+			// file's, so a fresh file always starts a new node.
 			node = &modelInode{}
 			m.inodes[ino] = node
 			m.volatileSet(m.parentIno(realPath), filepath.Base(realPath), modelEntry{ino: ino})
+		case m.inodes[ino] != nil:
+			node = m.inodes[ino]
+		default:
+			m.ingestFile(realPath)
+			node = m.inodes[ino]
 		}
 	}
 	h := &modelFile{m: m, node: node, real: f, path: realPath, ino: inodeOf(info)}
