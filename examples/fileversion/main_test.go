@@ -476,7 +476,11 @@ func (p *ptyTerminal) waitBounded(t *testing.T, bound time.Duration) int {
 	case code := <-p.exited:
 		return code
 	case <-time.After(bound):
-		t.Fatal("the example did not leave")
+		shown := p.transcript()
+		if len(shown) > 2000 {
+			shown = shown[len(shown)-2000:]
+		}
+		t.Fatalf("the example did not leave within %s; the terminal last showed:\n%s", bound, shown)
 		return -1
 	}
 }
