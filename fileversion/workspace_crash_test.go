@@ -282,6 +282,7 @@ func runMatrixRow(t *testing.T, row matrixRow) {
 					k--
 				}
 				w.set.events.reset()
+				t.Logf("cut %s at durable action k=%d (survive=%t)", row.cut.kind, k, survive)
 				if !runModelCut(t, w.set, w.inc.before, k, op) {
 					t.Fatalf("%s: the cut at k=%d never fired", row.name, k)
 				}
