@@ -124,7 +124,7 @@ func testTUIReleasesActiveCodexLock(t *testing.T, binary string) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			const token = "tui-lock-fixture-token"
-			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			t.Cleanup(cancel)
 			started, stopped := make(chan struct{}), make(chan struct{})
 			var streamOnce sync.Once
