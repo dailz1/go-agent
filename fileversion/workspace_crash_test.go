@@ -1554,6 +1554,10 @@ func (w *crashWorld) write(t *testing.T, grant Grant, ordinal uint64, content st
 		Grant: grant, Limits: CaptureLimits{MaxPaths: 8, MaxWrites: 8, MaxFileBytes: 1 << 20},
 		Data: []byte(content), Mode: 0o644,
 	})
+	if err != nil {
+		live, readErr := os.ReadFile(filepath.Join(w.dirs[domainWS], "a.txt"))
+		t.Logf("the replace of %q (ordinal %d) failed: %v; the live file holds %q (%v)", content, ordinal, err, live, readErr)
+	}
 	requireOK(t, err)
 	return receipt
 }
