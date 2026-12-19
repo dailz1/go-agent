@@ -186,9 +186,25 @@ func testTUIReleasesActiveCodexLock(t *testing.T, binary string) {
 			default:
 				sendPTY(t, master, tc.key)
 			}
+			// While the process winds down it keeps drawing to the terminal.
+			// Nobody reads the master during Wait, and a tty whose buffer fills
+			// blocks the writer: on a slow machine the TUI stalls in a write
+			// instead of exiting. A reader drains the master until it closes.
+			var tail bytes.Buffer
+			drained := make(chan struct{})
+			if tc.key != "" {
+				go func() {
+					defer close(drained)
+					_, _ = io.Copy(&tail, master)
+				}()
+			}
 			err := cmd.Wait()
+			if tc.key != "" {
+				_ = master.Close()
+				<-drained
+			}
 			if ctx.Err() != nil || cmd.ProcessState.ExitCode() != tc.code || (tc.code == 0 && err != nil) {
-				t.Fatalf("PID %d exit = %v, deadline = %v; want exit code %d", pid, err, ctx.Err(), tc.code)
+				t.Fatalf("PID %d exit = %v, deadline = %v; want exit code %d; terminal after the key: %q", pid, err, ctx.Err(), tc.code, tail.String())
 			}
 			if _, err := os.Stat(path + ".lock"); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("lock after PID %d exit = %v; want not exist", pid, err)
