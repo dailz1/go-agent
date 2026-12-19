@@ -86,9 +86,11 @@ func convertMessages(messages []llm.Message) ([]inputItem, string, error) {
 					return nil, "", capabilityError("reasoning_item")
 				}
 				item = inputItem{Type: "reasoning", ID: b.ID, EncryptedContent: b.EncryptedContent}
+				summary := make([]summaryPart, 0, len(b.Summary))
 				for _, text := range b.Summary {
-					item.Summary = append(item.Summary, summaryPart{Type: "summary_text", Text: text})
+					summary = append(summary, summaryPart{Type: "summary_text", Text: text})
 				}
+				item.Summary = &summary
 			case *llm.ToolUseBlock:
 				if b == nil {
 					return nil, "", capabilityError("nil_block")

@@ -25,7 +25,7 @@ type inputItem struct {
 	Output           *outputContent `json:"output,omitempty"`
 	ID               string         `json:"id,omitempty"`
 	EncryptedContent string         `json:"encrypted_content,omitempty"`
-	Summary          []summaryPart  `json:"summary,omitempty"`
+	Summary          *[]summaryPart `json:"summary,omitempty"`
 }
 
 type contentPart struct {

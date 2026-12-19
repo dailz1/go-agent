@@ -9,6 +9,33 @@ import (
 	"github.com/dailz1/go-agent/llm"
 )
 
+func TestConvertReasoningSummaryAlwaysPresent(t *testing.T) {
+	messages := []llm.Message{
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			&llm.ReasoningItemBlock{ID: "rs_empty", EncryptedContent: "opaque"},
+		}},
+		llm.UserMessage("hi"),
+	}
+	items, _, err := convertMessages(messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if summary, ok := got[0]["summary"]; !ok || summary == nil {
+		t.Fatalf("reasoning item without empty summary array: %s", data)
+	}
+	if _, ok := got[1]["summary"]; ok {
+		t.Fatalf("message item carries unexpected summary key: %s", data)
+	}
+}
+
 func TestConvertMessages(t *testing.T) {
 	messages := []llm.Message{
 		llm.SystemMessage("first"), llm.SystemMessage("second"),
