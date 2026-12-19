@@ -51,7 +51,7 @@ jobs:
         run: |
           unit="codemode-it-$$"
           root="/sys/fs/cgroup/system.slice/$unit.service"
-          sudo systemd-run --unit="$unit" --wait --collect             -p Delegate=yes -p User="$(id -un)" -p Group="$(id -gn)"             --working-directory="$PWD" --setenv="PATH=$PATH" --setenv="HOME=$HOME"             --setenv="CODEMODE_TEST_CGROUP_ROOT=$root"             bash -c '
+          sudo systemd-run --unit="$unit" --wait --collect --pipe             -p Delegate=yes -p User="$(id -un)" -p Group="$(id -gn)"             --working-directory="$PWD" --setenv="PATH=$PATH" --setenv="HOME=$HOME"             --setenv="CODEMODE_TEST_CGROUP_ROOT=$root"             bash -c '
               set -euxo pipefail
               mkdir "$CODEMODE_TEST_CGROUP_ROOT/proc"
               echo $$ > "$CODEMODE_TEST_CGROUP_ROOT/proc/cgroup.procs"
