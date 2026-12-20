@@ -150,7 +150,10 @@ type Store interface {
 	// Delete removes the thread and all its records. Deleting an unknown
 	// thread — including one that exists on disk but has not been loaded in
 	// this process — is equivalent to deleting an empty thread. The thread
-	// may be recreated by a later Append.
+	// may be recreated by a later Append. When the removal succeeds but its
+	// durability cannot be confirmed, Delete returns that error and the
+	// thread is still gone for this process: Latest reads empty and a later
+	// Append must use expected 0, exactly as after a successful Delete.
 	Delete(ctx context.Context, thread string) error
 }
 

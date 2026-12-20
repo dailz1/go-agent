@@ -145,7 +145,10 @@ func (s *JSONLStore) History(ctx context.Context, thread string, from int64) ([]
 
 // Delete implements Store. It loads (and crash-repairs) the thread first, so
 // a persisted-but-unloaded thread is genuinely removed; the operation is
-// linearized against Append/Latest under the thread lock.
+// linearized against Append/Latest under the thread lock. The in-memory
+// thread is reset once the file is gone, whatever the directory sync then
+// reports: a failed sync is returned but never leaves memory disagreeing
+// with the directory.
 func (s *JSONLStore) Delete(ctx context.Context, thread string) error {
 	if err := s.checkOpen(); err != nil {
 		return err
@@ -168,14 +171,13 @@ func (s *JSONLStore) Delete(ctx context.Context, thread string) error {
 		th.file = nil
 	}
 	_, statErr := os.Stat(th.path)
+	var syncErr error
 	switch {
 	case statErr == nil:
 		if err := os.Remove(th.path); err != nil {
 			return fmt.Errorf("store: remove log: %w", err)
 		}
-		if err := s.syncDirFn(s.dir); err != nil {
-			return err
-		}
+		syncErr = s.syncDirFn(s.dir)
 	case !os.IsNotExist(statErr):
 		return fmt.Errorf("store: stat log: %w", statErr)
 	}
@@ -183,7 +185,7 @@ func (s *JSONLStore) Delete(ctx context.Context, thread string) error {
 	// stale file) and reset it to a fresh, empty thread.
 	th.records = nil
 	th.loaded = true
-	return nil
+	return syncErr
 }
 
 // lockThread returns the thread with its mutex HELD; callers must unlock it

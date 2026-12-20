@@ -175,18 +175,18 @@ func TestSyncThreadRecord_InteriorCorruption(t *testing.T) {
 	}
 }
 
-func TestSyncThreadRecord_StaleCacheAfterFailedDeleteIsNotRecreated(t *testing.T) {
+func TestSyncThreadRecord_AfterFailedDeleteDoesNotRecreateLog(t *testing.T) {
 	t.Parallel()
 	fault := errors.New("injected delete directory sync failure")
 	for _, tc := range []struct {
 		name          string
 		changePayload bool
-		reappend      bool
+		staleAppend   bool
 		wantErr       error
 	}{
-		{"MatchingCache", false, false, fs.ErrNotExist},
+		{"MatchingRecord", false, false, fs.ErrNotExist},
 		{"DifferentPayload", true, false, fs.ErrNotExist},
-		{"SequenceGapAfterAppend", false, true, ErrCorruptLog},
+		{"AppendAtStaleHead", false, true, fs.ErrNotExist},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, dir := newTestJSONL(t)
@@ -203,20 +203,57 @@ func TestSyncThreadRecord_StaleCacheAfterFailedDeleteIsNotRecreated(t *testing.T
 			if tc.changePayload {
 				want.Payload = []byte(`{"value":2}`)
 			}
-			if tc.reappend {
-				if _, err := s.Append(t.Context(), "t", 1, rec("b", KindAgentEvent)); err != nil {
-					t.Fatalf("append at cached head: %v", err)
+			if tc.staleAppend {
+				if _, err := s.Append(t.Context(), "t", 1, rec("b", KindAgentEvent)); !errors.Is(err, ErrRevisionConflict) {
+					t.Fatalf("append at stale head = %v, want ErrRevisionConflict", err)
 				}
 			}
 			if err := s.SyncThreadRecord(t.Context(), "t", want); !errors.Is(err, tc.wantErr) {
 				t.Errorf("SyncThreadRecord = %v, want %v", err, tc.wantErr)
 			}
-			if !tc.reappend {
-				if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
-					t.Errorf("stat after confirmation = %v, want fs.ErrNotExist", err)
-				}
+			if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("stat after confirmation = %v, want fs.ErrNotExist", err)
 			}
 		})
+	}
+}
+
+func TestDelete_DirSyncFailureStillResetsThread(t *testing.T) {
+	t.Parallel()
+	s, dir := newTestJSONL(t)
+	ctx := t.Context()
+	path := filepath.Join(dir, "t.jsonl")
+	if head, err := s.Append(ctx, "t", 0, rec("a", KindAgentEvent), rec("b", KindAgentEvent)); err != nil || head != 2 {
+		t.Fatalf("Append: head=%d err=%v", head, err)
+	}
+	fault := errors.New("injected delete directory sync failure")
+	setSyncSeams(s, (*os.File).Sync, func(string) error { return fault })
+	if err := s.Delete(ctx, "t"); !errors.Is(err, fault) {
+		t.Fatalf("Delete = %v, want injected directory sync failure", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("stat after failed Delete = %v, want fs.ErrNotExist", err)
+	}
+	setSyncSeams(s, (*os.File).Sync, syncDir)
+	if st, err := s.Latest(ctx, "t"); err != nil || st.Head != 0 || len(st.Tail) != 0 || st.Checkpoint != nil {
+		t.Errorf("Latest after failed Delete = %+v, %v; want empty thread", st, err)
+	}
+	if _, err := s.Append(ctx, "t", 1, rec("b", KindAgentEvent)); !errors.Is(err, ErrRevisionConflict) {
+		t.Errorf("Append at stale head = %v, want ErrRevisionConflict", err)
+	}
+	if err := s.Delete(ctx, "t"); err != nil {
+		t.Errorf("repeated Delete = %v, want nil", err)
+	}
+	if head, err := s.Append(ctx, "t", 0, rec("c", KindAgentEvent)); err != nil || head != 1 {
+		t.Fatalf("Append from 0 = %d, %v; want head 1", head, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	s = openSyncStore(t, dir)
+	st, err := s.Latest(ctx, "t")
+	if err != nil || st.Head != 1 || len(st.Tail) != 1 || st.Tail[0].Seq != 0 || st.Tail[0].ID != "c" {
+		t.Errorf("Latest after reopen = %+v, %v; want record c at seq 0", st, err)
 	}
 }
 

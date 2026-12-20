@@ -26,7 +26,8 @@ func (s *JSONLStore) SyncThreadRecord(ctx context.Context, thread string, want R
 		return err
 	}
 
-	// A failed Delete can leave cached records after removing the file.
+	// Confirm against the bytes on disk, which is what a reopen will see
+	// and the only place corruption written outside the store shows up.
 	records, err := readValidPrefix(th.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("store: thread %q: no record at seq %d: %w", thread, want.Seq, err)
