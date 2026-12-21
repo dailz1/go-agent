@@ -217,6 +217,15 @@ func (idx *index) redirectStateOf() redirectState {
 				continue
 			}
 			state.finishes = append(state.finishes, finishRecord{ref: ref, confirmed: *ask.RedirectComplete})
+		case "dir_complete":
+			// A directory completion that closes a frozen duty completes the
+			// redirect of that duty in the same frame, as an obligation_finish
+			// frame does.
+			var ask DirCompleteAsk
+			if err := decodeCanonicalShape(stored.ask, &ask); err != nil || ask.RedirectComplete == nil {
+				continue
+			}
+			state.finishes = append(state.finishes, finishRecord{ref: ref, confirmed: *ask.RedirectComplete})
 		case "session_expect":
 			var ask SessionExpectAsk
 			if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
@@ -362,6 +371,22 @@ func conflictFinishAdmitted(idx *index, obligation ObligationID, owner Owner, th
 	stored, ok := idx.receipts[receiptKey{conflict.Op, conflict.Step}]
 	var ask HeadConflictAsk
 	return ok && decodeCanonicalShape(stored.ask, &ask) == nil && ask.Obligation == obligation
+}
+
+// checkSwitchCommitFrozen refuses the commit of a switch under a frozen
+// thread unless it is the proven conflict finish the plan and the
+// application were admitted under. The thread of the plan is compared,
+// never the key of the freeze: a redirect is keyed by its own ID. The
+// adoption of an unapplied switch passes no conflict — a switch that
+// answers a conflict lands only through its commit — so it stays closed.
+func checkSwitchCommitFrozen(idx *index, plan SwitchPlan, conflict *RecordRef) error {
+	if !switchThreadFrozen(idx, plan.Thread) {
+		return nil
+	}
+	if conflictFinishAdmitted(idx, plan.Obligation, plan.Owner, plan.Thread, conflict) {
+		return nil
+	}
+	return fmt.Errorf("fileversion: the thread %q is frozen: %w", plan.Thread.ThreadID, ErrPendingWork)
 }
 
 // redirectThreadFrozen reports whether a freeze that did not complete

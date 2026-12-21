@@ -278,8 +278,8 @@ func (w *Workspace) adoptSwitchIfCurrent(idx *index, req SwitchCommitRequest, re
 		return fmt.Errorf("fileversion: the copy %q shows the line %v at the node %v, not the target %v: %w",
 			plan.Copy.CopyID, copyState.Line, copyState.Node, plan.Target, ErrInvalid)
 	}
-	if frozen, ok := idx.ext.redirects[string(plan.Thread.ThreadID)]; ok && frozen.Frozen {
-		return fmt.Errorf("fileversion: the thread %q is frozen: %w", plan.Thread.ThreadID, ErrPendingWork)
+	if err := checkSwitchCommitFrozen(idx, plan, nil); err != nil {
+		return err
 	}
 	prepared := &RestorePreparedAsk{TargetV: plan.Target, Selection: plan.Selection}
 	route, err := idx.routeSwitch(prepared, "")
@@ -832,8 +832,8 @@ func (w *Workspace) commitSwitch(idx *index, req SwitchCommitRequest, observatio
 		records.request.Base.Copy != plan.Copy {
 		return fmt.Errorf("fileversion: the request of %q disagrees with the plan: %w", plan.Operation, ErrApprovalStale)
 	}
-	if frozen, ok := idx.ext.redirects[string(plan.Thread.ThreadID)]; ok && frozen.Frozen {
-		return fmt.Errorf("fileversion: the thread %q is frozen: %w", plan.Thread.ThreadID, ErrPendingWork)
+	if err := checkSwitchCommitFrozen(idx, plan, records.request.ConflictRef); err != nil {
+		return err
 	}
 	recorded, ok := idx.ext.threads[threadKey(plan.Thread)]
 	if !ok || recorded.CopyID != plan.Copy.CopyID || recorded.ExpectedGeneration != copyState.Generation ||

@@ -252,6 +252,21 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 			return recordRefs{}, nil, err
 		}
 	}
+	// The frame closes the duty of the source when its files are finished
+	// and its run exited: a frozen duty closes only with the completion of
+	// its redirect, and the frame completes the redirect in the same
+	// write. The holder that closes is the holder of the duty: the
+	// authority of the frame is the decision the intent answers.
+	var completes *redirectFreezeRecord
+	if finished != nil {
+		if duty := idx.ext.obligations[finished.obligation]; duty != nil && duty.SourceDone && duty.Exited && !duty.Finished {
+			freeze, _, err := idx.checkRedirectCompletionOf(ObligationID(finished.obligation), duty.Owner, ask.RedirectComplete, duty)
+			if err != nil {
+				return recordRefs{}, nil, err
+			}
+			completes = freeze
+		}
+	}
 	refs := recordRefs{
 		Nodes: compactNodes(ask.PinnedNode, ask.Bind.NewV.NodeID),
 		Reservations: []reservationRef{
@@ -278,6 +293,9 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 			idx.releaseHolder(intent.Op + ":source-finished")
 			if duty := idx.ext.obligations[finished.obligation]; duty != nil && duty.SourceDone && duty.Exited && !duty.Finished {
 				duty.Finished = true
+				if completes != nil {
+					idx.completeRedirect(*completes)
+				}
 			}
 		}
 		idx.addHolder(r.Op, "dir_complete", r.Seq, refs, "the new copy holds its node")

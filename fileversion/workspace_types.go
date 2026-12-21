@@ -2285,6 +2285,10 @@ type DirCompleteAsk struct {
 	NewT         ThreadRef    `json:"newT"`
 	Bind         BindPlus     `json:"bind"`
 	ProgramState string       `json:"programState"`
+	// RedirectComplete completes the redirect that froze the source duty
+	// the frame closes: a frozen duty closes only with the confirmation of
+	// its redirect at S, and an unfrozen duty carries none.
+	RedirectComplete *RecordRef `json:"redirectComplete"`
 }
 
 // DirCompleteOut is the out of a dir_complete record.

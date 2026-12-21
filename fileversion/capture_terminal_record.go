@@ -134,36 +134,15 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 }
 
 // checkRedirectCompletion checks the completion a finish frame carries
-// against the freeze that holds the duty. A frozen duty must carry the
-// completion of its redirect, the completion must name the confirmation
-// that redirect reached, and the confirmation must carry its proof. A
-// saved completion carries the opening, the end observation and the
-// session proof the confirmation relied on, and it clears every dirty
-// version the duty owes; an unfrozen duty carries none.
+// against the freeze that holds the duty, and a saved completion carries
+// the opening, the end observation and the session proof the
+// confirmation relied on, and it clears every dirty version the duty
+// owes.
 func (idx *index) checkRedirectCompletion(ask *ObligationFinishAsk, duty *obligationState) (*redirectFreezeRecord, error) {
 	state := idx.redirectStateOf()
-	freeze, frozen := state.frozenDuty(ask.Obligation)
-	if ask.RedirectComplete == nil {
-		if !frozen {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("the duty %q is frozen by the redirect %q: the finish must carry its completion: %w",
-			ask.Obligation, freeze.ask.RedirectID, ErrFrozen)
-	}
-	confirmed, ok := state.confirmedOf(*ask.RedirectComplete)
-	if !ok || confirmed.ask.Stage != RedirectStageS {
-		return nil, fmt.Errorf("the completion names no confirmation at stage S: %w", ErrRedirectConflict)
-	}
-	if confirmed.ask.TerminalRef == nil && confirmed.ask.NoStartProof == nil && confirmed.ask.ExitRef == nil {
-		return nil, fmt.Errorf("the completion names a confirmation without proof: %w", ErrRedirectConflict)
-	}
-	if !frozen || confirmed.ask.RedirectID != freeze.ask.RedirectID {
-		return nil, fmt.Errorf("the finish completes the redirect %q, while the duty %q is frozen by %q: %w",
-			confirmed.ask.RedirectID, ask.Obligation, freeze.ask.RedirectID, ErrRedirectConflict)
-	}
-	if duty.Owner != ask.Owner {
-		return nil, fmt.Errorf("the completion comes from the holder %q at the epoch %d, while the duty belongs to %q at %d: %w",
-			ask.Owner.HolderID, ask.Owner.ClaimEpoch, duty.Owner.HolderID, duty.Owner.ClaimEpoch, ErrRedirectConflict)
+	freeze, confirmed, err := idx.checkRedirectCompletionOf(ask.Obligation, ask.Owner, ask.RedirectComplete, duty)
+	if err != nil || freeze == nil {
+		return freeze, err
 	}
 	switch confirmed.ask.Origin {
 	case RedirectNatural, RedirectOriginalCancel, RedirectDecisionCancel:
@@ -193,7 +172,60 @@ func (idx *index) checkRedirectCompletion(ask *ObligationFinishAsk, duty *obliga
 				freeze.ask.RedirectID, FinishCancelledReadOnlyResume, ask.Reason, ErrRedirectConflict)
 		}
 	}
-	return &freeze, nil
+	return freeze, nil
+}
+
+// checkRedirectCompletionOf checks the completion a frame that closes a
+// duty carries against the freeze that holds it. A frozen duty must carry
+// the completion of its redirect, the completion must name the
+// confirmation that redirect reached at S, the confirmation must carry
+// its proof, and the holder the frame names is the holder of the duty. An
+// unfrozen duty carries none and completes nothing. The confirmation is
+// returned with the freeze for the checks a saved finish adds.
+func (idx *index) checkRedirectCompletionOf(obligation ObligationID, owner Owner, complete *RecordRef, duty *obligationState) (*redirectFreezeRecord, redirectConfirmedRecord, error) {
+	state := idx.redirectStateOf()
+	freeze, frozen := state.frozenDuty(obligation)
+	if complete == nil {
+		if !frozen {
+			return nil, redirectConfirmedRecord{}, nil
+		}
+		return nil, redirectConfirmedRecord{}, fmt.Errorf("the duty %q is frozen by the redirect %q: the finish must carry its completion: %w",
+			obligation, freeze.ask.RedirectID, ErrFrozen)
+	}
+	confirmed, ok := state.confirmedOf(*complete)
+	if !ok || confirmed.ask.Stage != RedirectStageS {
+		return nil, redirectConfirmedRecord{}, fmt.Errorf("the completion names no confirmation at stage S: %w", ErrRedirectConflict)
+	}
+	if confirmed.ask.TerminalRef == nil && confirmed.ask.NoStartProof == nil && confirmed.ask.ExitRef == nil {
+		return nil, redirectConfirmedRecord{}, fmt.Errorf("the completion names a confirmation without proof: %w", ErrRedirectConflict)
+	}
+	if !frozen || confirmed.ask.RedirectID != freeze.ask.RedirectID {
+		return nil, redirectConfirmedRecord{}, fmt.Errorf("the finish completes the redirect %q, while the duty %q is frozen by %q: %w",
+			confirmed.ask.RedirectID, obligation, freeze.ask.RedirectID, ErrRedirectConflict)
+	}
+	if duty.Owner != owner {
+		return nil, redirectConfirmedRecord{}, fmt.Errorf("the completion comes from the holder %q at the epoch %d, while the duty belongs to %q at %d: %w",
+			owner.HolderID, owner.ClaimEpoch, duty.Owner.HolderID, duty.Owner.ClaimEpoch, ErrRedirectConflict)
+	}
+	return &freeze, confirmed, nil
+}
+
+// redirectCompletionOf names the completion a frame that closes the duty
+// carries: the confirmation at S of the redirect that freezes the duty,
+// and none for a duty that is not frozen. The planner of the frame checks
+// it against the freeze.
+func (idx *index) redirectCompletionOf(obligation ObligationID) (*RecordRef, error) {
+	state := idx.redirectStateOf()
+	freeze, frozen := state.frozenDuty(obligation)
+	if !frozen {
+		return nil, nil
+	}
+	confirmed, ok := state.confirmed[freeze.ask.RedirectID]
+	if !ok || confirmed.ask.Stage != RedirectStageS {
+		return nil, fmt.Errorf("the duty %q is frozen by the redirect %q and holds no confirmation at S: the directory cannot close it: %w",
+			obligation, freeze.ask.RedirectID, ErrFrozen)
+	}
+	return &confirmed.ref, nil
 }
 
 // checkSessionProofOf checks that the session proof a saved completion

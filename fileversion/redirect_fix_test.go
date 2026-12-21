@@ -5,6 +5,7 @@ package fileversion
 // fold, each reproduced first, and the variants the fix constructed.
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -154,6 +155,130 @@ func TestFixConflictLaneIsAdmittedOnlyAtSettledS(t *testing.T) {
 		t.Fatalf("an ordinary switch of the frozen thread was admitted: %v", err)
 	}
 	_ = plain
+}
+
+// TestFixConflictLaneFinishesUnderFrozenS reproduces E/frozen of the row
+// 44 review under the reading the contract names: a frozen S hands its
+// files to the conflict-naming lane of its duty and to nothing else. A
+// new-directory choice plans, finishes the source and hands over while
+// the thread stays frozen, and its directory completion finishes the
+// duty and completes the redirect in the same frame. An in-place choice
+// commits under the freeze and leaves the duty open and the thread
+// frozen. The commit and the adoption of a switch that names no conflict
+// stay closed, and so does a lane of another duty and a new run.
+func TestFixConflictLaneFinishesUnderFrozenS(t *testing.T) {
+	thread := ThreadRef{StoreNamespace: "ns", ThreadID: "th-1"}
+	frozenHandoff := func(t *testing.T, f *conflictFixture, op OperationID, decision, choice string) ConflictHandoff {
+		t.Helper()
+		settled := f.settledRedirectFrozen(t, "op:settlement", "S", &f.exit, nil, true)
+		f.resolve(t, "op:decide", op, decision, choice, "", "")
+		return ConflictHandoff{
+			Operation: op, Seat: f.seat, Owner: f.owner, Obligation: f.obligation,
+			ConflictRef: f.conflict, DecisionID: decision,
+			Copy: f.state, Thread: thread, Base: f.base,
+			FrontEnd: "ui", Rules: Scope{MaxFileBytes: 1 << 20, MaxFiles: 256, MaxDepth: 8, MaxTotalBytes: 1 << 24},
+			SaveOp:    "op:save",
+			Selection: f.selection(op, choice),
+			ExitRef:   &f.exit, SessionTerminalRef: &settled,
+			Approve: f.approveAs(decision),
+		}
+	}
+	requireFrozenAtS := func(t *testing.T, f *conflictFixture) {
+		t.Helper()
+		if !threadFrozen(t, f.branchFixture.workspaceFixture, thread) {
+			t.Fatal("the thread is not frozen")
+		}
+		state, err := f.workspace.Redirect(t.Context(), "rd:op:settlement")
+		requireOK(t, err)
+		if state.Stage != RedirectStageS || !state.Frozen {
+			t.Fatalf("the redirect is at %s frozen %v, want S frozen", state.Stage, state.Frozen)
+		}
+	}
+
+	t.Run("newDirectory", func(t *testing.T) {
+		f := newConflictFixture(t, true)
+		h := frozenHandoff(t, f, "op:lane", "decision-dir", "newDirectory")
+		result, err := f.workspace.HandoffStartConflict(t.Context(), h)
+		requireOK(t, err)
+		if result.SourceFinished == nil || result.Handoff == nil || result.SourceFinished.Seq >= result.Handoff.Seq {
+			t.Fatalf("the handoff under the freeze did not finish the source first: %+v", result)
+		}
+		requireFrozenAtS(t, f)
+		f.requireConflict(t, false)
+		f.requireDuty(t, true, false)
+		// The directory completion closes the duty and completes the
+		// redirect in the same frame.
+		outcome, err := f.materialize(t, *result.Branch)
+		requireOK(t, err)
+		if !outcome.Completed {
+			t.Fatal("the new directory did not complete")
+		}
+		f.requireConflict(t, true)
+		f.requireDuty(t, true, true)
+		if threadFrozen(t, f.branchFixture.workspaceFixture, thread) {
+			t.Fatal("the directory completion left the thread frozen")
+		}
+		state, err := f.workspace.Redirect(t.Context(), "rd:op:settlement")
+		requireOK(t, err)
+		if state.Stage != RedirectStageD || state.Frozen || state.Completion == (RecordRef{}) {
+			t.Fatalf("the redirect is at %s frozen %v completed by %+v, want D by the directory completion",
+				state.Stage, state.Frozen, state.Completion)
+		}
+		// A second handle folds the same log: the directory completion
+		// record alone derives D and the lifted freeze.
+		again := openSecondWorkspace(t, f.branchFixture.workspaceFixture)
+		replayed, err := again.Redirect(t.Context(), "rd:op:settlement")
+		requireOK(t, err)
+		if replayed.Stage != RedirectStageD || replayed.Frozen || replayed.Completion != state.Completion {
+			t.Fatalf("a fresh fold reads the redirect at %s frozen %v completed by %+v, want D by %+v",
+				replayed.Stage, replayed.Frozen, replayed.Completion, state.Completion)
+		}
+	})
+	t.Run("inPlace", func(t *testing.T) {
+		f := newConflictFixture(t, true)
+		h := frozenHandoff(t, f, "op:lane", "decision-in", "adoptObserved")
+		result, err := f.workspace.HandoffStartConflict(t.Context(), h)
+		requireOK(t, err)
+		if result.Switch == nil {
+			t.Fatalf("the in-place choice planned no switch: %+v", result)
+		}
+		f.commitConflictSwitch(t, *result.Switch, "decision-in")
+		f.requireConflict(t, true)
+		requireFrozenAtS(t, f)
+		requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+			if duty := idx.ext.obligations[string(f.obligation)]; duty == nil || duty.Finished {
+				return errors.New("the switch commit finished the duty of the frozen thread")
+			}
+			return nil
+		}))
+	})
+	t.Run("closedToEverythingElse", func(t *testing.T) {
+		f := newConflictFixture(t, true)
+		frozenHandoff(t, f, "op:lane", "decision-in", "adoptObserved")
+		plan := SwitchPlan{Thread: thread, Owner: f.owner, Obligation: f.obligation}
+		requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
+			err := checkSwitchCommitFrozen(idx, plan, nil)
+			if err == nil {
+				return errors.New("the commit of a switch that names no conflict was admitted under the freeze")
+			}
+			if !errors.Is(err, ErrPendingWork) {
+				return errors.New("the commit of a switch that names no conflict was refused for another reason: " + err.Error())
+			}
+			if err := checkSwitchCommitFrozen(idx, plan, &f.conflict); err != nil {
+				return errors.New("the commit of the conflict switch was refused under the freeze: " + err.Error())
+			}
+			other := plan
+			other.Obligation = "ob-other"
+			if err := checkSwitchCommitFrozen(idx, other, &f.conflict); err == nil {
+				return errors.New("the commit of a lane of another duty was admitted under the freeze")
+			}
+			return nil
+		}))
+		_, err := f.workspace.BeginRun(t.Context(), runAdmission(f.branchFixture.workspaceFixture, f.seat, "ob:new"))
+		if err == nil || !errors.Is(err, ErrRecoveryRequired) || !strings.Contains(err.Error(), "frozen") {
+			t.Fatalf("a new run was admitted on the frozen thread: %v", err)
+		}
+	})
 }
 
 // TestFixSavedCompletionNeedsItsProofs reproduces 47e: a saved finish of

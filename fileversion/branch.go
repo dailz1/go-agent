@@ -2543,6 +2543,7 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 		bind.DecisionFinish = &DecisionFinish{Obligation: *prepared.intent.Obligation}
 	}
 	completeOp := OperationID(string(op) + ":complete")
+	var redirectComplete *RecordRef
 	outcome := BranchOutcome{
 		IntentRef:    prepared.intentRef,
 		PrepareRef:   prepared.prepare,
@@ -2565,6 +2566,14 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 				return err
 			}
 			bind.DecisionFinish = finish
+			// A frozen source duty closes only with the completion of its
+			// redirect: the frame names the confirmation here, under the
+			// lock, and its planner checks it against the freeze.
+			complete, err := idx.redirectCompletionOf(finish.Obligation)
+			if err != nil {
+				return err
+			}
+			redirectComplete = complete
 		}
 		ask := &DirCompleteAsk{
 			Project:    w.project,
@@ -2579,11 +2588,12 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 				ControlSetDigest:   controlSetDigest(control),
 				RootRegistrationID: place.registration.RegistrationID,
 			},
-			PinnedNode:   node,
-			NewLineID:    line,
-			NewT:         prepared.intent.NewT,
-			Bind:         bind,
-			ProgramState: branchProgramStateUnloaded,
+			PinnedNode:       node,
+			NewLineID:        line,
+			NewT:             prepared.intent.NewT,
+			Bind:             bind,
+			ProgramState:     branchProgramStateUnloaded,
+			RedirectComplete: redirectComplete,
 		}
 		out := &DirCompleteOut{AtUTCns: timeNow().UnixNano(), CopyCode: prepared.code, Line: line}
 		if _, err := w.appendSwitchRecord(completeOp, ask, out, nil); err != nil {

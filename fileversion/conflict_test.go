@@ -113,11 +113,10 @@ func (f *conflictFixture) approveAs(decision string) func(BranchPlan) (Consent, 
 func (f *conflictFixture) handoff(t *testing.T, op OperationID, decision, choice string) ConflictHandoff {
 	t.Helper()
 	// The cancelled session is confirmed by the settled redirect of the
-	// duty, never by the exit record alone. This lane plans under the
-	// thread of the duty after the cancellation, and the switch facts of
-	// row 40 close a frozen thread to every switch, so the redirect of
-	// the fixture is recorded unfrozen; whether a new-directory choice
-	// plans under a frozen thread is a question for rows 40, 44 and 47.
+	// duty, never by the exit record alone. The redirect of the fixture is
+	// recorded unfrozen so that these cases exercise the lane alone; a
+	// new-directory choice under a thread the redirect still freezes is
+	// the subject of TestFixConflictLaneFinishesUnderFrozenS.
 	settled := f.settledRedirectFrozen(t, string(op), "S", &f.exit, nil, false)
 	return ConflictHandoff{
 		Operation: op, Seat: f.seat, Owner: f.owner, Obligation: f.obligation,

@@ -94,11 +94,12 @@ type RunObligation struct {
 // recovery did not settle: a frozen redirect of its thread, or a pending
 // holder about its copy. The run writes through the copy, so the copy's
 // pending work blocks it; holders of other copies and other threads are
-// their own lanes' business.
+// their own lanes' business. The freeze is compared by the thread, never
+// by the key of the freeze: a redirect is keyed by its own ID.
 func (idx *index) checkThreadRecoverable(req RunObligationRequest) error {
-	if frozen, ok := idx.ext.redirects[string(req.Thread.ThreadID)]; ok && frozen.Frozen {
-		return fmt.Errorf("fileversion: the thread %q is frozen at the stage %s of its redirect: %w",
-			req.Thread.ThreadID, frozen.Stage, ErrRecoveryRequired)
+	if idx.redirectStateOf().frozenThread(req.Thread) {
+		return fmt.Errorf("fileversion: the thread %q is frozen by a redirect that did not complete: %w",
+			req.Thread.ThreadID, ErrRecoveryRequired)
 	}
 	for op, holder := range idx.ext.holders {
 		if terminalKindIsTerminal(holder.Kind) || holder.Kind == "obligation_open" {
