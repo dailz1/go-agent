@@ -344,6 +344,25 @@ func (r *Run) finish(ctx context.Context, class string) {
 	close(r.finished)
 }
 
+// finishNotStarted ends a run refused before it started: nothing was taken,
+// so no seat, duty or scan exists to settle, and the waiters of the start
+// and of the finishing work are released at once with the refusal instead
+// of waiting for their own deadlines. The refusal is terminal for the run,
+// which is one-shot; a run that already started an iteration owns its own
+// cleanup and is left alone.
+func (r *Run) finishNotStarted(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.used || r.finishing {
+		return
+	}
+	r.used = true
+	r.finishing = true
+	r.saveErr = err
+	r.barrier.complete(StartResult{}, fmt.Errorf("fileversion/host: the run never started: %w", err))
+	close(r.finished)
+}
+
 // dutyHeldAfterFinish reports that the duty is still open and frozen by a
 // redirect after the ordinary finish: the freeze may have landed after the
 // finish took its snapshot, so the ledger decides under the lock.

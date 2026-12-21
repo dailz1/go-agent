@@ -40,6 +40,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/dailz1/go-agent/agent"
@@ -116,7 +117,7 @@ func (p Preview) String() string {
 	var out strings.Builder
 	out.WriteString("tool: " + p.Tool + "\n")
 	out.WriteString("registration: " + p.Registration + "\n")
-	out.WriteString("copy: " + escapePath(p.Copy) + " generation: " + strconv.FormatUint(p.Generation, 10) + "\n")
+	out.WriteString("copy: " + EscapePath(p.Copy) + " generation: " + strconv.FormatUint(p.Generation, 10) + "\n")
 	out.WriteString("source: line " + strconv.FormatUint(uint64(p.Source.LineID), 10) +
 		" node " + strconv.FormatUint(uint64(p.Source.NodeID), 10) + "\n")
 	if p.Target != (fileversion.VersionRef{}) {
@@ -169,11 +170,11 @@ type WritebackPlan struct {
 func (p WritebackPlan) String() string {
 	var out strings.Builder
 	out.WriteString("write-back plan: " + p.Digest + "\n")
-	out.WriteString("copy: " + escapePath(p.Copy) + " generation: " + strconv.FormatUint(p.Generation, 10) + "\n")
+	out.WriteString("copy: " + EscapePath(p.Copy) + " generation: " + strconv.FormatUint(p.Generation, 10) + "\n")
 	out.WriteString("scope: " + p.Scope + "\n")
 	out.WriteString("paths:\n")
 	for _, path := range p.Paths {
-		out.WriteString("  " + escapePath(path) + "\n")
+		out.WriteString("  " + EscapePath(path) + "\n")
 	}
 	return out.String()
 }
@@ -537,7 +538,7 @@ func (m *approvalMachine) checkRead(credential fileversion.ReadCredential, gener
 // more: a write still needs a grant of its own, and the write service
 // refuses a write that carries none.
 func (r *Run) approval(info tool.ToolInfo, args json.RawMessage) bool {
-	if info.Name == switchToolName {
+	if info.Name == SwitchToolName {
 		// The switch tool plans the operation and mints its own grant:
 		// its closure lives in tools_switch.go.
 		return r.approvalSwitch(info, args)
@@ -1093,7 +1094,7 @@ func (r *Run) ApproveSwitch(reason string) bool {
 	}
 	preview := Preview{
 		Tool:       "switch",
-		Args:       escapePath(reason),
+		Args:       EscapePath(reason),
 		ArgBytes:   len(reason),
 		Manual:     escapePaths(result.Manual),
 		Unknown:    escapePaths(result.Unknown),
@@ -1260,7 +1261,7 @@ func escapePaths(paths []string) []string {
 	}
 	out := make([]string, 0, len(paths))
 	for _, path := range paths {
-		out = append(out, escapePath(path))
+		out = append(out, EscapePath(path))
 	}
 	return out
 }
@@ -1275,15 +1276,15 @@ func escapeArgs(args json.RawMessage) string {
 	if len(text) > limit {
 		text = text[:limit] + "..."
 	}
-	return escapePath(text)
+	return EscapePath(text)
 }
 
-// escapePath escapes one untrusted text for a preview.
+// EscapePath escapes one untrusted text for a preview.
 //
 // A newline in the text would break the lines of a preview, and a control
 // byte would reach a terminal. The printable text is kept, and every
-// other byte is written as an escape.
-func escapePath(text string) string {
+// other byte or rune is written as an escape.
+func EscapePath(text string) string {
 	const hexDigits = "0123456789abcdef"
 	var out strings.Builder
 	for i := 0; i < len(text); {
@@ -1319,6 +1320,18 @@ func escapePath(text string) string {
 				out.WriteByte(hexDigits[c>>4])
 				out.WriteByte(hexDigits[c&0x0f])
 				i++
+				continue
+			}
+			// A rune that prints as nothing (a zero-width space, a bidi
+			// mark) or as a mark on its neighbour (a combining, an enclosing
+			// mark, a variation selector) would name two files with one look.
+			if !strconv.IsPrint(r) || unicode.Is(unicode.M, r) {
+				if r <= 0xFFFF {
+					out.WriteString(fmt.Sprintf(`\u%04x`, r))
+				} else {
+					out.WriteString(fmt.Sprintf(`\U%08x`, r))
+				}
+				i += size
 				continue
 			}
 			out.WriteString(text[i : i+size])

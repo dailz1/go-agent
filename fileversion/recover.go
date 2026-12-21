@@ -1555,8 +1555,21 @@ func (w *Workspace) RecordRestoreDirection(ctx context.Context, req RestoreDirec
 	var ref RecordRef
 	err = w.withProject(ctx, func(idx *index) error {
 		// The retry of a recorded decision answers with its reference
-		// before anything is compared: it never becomes its own previous
-		// direction.
+		// before anything else is compared, but only for the same
+		// direction of the same preparation: an identifier reused for
+		// another direction names a decision that was never made.
+		if stored, ok := idx.receipts[receiptKey{string(op), "restore_direction"}]; ok {
+			var prior RestoreDirectionAsk
+			if err := decodeCanonicalShape(stored.ask, &prior); err != nil {
+				return fmt.Errorf("fileversion: decode the recorded direction %q: %w", req.DecisionID, err)
+			}
+			if prior.Direction != req.Direction || prior.PreparedRef != site.preparedRef {
+				return fmt.Errorf("fileversion: the decision %q was recorded for the %s of %v, not the %s: %w",
+					req.DecisionID, prior.Direction, prior.PreparedRef, req.Direction, ErrDirectionStale)
+			}
+			ref = RecordRef{Seq: stored.seq, Op: string(op), Step: "restore_direction"}
+			return nil
+		}
 		if info, ok := idx.ext.records[recordKey(string(op), "restore_direction")]; ok {
 			ref = RecordRef{Seq: info.Seq, Op: string(op), Step: "restore_direction"}
 			return nil

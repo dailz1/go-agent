@@ -158,7 +158,6 @@ func (h *sessionHandle) serve(ctx context.Context, c *console, prompt string) er
 	var reply *agent.DoneEvent
 	var failure error
 	quotaRefused := false
-	switched := false
 	for event, err := range run.Stream(ctx) {
 		if err != nil && failure == nil {
 			failure = err
@@ -170,7 +169,6 @@ func (h *sessionHandle) serve(ctx context.Context, c *console, prompt string) er
 			c.printf("\n[tool] %s\n", event.Name)
 		case agent.ToolResultEvent:
 			quotaRefused = quotaRefused || (event.Result != nil && strings.Contains(event.Result.Content, fileversion.ErrQuotaExceeded.Error()))
-			switched = switched || (event.Result != nil && strings.Contains(event.Result.Content, host.ErrReplan.Error()))
 			c.printf("[tool result] %s\n", toolResultText(event.Result))
 		case agent.DoneEvent:
 			c.printf("\n")
@@ -183,7 +181,7 @@ func (h *sessionHandle) serve(ctx context.Context, c *console, prompt string) er
 	if saveErr != nil && failure == nil {
 		failure = saveErr
 	}
-	h.report(c, run, reply, prompt, saved, switched, h.records.take())
+	h.report(c, run, reply, prompt, saved, saveErr, h.records.take())
 	if quotaRefused || errors.Is(saveErr, fileversion.ErrQuotaExceeded) {
 		c.printf("%s\n", cleanupHelp)
 	}
@@ -193,15 +191,21 @@ func (h *sessionHandle) serve(ctx context.Context, c *console, prompt string) er
 // report prints the wrap-up of one run: the three facts, each on its own
 // line, then the savepoint.
 //
-// The switched fact is read from three places that see the same commit:
+// The switched fact is read from two places that see the same commit:
 // the sticky flag of the round (which the next direct request of the
-// kernel clears), the text of the switch tool the model read, and the
-// reason the savepoint gives for committing nothing on a switched reply.
+// kernel clears) and the reason the savepoint gives for committing
+// nothing on a switched reply. The text of a tool result is the model's
+// data and proves nothing about the copy. Without a settled savepoint the
+// fact is undetermined when neither place reports the switch: the denial
+// needs the settled savepoint.
 func (h *sessionHandle) report(c *console, run *host.Run, reply *agent.DoneEvent, prompt string,
-	saved host.SavepointResult, switched bool, kinds []string) {
-	if switched || run.Switched() || strings.Contains(saved.Reason, "switched lines") {
+	saved host.SavepointResult, saveErr error, kinds []string) {
+	switch {
+	case run.Switched() || strings.Contains(saved.Reason, "switched lines"):
 		c.printf("%s\n", host.ErrReplan.Error())
-	} else {
+	case !saved.Saved && saveErr != nil:
+		c.printf("line switch not determined: the run did not finish: %v\n", saveErr)
+	default:
 		c.printf("no line switch in this reply\n")
 	}
 	if confirmed(kinds, store.KindInputQueued) {
@@ -225,8 +229,11 @@ func (h *sessionHandle) report(c *console, run *host.Run, reply *agent.DoneEvent
 	}
 }
 
-// enteredHistory reports whether the history of the final reply holds
-// the prompt as a user message.
+// enteredHistory reports whether the round of the final reply opened with
+// the prompt: the prompt is the first user message after the last reply
+// before the round, ahead of any notice the round consumed, and an
+// earlier message that happens to hold the same text is another round's
+// record.
 //
 // The history proves that the record entered the thread; it does not
 // prove that the model received it (R20).
@@ -234,14 +241,21 @@ func enteredHistory(reply *agent.DoneEvent, prompt string) bool {
 	if reply == nil {
 		return false
 	}
-	for _, message := range reply.History {
-		if message.Role != llm.RoleUser {
-			continue
-		}
-		for _, block := range message.Content {
-			if text, ok := block.(*llm.TextBlock); ok && text.Text == prompt {
-				return true
-			}
+	history := reply.History
+	end := len(history)
+	for end > 0 && history[end-1].Role != llm.RoleUser {
+		end--
+	}
+	start := end
+	for start > 0 && history[start-1].Role == llm.RoleUser {
+		start--
+	}
+	if start == end {
+		return false
+	}
+	for _, block := range history[start].Content {
+		if text, ok := block.(*llm.TextBlock); ok && text.Text == prompt {
+			return true
 		}
 	}
 	return false

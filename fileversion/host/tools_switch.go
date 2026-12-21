@@ -46,8 +46,8 @@ import (
 	"github.com/dailz1/go-agent/tool"
 )
 
-// switchToolName is the name of the switch tool.
-const switchToolName = "switch_version"
+// SwitchToolName is the name of the switch tool.
+const SwitchToolName = "switch_version"
 
 // branchAwaiting is the answer of a registered branch intent.
 const branchAwaiting = "已登记，等待物化"
@@ -80,7 +80,7 @@ func NewSwitchTool(s *Session) tool.Tool {
 // still touches the workspace, so the guard of the round refuses the
 // call once the reply switched lines.
 func (s *Session) switchRegistration(caller []Registration) []Registration {
-	if registrationNamed(caller, switchToolName) {
+	if registrationNamed(caller, SwitchToolName) {
 		return nil
 	}
 	limits := DefaultQueryLimits()
@@ -103,7 +103,7 @@ type switchTool struct {
 // Info announces the tool.
 func (t *switchTool) Info() tool.ToolInfo {
 	return tool.ToolInfo{
-		Name:             switchToolName,
+		Name:             SwitchToolName,
 		Description:      "switches the project to a historical version, rolls one file back from a donor version, or registers a directory branch intent; every mode needs the owner's approval of the exact plan",
 		Parameters:       switchVersionSchema(),
 		RequiresApproval: true,
@@ -164,7 +164,7 @@ func switchRefusalMessage(err error) string {
 	case errors.Is(err, fileversion.ErrGenerationChanged):
 		return "the switch_version call names a generation the copy left behind"
 	default:
-		return queryRefusalMessage(switchToolName, err)
+		return queryRefusalMessage(SwitchToolName, err)
 	}
 }
 
@@ -194,7 +194,7 @@ func parseSwitchArgs(args json.RawMessage) (switchArgs, error) {
 	}
 	if err := json.Unmarshal(args, &raw); err != nil {
 		return switchArgs{}, fmt.Errorf("fileversion/host: the arguments of the %s call are no JSON object: %w",
-			switchToolName, fileversion.ErrInvalid)
+			SwitchToolName, fileversion.ErrInvalid)
 	}
 	mode := raw.Mode
 	if mode == "" {
@@ -203,7 +203,7 @@ func parseSwitchArgs(args json.RawMessage) (switchArgs, error) {
 	switch mode {
 	case switchModeSwitch, switchModeRollback, switchModeBranch:
 	default:
-		return switchArgs{}, fmt.Errorf("fileversion/host: the %s call names the unknown mode %q: %w", switchToolName, mode, fileversion.ErrInvalid)
+		return switchArgs{}, fmt.Errorf("fileversion/host: the %s call names the unknown mode %q: %w", SwitchToolName, mode, fileversion.ErrInvalid)
 	}
 	node, err := parseQueryNode(raw.Node)
 	if err != nil {
@@ -219,7 +219,7 @@ func parseSwitchArgs(args json.RawMessage) (switchArgs, error) {
 		request = switchArgs{Mode: mode, Node: node, Line: fileversion.LineID(raw.Line), Action: selection.Action, Path: selection.Path, Route: selection.Route, NewLineName: selection.NewLineName}
 	case switchModeRollback:
 		if strings.TrimSpace(raw.Path) == "" {
-			return switchArgs{}, fmt.Errorf("fileversion/host: the %s call names no path to roll back: %w", switchToolName, fileversion.ErrInvalid)
+			return switchArgs{}, fmt.Errorf("fileversion/host: the %s call names no path to roll back: %w", SwitchToolName, fileversion.ErrInvalid)
 		}
 		request = switchArgs{Mode: mode, Node: node, Line: fileversion.LineID(raw.Line), Path: raw.Path}
 	case switchModeBranch:
@@ -280,9 +280,9 @@ func (t *switchTool) run(ctx context.Context, permit *switchPermit, request swit
 		}
 		permit.run.rememberBranchIntent(operation)
 		return fmt.Sprintf("%s\nintent %s\ndestination %s\n", branchAwaiting,
-			escapePath(intent.IntentID), escapePath(intent.Plan.Destination.CanonicalPath)), nil
+			EscapePath(intent.IntentID), EscapePath(intent.Plan.Destination.CanonicalPath)), nil
 	}
-	return "", fmt.Errorf("fileversion/host: the %s call names the unknown mode %q: %w", switchToolName, request.Mode, fileversion.ErrInvalid)
+	return "", fmt.Errorf("fileversion/host: the %s call names the unknown mode %q: %w", SwitchToolName, request.Mode, fileversion.ErrInvalid)
 }
 
 // resolveTarget resolves the version the call names into a position on
@@ -293,7 +293,7 @@ func (t *switchTool) resolveTarget(ctx context.Context, lane *switchLane, reques
 		line = lane.base.LineID
 	}
 	if request.Node == 0 && request.Mode != switchModeSwitch {
-		return fileversion.VersionRef{}, fmt.Errorf("fileversion/host: the %s call names no version: %w", switchToolName, fileversion.ErrInvalid)
+		return fileversion.VersionRef{}, fmt.Errorf("fileversion/host: the %s call names no version: %w", SwitchToolName, fileversion.ErrInvalid)
 	}
 	return fileversion.VersionRef{LineID: line, NodeID: request.Node}, nil
 }
@@ -402,7 +402,7 @@ func (r *Run) approvalSwitch(info tool.ToolInfo, args json.RawMessage) bool {
 		}
 	}
 	preview := dry.preview(result, lane)
-	preview.Tool = switchToolName
+	preview.Tool = SwitchToolName
 	preview.Args = escapeArgs(copied)
 	preview.ArgBytes = len(copied)
 	preview.Registration = r.switchRegistrationID()
@@ -487,7 +487,7 @@ func (r *Run) rememberBranchIntent(operation fileversion.OperationID) {
 
 // switchRegistrationID returns the frozen identity of the switch tool.
 func (r *Run) switchRegistrationID() string {
-	if registration, ok := r.session.registrationOf(switchToolName); ok {
+	if registration, ok := r.session.registrationOf(SwitchToolName); ok {
 		return registration.ID
 	}
 	return ""
@@ -536,7 +536,7 @@ func (d *dryRun) preview(result StartResult, lane *switchLane) Preview {
 		preview.Source = d.branch.SourceV
 		preview.Target = d.branch.TargetV
 		preview.Plan = d.branch.Seal.Digest
-		preview.Targets = []string{escapePath(d.branch.Destination.CanonicalPath)}
+		preview.Targets = []string{EscapePath(d.branch.Destination.CanonicalPath)}
 	}
 	return preview
 }
@@ -577,7 +577,7 @@ func (d *dryRun) permit(r *Run, lane *switchLane, operation fileversion.Operatio
 		approval.Consent.Call = &fileversion.ToolCall{
 			Request:        grant.Request,
 			RegistrationID: registration,
-			ToolName:       switchToolName,
+			ToolName:       SwitchToolName,
 			ArgsByteLength: grant.ArgsByteLength,
 			ArgsSHA256:     grant.ArgsSHA256,
 		}
@@ -722,7 +722,7 @@ func (p *switchPermit) branchConsent(plan fileversion.BranchPlan) (fileversion.C
 		return fileversion.Consent{}, err
 	}
 	grant := p.branchGrant
-	call := fileversion.ToolCall{Request: grant.Request, RegistrationID: grant.RegistrationID, ToolName: switchToolName,
+	call := fileversion.ToolCall{Request: grant.Request, RegistrationID: grant.RegistrationID, ToolName: SwitchToolName,
 		ArgsByteLength: grant.ArgsByteLength, ArgsSHA256: grant.ArgsSHA256}
 	if p.branchCall != nil {
 		call = *p.branchCall

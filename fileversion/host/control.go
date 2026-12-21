@@ -528,7 +528,7 @@ func switchPreviewOf(plan fileversion.SwitchPlan) SwitchPreview {
 		if len(row.AllowedActions) > 0 {
 			action = strings.Join(row.AllowedActions, ",")
 		}
-		preview.Rows = append(preview.Rows, escapePath(row.Path)+"  "+action)
+		preview.Rows = append(preview.Rows, EscapePath(row.Path)+"  "+action)
 	}
 	preview.HandEdits = escapePaths(plan.HandEdits)
 	return preview
@@ -786,7 +786,7 @@ func (l *switchLane) branch(ctx context.Context, req fileversion.BranchRequest, 
 			Destination: plan.Destination.CanonicalPath,
 		}
 		for _, row := range plan.Rows {
-			preview.Rows = append(preview.Rows, escapePath(row.Path))
+			preview.Rows = append(preview.Rows, EscapePath(row.Path))
 		}
 		decision, err := confirm(preview)
 		if err != nil {

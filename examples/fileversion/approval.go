@@ -176,18 +176,28 @@ type planCall struct {
 	// switch of the whole tree.
 	path string
 
-	// content is the complete new content of the path of an edit.
+	// content is the complete new content of the path of an edit; an
+	// empty content is a complete content.
 	content string
+
+	// hasContent says the call is an edit, so its new state is the content
+	// whatever the content holds.
+	hasContent bool
 
 	// node is the target version of a switch, in its display form.
 	node string
 }
 
-// parsePlanCall reads the arguments of an edit or a switch call.
-func parsePlanCall(args json.RawMessage) planCall {
+// parsePlanCall reads the arguments of a call by the tool the preview
+// names: an edit carries a path and its complete content, an empty
+// content included; a switch or a rollback carries a node and a path of
+// the target version, and a stray content field means nothing there.
+func parsePlanCall(args json.RawMessage, tool string) planCall {
 	var call planCall
-	if path, content, err := parseEditArgs(args); err == nil && path != "" {
-		call.path, call.content = path, content
+	if tool == editToolName {
+		if path, content, err := parseEditArgs(args); err == nil && path != "" {
+			call.path, call.content, call.hasContent = path, content, true
+		}
 		return call
 	}
 	var raw struct {
@@ -200,8 +210,9 @@ func parsePlanCall(args json.RawMessage) planCall {
 }
 
 // approvalPlan renders the exact plan of one call from its preview, its
-// arguments and the trusted read of the run. Every path the text carries
-// is escaped by the host already.
+// arguments and the trusted read of the run. The targets of the preview
+// are escaped by the host; the path the arguments name is escaped here,
+// because it is the model's text too.
 //
 // A target of the preview is either a path (a known-target call) or a
 // sealed row of a switch, which the host renders as the path, two
@@ -209,7 +220,9 @@ func parsePlanCall(args json.RawMessage) planCall {
 // the trusted read of the run, and the new state is what the call would
 // write: the content of the edit, the size in the target version of a
 // switch, or the old state itself for an approved path the call leaves
-// alone.
+// alone. The path the call names is escaped for the text and read back
+// raw; a sealed row arrives escaped, so a sealed path that needed an
+// escape is read back as its escape and shows the actions alone.
 func approvalPlan(ctx context.Context, p host.Preview, args json.RawMessage, plan planSource) string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "tool: %s  registration: %s\n", p.Tool, p.Registration)
@@ -220,41 +233,64 @@ func approvalPlan(ctx context.Context, p host.Preview, args json.RawMessage, pla
 	}
 	out.WriteString("\n")
 	fmt.Fprintf(&out, "plan digest: %s  expires: %s\n", p.Plan, p.Expires.UTC().Format("2006-01-02T15:04:05Z"))
-	call := parsePlanCall(args)
+	call := parsePlanCall(args, p.Tool)
+	escapedCall := host.EscapePath(call.path)
+	sealed := p.Tool == host.SwitchToolName
 	listed := map[string]bool{}
 	for _, target := range p.Targets {
-		path, actions := splitSealedRow(target)
+		path, actions := target, ""
+		if sealed {
+			path, actions = splitSealedRow(target)
+		}
 		listed[path] = true
-		fmt.Fprintf(&out, "  %s\n", renderRow(ctx, plan, call, path, actions))
+		// A row that names the path of the call is read back as that raw
+		// path; a sealed row that needed an escape is read back from its
+		// escape, which the host writes in the spelling of a Go string, and
+		// shows its actions alone when the escape does not decode.
+		isCallPath := escapedCall != "" && escapedCall == path
+		rawPath := path
+		switch {
+		case isCallPath:
+			rawPath = call.path
+		case host.EscapePath(path) != path:
+			if raw, err := strconv.Unquote("\"" + path + "\""); err == nil {
+				rawPath = raw
+			} else {
+				rawPath = ""
+			}
+		}
+		fmt.Fprintf(&out, "  %s\n", renderRow(ctx, plan, call, path, rawPath, actions, isCallPath))
 	}
-	if call.path != "" && !listed[call.path] {
-		fmt.Fprintf(&out, "  %s\n", renderRow(ctx, plan, call, call.path, ""))
+	if escapedCall != "" && !listed[escapedCall] {
+		fmt.Fprintf(&out, "  %s\n", renderRow(ctx, plan, call, escapedCall, call.path, "", true))
 	}
 	fmt.Fprintf(&out, "arguments (%d bytes): %s\n", p.ArgBytes, p.Args)
 	return out.String()
 }
 
 // splitSealedRow splits a sealed row of a switch preview into its path
-// and the actions the row admits. A plain path admits whatever the
-// trusted read finds.
+// and the actions the row admits. The host joins the actions with commas,
+// so the last two spaces separate them from a path that may itself hold
+// two spaces. A plain path admits whatever the trusted read finds.
 func splitSealedRow(target string) (string, string) {
-	if path, actions, found := strings.Cut(target, "  "); found {
-		return path, actions
+	if at := strings.LastIndex(target, "  "); at >= 0 {
+		return target[:at], target[at+2:]
 	}
 	return target, ""
 }
 
 // renderRow is one path of the plan: its action, the size of its old
 // state from the trusted read, and the size of its new state from the
-// call.
-func renderRow(ctx context.Context, plan planSource, call planCall, path, actions string) string {
+// call; path is the text shown, rawPath the path read back, and
+// isCallPath says the row is the path the call names.
+func renderRow(ctx context.Context, plan planSource, call planCall, path, rawPath, actions string, isCallPath bool) string {
 	action, oldSize, newSize := actions, "?", "?"
-	if plan != nil {
-		read, err := plan.readPath(ctx, path)
+	if plan != nil && rawPath != "" {
+		read, err := plan.readPath(ctx, rawPath)
 		switch {
 		case err != nil:
 			if action == "" {
-				action = "replace (unreadable: " + err.Error() + ")"
+				action = "replace (unreadable: " + host.EscapePath(err.Error()) + ")"
 			}
 		case read.Absent:
 			oldSize = "0"
@@ -274,10 +310,10 @@ func renderRow(ctx context.Context, plan planSource, call planCall, path, action
 		action = "replace"
 	}
 	switch {
-	case call.path == path && call.content != "":
+	case isCallPath && call.hasContent:
 		newSize = strconv.Itoa(len(call.content))
-	case call.node != "" && (call.path == "" || call.path == path):
-		newSize = sizeInVersion(ctx, plan, call.node, path)
+	case call.node != "" && (call.path == "" || isCallPath) && rawPath != "":
+		newSize = sizeInVersion(ctx, plan, call.node, rawPath)
 	case oldSize != "?":
 		newSize = oldSize
 	}

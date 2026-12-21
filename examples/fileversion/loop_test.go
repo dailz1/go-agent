@@ -27,7 +27,7 @@ func TestReportPrintsTheFactsApart(t *testing.T) {
 	example.records.note(store.KindInputQueued)
 	reply := &agent.DoneEvent{History: []llm.Message{llm.UserMessage("hello"), llm.AssistantMessage("done")}}
 	example.handle.report(newConsole(strings.NewReader(""), out), run, reply, "hello",
-		host.SavepointResult{Saved: true, Node: 2, Line: 1}, false, example.records.take())
+		host.SavepointResult{Saved: true, Node: 2, Line: 1}, nil, example.records.take())
 	want := []string{
 		"no line switch in this reply\n",
 		"队列记录已落盘\n",
@@ -46,7 +46,7 @@ func TestReportPrintsTheFactsApart(t *testing.T) {
 	// history says both.
 	var second bytes.Buffer
 	example.handle.report(newConsole(strings.NewReader(""), &second), run, &agent.DoneEvent{History: nil}, "hello",
-		host.SavepointResult{Reason: "no change"}, false, nil)
+		host.SavepointResult{Reason: "no change"}, nil, nil)
 	for _, fact := range []string{"no queued input record in this run\n", "the prompt did not enter the history\n", "no savepoint: no change\n"} {
 		if !strings.Contains(second.String(), fact) {
 			t.Fatalf("the second wrap-up lacks %q:\n%s", fact, second.String())
@@ -55,32 +55,33 @@ func TestReportPrintsTheFactsApart(t *testing.T) {
 }
 
 // TestReportPrintsTheCommittedSwitch checks the switched fact of a round
-// that switched lines: the flag of the round was cleared by the next
-// direct request, the tool result carried the switch text, and the
-// savepoint gave the switched reply as its reason. Each source alone
-// prints the fact; none of them prints the denial.
+// that switched lines: the flag of the round and the reason the
+// savepoint gave. Each source alone prints the fact; neither prints the
+// denial.
 func TestReportPrintsTheCommittedSwitch(t *testing.T) {
 	f := newFixture(t, 0)
-	example, out := f.open(t, "")
-	run, err := example.session.NewRun(host.RunRequest{ThreadID: "th", Input: "hello"})
-	if err != nil {
-		t.Fatalf("NewRun: %v", err)
-	}
+	example, _ := f.open(t, "")
 	for name, source := range map[string]struct {
-		switched bool
-		reason   string
+		marked bool
+		reason string
 	}{
-		"tool result":      {switched: true},
+		"run flag":         {marked: true},
 		"savepoint reason": {reason: "a reply switched lines: the switch commit is the file side of the run"},
 	} {
+		run, err := example.session.NewRun(host.RunRequest{ThreadID: "th", Input: "hello"})
+		if err != nil {
+			t.Fatalf("NewRun: %v", err)
+		}
+		if source.marked {
+			run.MarkSwitched(1)
+		}
 		var out strings.Builder
 		example.handle.report(newConsole(strings.NewReader(""), &out), run, nil, "hello",
-			host.SavepointResult{Reason: source.reason}, source.switched, nil)
+			host.SavepointResult{Reason: source.reason}, nil, nil)
 		if !strings.Contains(out.String(), host.ErrReplan.Error()+"\n") || strings.Contains(out.String(), "no line switch") {
 			t.Fatalf("%s: the wrap-up denies the committed switch:\n%s", name, out.String())
 		}
 	}
-	_ = out
 }
 
 // TestEnteredHistoryReadsTheUserMessage checks the history check alone.

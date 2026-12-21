@@ -333,11 +333,11 @@ func (t *queryTool) versionOperation(ctx context.Context, args json.RawMessage) 
 func (t *queryTool) versionsResult(page fileversion.VersionPage) *tool.ToolResult {
 	var out strings.Builder
 	fmt.Fprintf(&out, "line %d of copy %s at generation %d\n",
-		page.Line, escapePath(page.Copy), page.Generation)
+		page.Line, EscapePath(page.Copy), page.Generation)
 	for _, version := range page.Versions {
 		out.WriteString(version.Node.String())
 		if version.Description != "" {
-			fmt.Fprintf(&out, "  %s", escapePath(version.Description))
+			fmt.Fprintf(&out, "  %s", EscapePath(version.Description))
 			if version.DescriptionTruncated {
 				out.WriteString(" (truncated)")
 			}
@@ -372,7 +372,7 @@ func (t *queryTool) versionsResult(page fileversion.VersionPage) *tool.ToolResul
 func (t *queryTool) contentResult(content fileversion.VersionContent) *tool.ToolResult {
 	var out strings.Builder
 	fmt.Fprintf(&out, "%s %s: %d bytes",
-		content.Node.String(), escapePath(content.Path), content.Size)
+		content.Node.String(), EscapePath(content.Path), content.Size)
 	if content.Binary {
 		out.WriteString("\nbinary content: the bytes are not shown\n")
 		return t.result(out.String())
@@ -389,17 +389,17 @@ func (t *queryTool) contentResult(content fileversion.VersionContent) *tool.Tool
 // resolvedResult renders the identity a short status names.
 func (t *queryTool) resolvedResult(resolved fileversion.ResolvedIDs) *tool.ToolResult {
 	var out strings.Builder
-	fmt.Fprintf(&out, "copy %s\n", escapePath(resolved.Copy))
+	fmt.Fprintf(&out, "copy %s\n", EscapePath(resolved.Copy))
 	fmt.Fprintf(&out, "generation %d, line %d", resolved.Generation, resolved.Line)
 	if resolved.LineName != "" {
-		fmt.Fprintf(&out, " (%s)", escapePath(resolved.LineName))
+		fmt.Fprintf(&out, " (%s)", EscapePath(resolved.LineName))
 		if resolved.LineNameTruncated {
 			out.WriteString(" (truncated)")
 		}
 	}
 	fmt.Fprintf(&out, ", node %s\n", resolved.Node.String())
 	if resolved.Description != "" {
-		fmt.Fprintf(&out, "description: %s", escapePath(resolved.Description))
+		fmt.Fprintf(&out, "description: %s", EscapePath(resolved.Description))
 		if resolved.DescriptionTruncated {
 			out.WriteString(" (truncated)")
 		}
@@ -423,12 +423,12 @@ func (t *queryTool) resolvedResult(resolved fileversion.ResolvedIDs) *tool.ToolR
 // operationResult renders the details of one operation.
 func (t *queryTool) operationResult(status fileversion.OperationStatus) *tool.ToolResult {
 	var out strings.Builder
-	fmt.Fprintf(&out, "operation %s\n", escapePath(string(status.ID)))
+	fmt.Fprintf(&out, "operation %s\n", EscapePath(string(status.ID)))
 	if len(status.Kinds) > 0 {
 		fmt.Fprintf(&out, "kinds: %s\n", strings.Join(status.Kinds, ", "))
 	}
 	if status.Kind != "" {
-		fmt.Fprintf(&out, "kind: %s\n", escapePath(status.Kind))
+		fmt.Fprintf(&out, "kind: %s\n", EscapePath(status.Kind))
 	}
 	fmt.Fprintf(&out, "sequence %d\n", status.Seq)
 	if status.Done {
@@ -438,7 +438,7 @@ func (t *queryTool) operationResult(status fileversion.OperationStatus) *tool.To
 		out.WriteString("pending: the operation still holds references\n")
 	}
 	if status.Reason != "" {
-		fmt.Fprintf(&out, "reason: %s\n", escapePath(status.Reason))
+		fmt.Fprintf(&out, "reason: %s\n", EscapePath(status.Reason))
 	}
 	return t.result(out.String())
 }
@@ -511,7 +511,7 @@ func parseQueryNode(text string) (fileversion.NodeID, error) {
 func escapePathList(paths []string) string {
 	escaped := make([]string, 0, len(paths))
 	for _, path := range paths {
-		escaped = append(escaped, escapePath(path))
+		escaped = append(escaped, EscapePath(path))
 	}
 	return strings.Join(escaped, ", ")
 }

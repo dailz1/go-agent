@@ -175,8 +175,30 @@ func (w *Workspace) CloseObligation(ctx context.Context, req CloseObligationRequ
 			SessionProof:     req.SessionProof,
 			RedirectComplete: redirectCompleteOf(req.Redirect),
 		}
+		askBytes, err := encodeCanonical(ask)
+		if err != nil {
+			return fmt.Errorf("fileversion: encode the closing ask: %w", err)
+		}
+		// The retry of a recorded closing answers with its receipt: the
+		// duty is finished by then and the checks below would refuse it.
+		if prior, err := idx.lookupReceipt(string(req.Operation), "obligation_finish", "obligation_finish", askBytes); err != nil {
+			return err
+		} else if prior.seq != 0 {
+			return nil
+		}
+		obligation, open := idx.ext.obligations[string(req.Obligation)]
+		if !open || obligation.Finished {
+			return fmt.Errorf("fileversion: the duty %q is not open: %w", req.Obligation, ErrNotFound)
+		}
+		// The holder that holds the duty closes it: a stale holder of an
+		// earlier epoch releases nothing, the same rule the savepoint and
+		// the redirect completion apply.
+		if obligation.Owner != req.Owner {
+			return fmt.Errorf("fileversion: the duty %q belongs to the holder %q at the epoch %d: %w",
+				req.Obligation, obligation.Owner.HolderID, obligation.Owner.ClaimEpoch, ErrInvalid)
+		}
 		out := &ObligationFinishOut{AtUTCns: timeNow().UnixNano()}
-		_, _, err := w.appendRunRecord(req.Operation, "obligation_finish", ask, out)
+		_, _, err = w.appendRunRecord(req.Operation, "obligation_finish", ask, out)
 		return err
 	})
 	return err

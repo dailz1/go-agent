@@ -575,6 +575,20 @@ func branchDestination(branches, leaf string) (Destination, error) {
 	}, nil
 }
 
+// lineOfCommit returns the line and the node the commit of the operation
+// installed, and whether that commit is recorded at all.
+func (idx *index) lineOfCommit(op string) (LineID, NodeID, bool) {
+	stored, ok := idx.receipts[receiptKey{op, stepCommit}]
+	if !ok {
+		return 0, 0, false
+	}
+	out, err := nodeOutOf(stored.out)
+	if err != nil {
+		return 0, 0, false
+	}
+	return out.Line, out.ID, true
+}
+
 // branchLineNameTaken reports whether the name of the new line is held by
 // a live line or by the request of another operation. The request of
 // this operation holds the name privately until the completion opens the
@@ -1511,8 +1525,27 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 		if target == nil || target.deleted {
 			return fmt.Errorf("fileversion: the target %v of the intent %q is not alive: %w", ask.TargetV.NodeID, op, ErrNotFound)
 		}
-		if taken, where := branchLineNameTaken(idx, string(op), ask.NewLineName); taken {
-			return fmt.Errorf("fileversion: the line name %q is taken by %s: %w", ask.NewLineName, where, ErrLineNameTaken)
+		// The name the intent reserved is free, unless this operation itself
+		// still owns the line it committed: a retry after the cut that
+		// follows the line commit finds that line installed under the name
+		// and must reach the idempotent commit instead of being refused as
+		// a taken name. A line renamed away since no longer holds the name:
+		// the name is checked again like any other, and a retry that would
+		// reach the completion with a line of another name is refused here
+		// instead of as a corrupt completion record.
+		if line, node, ours := idx.lineOfCommit(string(op) + ":line"); !ours || line != idx.names[ask.NewLineName] {
+			if taken, where := branchLineNameTaken(idx, string(op), ask.NewLineName); taken {
+				return fmt.Errorf("fileversion: the line name %q is taken by %s: %w", ask.NewLineName, where, ErrLineNameTaken)
+			}
+			if ours {
+				return fmt.Errorf("fileversion: the line %v of the operation no longer holds the name %q: %w",
+					line, ask.NewLineName, ErrInvalid)
+			}
+		} else if head := idx.lines[line].Head; head != node {
+			// A node committed on the new line after the cut moved its head
+			// past the node the completion expects to publish.
+			return fmt.Errorf("fileversion: the line %v of the operation advanced from node %v to %v after the cut: %w",
+				line, node, head, ErrLineAdvanced)
 		}
 		prepared.node = ask.TargetV.NodeID
 		prepared.tree = target.root.String()

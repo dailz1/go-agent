@@ -33,12 +33,12 @@ go run ./examples/fileversion run -workspace DIR [options]
 
 会话在构造 agent 之前冻结本次运行的工具：已知目标的 `edit_file`、受限的 `shell`、一次性的 `codemode`，以及经会话加入的五个版本工具（`list_versions`、`read_version`、`resolve_version_ids`、`version_operation`、`switch_version`）。每次写入都要 owner 批准：程序打印确切的计划（路径、动作、旧与新状态的大小、源与目标版本、已捕获的手改清单）并读入一行；`y` 表示批准。
 
-每一轮的收尾把三项观察分开显示，都由本示例自己算出，比 host 自己的报告弱：本轮某个工具结果里是否出现换线文本（`ErrReplan`，按子串匹配）、运行报告了换线，或保存点的原因写明回复已换线；本示例的 `SyncThreadRecord` 包装器在本次运行中是否确认过一条 `input_queued` 记录；最终回复的历史里是否有一条等于提示词的 user 消息。即使迭代被中断，也会等本轮的保存点提交。
+每一轮的收尾把三项观察分开显示，都由本示例自己算出，比 host 自己的报告弱：运行是否报告了换线，或保存点的原因写明回复已换线；本示例的 `SyncThreadRecord` 包装器在本次运行中是否确认过一条 `input_queued` 记录；最终回复的历史是否以提示词作为最后一条 user 消息。即使迭代被中断，也会等本轮的保存点提交。
 
 ## 一次会话的步骤
 
 1. 先引导工程，再持有会话库，再打开会话。第一次 `run -workspace DIR` 创建版本库、打开工作区（先打开版本库，再取根登记锁并在其下把物理根登记进 `-registry`，然后依次取按副本号排序的副本锁与项目锁）并提交第一个版本；之后 `run` 才取 `-store DIR` 的进程所有权，`host.Open` 在该所有权下再次打开工作区。
-2. 看账本。账本里有待决工作或未关闭的义务——一轮中途被 kill 或崩溃留下的就是——时 `run` 照常启动：`host.Open` 吞下 `recovery required`，把会话打开成只用于恢复的句柄并照常构造 agent，`run` 进入提示符。之后这个会话的每条提示都被拒绝，打印「the session recovers; run Recover and settle its decisions first」，直到有客户端调用 `fileversion/host` 的 `Session.Recover`——没有别的待决项时它解除封锁；被 kill 的运行留下的孤儿义务由下一次被接纳的运行接管并收尾。本示例自己不调用，所以用 `/quit` 离开——义务仍未关闭时会话关闭被拒，示例以 1 退出——用会调用 `Recover` 的客户端结算后再运行。这行拒绝要等满两分钟的保存点等待（`savepointTimeout`）才出现：即使运行在开始前就被拒绝，示例仍会等本轮的收尾工作，`WaitSaved` 要等这次等待结束才返回。中断不属于这种情况：收尾会等在途这一轮的保存点。
+2. 看账本。账本里有待决工作或未关闭的义务——一轮中途被 kill 或崩溃留下的就是——时 `run` 照常启动：`host.Open` 吞下 `recovery required`，把会话打开成只用于恢复的句柄并照常构造 agent，`run` 进入提示符。之后这个会话的每条提示都被拒绝，打印「the session recovers; run Recover and settle its decisions first」，直到有客户端调用 `fileversion/host` 的 `Session.Recover`——没有别的待决项时它解除封锁；被 kill 的运行留下的孤儿义务由下一次被接纳的运行接管并收尾。本示例自己不调用，所以用 `/quit` 离开——义务仍未关闭时会话关闭被拒，示例以 1 退出——用会调用 `Recover` 的客户端结算后再运行。拒绝行立刻打印：在 claim 处被拒的运行没有收尾工作可等，`WaitSaved` 立即返回拒绝原因。中断不属于这种情况：收尾会等在途这一轮的保存点。
 3. 先冻结工具，再构造 agent。`edit_file`、`shell` 与 `codemode` 三个登记连同策略在构造 agent 之前冻结；五个版本工具经会话加入。
 4. 接收提示。每个提示都是持久线程 `-thread` 上的一次受管运行：轮首扫描与模型调用并行，每次写入都经打印出的计划批准，收尾把三项观察分开显示（算法见「运行」一节）以及保存点。本示例自己不入队任何 steering 输入，因此「队列记录已确认」这一项只有在内核层面的客户端写入过时才会观察到。
 5. 用 `/quit` 或中断离开。会话关闭——仍欠义务时以 `ErrPendingWork` 拒绝，示例随即以 1 退出——会话库的所有权释放；版本库、登记表与会话库留在工作区旁边，供下一次运行使用。

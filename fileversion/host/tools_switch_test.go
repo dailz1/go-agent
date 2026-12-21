@@ -123,7 +123,7 @@ func newControlFixture(t *testing.T, provider llm.Provider, registrations []Regi
 // switchProvider is the provider of the model path: the first call asks
 // the switch tool, the second ends the reply.
 func switchProvider(args string) *approvalProvider {
-	return &approvalProvider{name: switchToolName, args: json.RawMessage(args)}
+	return &approvalProvider{name: SwitchToolName, args: json.RawMessage(args)}
 }
 
 // copyIsAt holds that the copy of the fixture shows a node at a
@@ -229,7 +229,7 @@ func TestSwitchToolRequiresApprovalAndExactPlan(t *testing.T) {
 		if !NewSwitchTool(f.session).Info().RequiresApproval {
 			t.Fatal("the switch tool does not announce that it needs an approval")
 		}
-		registration, ok := f.session.registrationOf(switchToolName)
+		registration, ok := f.session.registrationOf(SwitchToolName)
 		if !ok {
 			t.Fatal("the switch tool is not frozen in the registrations of the session")
 		}
@@ -273,7 +273,7 @@ func TestSwitchToolRequiresApprovalAndExactPlan(t *testing.T) {
 			t.Fatalf("the owner saw %d previews, want exactly one", len(previews))
 		}
 		preview := previews[0]
-		if preview.Tool != switchToolName || preview.Target != (fileversion.VersionRef{LineID: f.line, NodeID: f.target}) ||
+		if preview.Tool != SwitchToolName || preview.Target != (fileversion.VersionRef{LineID: f.line, NodeID: f.target}) ||
 			preview.Source != (fileversion.VersionRef{LineID: f.line, NodeID: f.head}) || preview.Plan == "" {
 			t.Fatalf("the preview names %v, want the switch tool with the head as the source and the target", preview)
 		}
@@ -491,7 +491,7 @@ func TestSwitchToolRefusedInNestedExecution(t *testing.T) {
 			MaxOutputBytes: 1024, Stopper: stopper, Writes: &fakeWriteGate{},
 		}}},
 		func(info tool.ToolInfo, _ json.RawMessage) bool {
-			if info.Name == switchToolName {
+			if info.Name == SwitchToolName {
 				asked++
 			}
 			return true
@@ -526,7 +526,7 @@ func (c *nestedCaller) Info() tool.ToolInfo {
 
 func (c *nestedCaller) Execute(ctx context.Context, _ json.RawMessage) (*tool.ToolResult, error) {
 	run := c.run
-	registration, ok := run.session.registrationOf(switchToolName)
+	registration, ok := run.session.registrationOf(SwitchToolName)
 	if !ok {
 		return tool.NewErrorResult("the switch tool is not frozen"), nil
 	}

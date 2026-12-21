@@ -216,7 +216,7 @@ func TestModelBranchIntentHandsOffAfterSave(t *testing.T) {
 		f.siteIs(t, "two")
 	})
 	t.Run("two intents are both handed over", func(t *testing.T) {
-		provider := &multiProvider{name: switchToolName, calls: []string{
+		provider := &multiProvider{name: SwitchToolName, calls: []string{
 			`{"mode":"branch","node":"2","leaf":"model-b"}`, `{"mode":"branch","node":"2","leaf":"model-c"}`,
 		}}
 		f := newControlFixture(t, provider, nil, func(tool.ToolInfo, json.RawMessage) bool { return true })
@@ -291,7 +291,7 @@ func TestUIInterfaceOperationKeepsTheCloseFailure(t *testing.T) {
 // save, and the intent stays in its intent stage for the recovery lane.
 func TestModelBranchIntentInASwitchedRunIsNotHandedOver(t *testing.T) {
 	ctx := t.Context()
-	provider := &multiProvider{name: switchToolName, calls: []string{
+	provider := &multiProvider{name: SwitchToolName, calls: []string{
 		`{"mode":"branch","node":"2","leaf":"switched-run"}`, `{"mode":"switch","node":"1"}`,
 	}}
 	f := newControlFixture(t, provider, nil, func(tool.ToolInfo, json.RawMessage) bool { return true })
@@ -321,7 +321,7 @@ func TestModelBranchIntentInASwitchedRunIsNotHandedOver(t *testing.T) {
 // withdrawn under its own identifier, and a retry that reused it would
 // meet the cancelled request and never reach the owner again.
 func TestModelSwitchRetryAfterRefusalPlansAFreshOperation(t *testing.T) {
-	provider := &multiProvider{name: switchToolName, calls: []string{
+	provider := &multiProvider{name: SwitchToolName, calls: []string{
 		`{"mode":"switch","node":"1"}`, `{"mode":"switch","node":"1"}`,
 	}}
 	asked := 0

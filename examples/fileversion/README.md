@@ -74,13 +74,12 @@ source and target version, the captured manual edits) and one line is
 read; `y` approves.
 
 The wrap-up of every round prints three observations apart, each computed
-by this example and weaker than the host's own report: whether a tool
-result of the round carried the switched-lines text (`ErrReplan`, matched
-as a substring), the run reports a switch or the savepoint reason says
-the reply switched lines; whether this example's
-`SyncThreadRecord` wrapper confirmed an `input_queued` record during the
-run; and whether the final reply's history holds the prompt as a user
-message. The savepoint of the round is waited for even after an interrupt.
+by this example and weaker than the host's own report: whether the run
+reports a switch or the savepoint reason says the reply switched lines;
+whether this example's `SyncThreadRecord` wrapper confirmed an
+`input_queued` record during the run; and whether the final reply's
+history ends with the prompt as its last user message. The savepoint of
+the round is waited for even after an interrupt.
 
 ## Steps of a session
 
@@ -104,11 +103,10 @@ message. The savepoint of the round is waited for even after an interrupt.
    run. This example does not call `Recover`, so leave with `/quit` — the
    close is refused while the duty is still owed and the example exits
    with 1 — settle with a client that calls `Recover`, and run again. The
-   refusal line appears only after the two-minute savepoint wait
-   (`savepointTimeout`): the example waits for the finishing work of the
-   round even when the run was refused before it started, and `WaitSaved`
-   returns only when that wait ends. An interrupt is not such a case:
-   the wrap-up waits for the savepoint of the round in flight.
+   refusal is printed at once: a run refused at its claim has no finishing
+   work to wait for, so `WaitSaved` returns the refusal immediately. An
+   interrupt is not such a case: the wrap-up waits for the savepoint of the
+   round in flight.
 3. Freeze the tools, then build the agent. The `edit_file`, `shell` and
    `codemode` registrations are frozen with their policies before the
    agent is built; the five version tools come through the session.

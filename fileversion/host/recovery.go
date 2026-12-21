@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/dailz1/go-agent/agent"
@@ -97,23 +98,42 @@ func (s *Session) Recover(ctx context.Context) (RecoveryReport, error) {
 	if err != nil {
 		return RecoveryReport{}, err
 	}
-	conflict, err := s.recoverRedirect(ctx, report.Steps)
+	first := report
+	conflict, walked, err := s.recoverRedirect(ctx, report.Steps)
 	if err != nil {
 		return recoveryReportOf(report, nil), err
 	}
-	if conflict == nil {
-		// The walk settled the redirect: the survey runs again so the
-		// report lists what the walk left.
+	if walked && conflict == nil {
+		// The walk settled the redirect: the lane runs again so the report
+		// lists what the walk left, and what the first pass settled stays
+		// listed.
 		if report, err = s.workspace.Recover(ctx, opts); err != nil {
 			return RecoveryReport{}, err
 		}
-		report.Advanced = append(report.Advanced, "redirect")
+		report.Advanced = mergeRecovered(first.Advanced, report.Advanced, "redirect")
 	}
 	out := recoveryReportOf(report, conflict)
 	s.mu.Lock()
 	s.recovering = out.Blocking
 	s.mu.Unlock()
 	return out, nil
+}
+
+// mergeRecovered lists the operations two recovery passes settled, each
+// once, and ends with the walk of the redirect when it ran.
+func mergeRecovered(first, second []string, extra string) []string {
+	out := make([]string, 0, len(first)+len(second)+1)
+	for _, group := range [][]string{first, second} {
+		for _, op := range group {
+			if !slices.Contains(out, op) {
+				out = append(out, op)
+			}
+		}
+	}
+	if extra != "" {
+		out = append(out, extra)
+	}
+	return out
 }
 
 // recoveryReportOf renders the report of the lane as the owner reads it.
@@ -145,8 +165,9 @@ func recoveryReportOf(report fileversion.RecoveryReport, conflict *RecoveryDecis
 // lane does not settle itself, and no live run of the session holds the
 // seat. The walk settles and confirms at W or P and stops at S: which lane
 // finishes a frozen S is an explicit decision the report carries. A
-// revision conflict at the settlement is returned as that decision.
-func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.RecoveryStep) (*RecoveryDecision, error) {
+// revision conflict at the settlement is returned as that decision. The
+// second value says whether a frozen redirect was walked at all.
+func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.RecoveryStep) (*RecoveryDecision, bool, error) {
 	var step *fileversion.RecoveryStep
 	for i := range steps {
 		if steps[i].Kind == "redirect_freeze" && steps[i].Action == fileversion.RecoveryAdvance {
@@ -154,12 +175,12 @@ func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.Recov
 		}
 	}
 	if step == nil || s.currentRun() != nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	for _, prerequisite := range step.Prerequisites {
 		for _, other := range steps {
 			if other.Op == prerequisite && other.Action != fileversion.RecoveryAdvance {
-				return nil, nil
+				return nil, false, nil
 			}
 		}
 	}
@@ -174,7 +195,7 @@ func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.Recov
 		return err
 	})
 	if err != nil || duty == nil {
-		return nil, err
+		return nil, false, err
 	}
 	var frozen *fileversion.RedirectState
 	for i := range states {
@@ -184,15 +205,15 @@ func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.Recov
 		}
 	}
 	if frozen == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	token, durable := s.recordedExitToken(ctx, *duty)
 	if frozen.Stage == fileversion.RedirectStageW && frozen.Token == nil && !durable {
-		return nil, nil
+		return nil, false, nil
 	}
 	run, err := s.coldRun(ctx, *frozen, *duty, token)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	lane := &redirectLane{session: s, request: RedirectRequest{Thread: s.thread}, run: run, state: *frozen}
 	defer lane.remember()
@@ -211,9 +232,9 @@ func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.Recov
 				DecisionID: "rv-" + fmt.Sprintf("%x", sha256.Sum256(append([]byte("redirect.settle\x00"+frozen.RedirectID+"\x00"), expected...)))[:24],
 				Kind:       fileversion.DecisionRedirectSettle, Expected: string(expected),
 				Report: fileversion.ReportNeedsDecision,
-			}, nil
+			}, true, nil
 		}
-		return nil, fmt.Errorf("fileversion/host: the redirect %q of the thread %q stays frozen: %w",
+		return nil, true, fmt.Errorf("fileversion/host: the redirect %q of the thread %q stays frozen: %w",
 			frozen.RedirectID, s.thread, err)
 	}
 	// The settlement and the confirmation are durable; the walk stops at S
@@ -221,7 +242,7 @@ func (s *Session) recoverRedirect(ctx context.Context, steps []fileversion.Recov
 	// survey reports.
 	redirectSeam(fileversion.RedirectStageS)
 	lane.release()
-	return nil, nil
+	return nil, true, nil
 }
 
 // abandon gives the seat of a cold run back when its walk stopped: the

@@ -74,7 +74,8 @@ type Run struct {
 	// establishMu serializes the establishment of the run.
 	establishMu sync.Mutex
 
-	// used reports that the run was started already.
+	// used reports that the one iteration of the run was consumed, by a
+	// start or by a refusal at the admission.
 	used bool
 
 	// established reports that the invocation entered the session.
@@ -208,6 +209,7 @@ func (r *Run) deriveStreamContext(ctx context.Context) (context.Context, context
 func (r *Run) Stream(ctx context.Context) iter.Seq2[agent.AgentEvent, error] {
 	return func(yield func(agent.AgentEvent, error) bool) {
 		if err := r.claim(); err != nil {
+			r.finishNotStarted(err)
 			yield(nil, err)
 			return
 		}
@@ -292,11 +294,6 @@ func (r *Run) Run(ctx context.Context) (*agent.RunResult, error) {
 				ThreadID:   done.ThreadID,
 			}
 		}
-	}
-	if !r.usedNow() {
-		// A run the admission refused never began: it has no finish to
-		// wait for, and the refusal is the answer.
-		return nil, failure
 	}
 	if _, err := r.WaitSaved(ctx); err != nil && failure == nil {
 		failure = err

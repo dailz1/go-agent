@@ -632,14 +632,14 @@ func TestPreviewEscapesPaths(t *testing.T) {
 	if !strings.Contains(rendered, `we\nird.txt`) {
 		t.Fatalf("the preview does not carry the escaped path: %s", rendered)
 	}
-	if escapePath(`qu"ote.txt`) != `qu\"ote.txt` {
-		t.Fatalf("the quote is escaped as %q", escapePath(`qu"ote.txt`))
+	if EscapePath(`qu"ote.txt`) != `qu\"ote.txt` {
+		t.Fatalf("the quote is escaped as %q", EscapePath(`qu"ote.txt`))
 	}
-	if escapePath("tab\there.txt") != `tab\there.txt` {
-		t.Fatalf("the tab is escaped as %q", escapePath("tab\there.txt"))
+	if EscapePath("tab\there.txt") != `tab\there.txt` {
+		t.Fatalf("the tab is escaped as %q", EscapePath("tab\there.txt"))
 	}
-	if escapePath(`back\slash.txt`) != `back\\slash.txt` {
-		t.Fatalf("the backslash is escaped as %q", escapePath(`back\slash.txt`))
+	if EscapePath(`back\slash.txt`) != `back\\slash.txt` {
+		t.Fatalf("the backslash is escaped as %q", EscapePath(`back\slash.txt`))
 	}
 }
 
