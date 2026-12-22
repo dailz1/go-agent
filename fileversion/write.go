@@ -167,6 +167,11 @@ func (w *Workspace) write(ctx context.Context, seat *Seat, req WriteRequest, act
 // interleave between the object and the record that roots it.
 func (w *Workspace) intentPhase(ctx context.Context, plan writePlan, req WriteRequest, temp *preparedTemp, candidate FileState, staged stagedCandidate) error {
 	return w.withProject(ctx, func(idx *index) error {
+		if req.laneGuard != nil {
+			if err := req.laneGuard(idx); err != nil {
+				return err
+			}
+		}
 		return w.appendIntent(plan, req, temp, candidate, staged)
 	})
 }

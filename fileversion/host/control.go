@@ -230,6 +230,14 @@ var (
 	planSwitch = func(ctx context.Context, seat *fileversion.Seat, req fileversion.SwitchRequest) (fileversion.SwitchPlan, error) {
 		return seat.PlanSwitch(ctx, req)
 	}
+	// applySwitch applies a planned switch at the seat.
+	applySwitch = func(ctx context.Context, seat *fileversion.Seat, req fileversion.SwitchApplyRequest) (fileversion.SwitchApplyOutcome, error) {
+		return seat.ApplySwitch(ctx, req)
+	}
+	// commitSwitch commits an applied switch at the seat.
+	commitSwitch = func(ctx context.Context, seat *fileversion.Seat, req fileversion.SwitchCommitRequest) (fileversion.SwitchCommitResult, error) {
+		return seat.CommitSwitch(ctx, req)
+	}
 	// rollbackFile rolls one file back at the seat.
 	rollbackFile = func(ctx context.Context, seat *fileversion.Seat, req fileversion.RollbackRequest,
 		approve func(fileversion.SwitchPlan) (fileversion.RollbackApproval, error)) (fileversion.RollbackResult, error) {
@@ -578,7 +586,7 @@ func (l *switchLane) run(ctx context.Context, op fileversion.OperationID, select
 	var outcome fileversion.SwitchApplyOutcome
 	err = l.session.withProject(func() error {
 		var err error
-		outcome, err = l.seat.ApplySwitch(ctx, fileversion.SwitchApplyRequest{
+		outcome, err = applySwitch(ctx, l.seat, fileversion.SwitchApplyRequest{
 			Seat:     l.seat,
 			Plan:     plan,
 			Grant:    approval.Grant,
@@ -589,12 +597,16 @@ func (l *switchLane) run(ctx context.Context, op fileversion.OperationID, select
 		return err
 	})
 	if err != nil {
+		// A prepared switch stays with the recovery lane.
+		if outcome.Prepared {
+			return fileversion.SwitchCommitResult{}, err
+		}
 		return fileversion.SwitchCommitResult{}, l.withdrawIfSoft(ctx, op, err)
 	}
 	var result fileversion.SwitchCommitResult
 	err = l.session.withProject(func() error {
 		var err error
-		result, err = l.seat.CommitSwitch(ctx, fileversion.SwitchCommitRequest{
+		result, err = commitSwitch(ctx, l.seat, fileversion.SwitchCommitRequest{
 			Seat:    l.seat,
 			Plan:    plan,
 			Apply:   outcome,
@@ -605,6 +617,10 @@ func (l *switchLane) run(ctx context.Context, op fileversion.OperationID, select
 		return err
 	})
 	if err != nil {
+		// A prepared switch stays with the recovery lane.
+		if outcome.Prepared {
+			return fileversion.SwitchCommitResult{}, err
+		}
 		return fileversion.SwitchCommitResult{}, l.withdrawIfSoft(ctx, op, err)
 	}
 	return result, nil

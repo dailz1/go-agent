@@ -55,7 +55,7 @@ func (idx *index) planOperationCancel(r record, ask *OperationCancelAsk, _ *Oper
 		if branch {
 			idx.ext.dirs[ask.OwnerRef.Op].Stage = "cancelled"
 		}
-		idx.releaseHolderOps("operation_cancel", ask.OwnerRef.Op, ask.OwnerRef.Op+":prepare")
+		idx.releaseHolderOps("operation_cancel", ask.OwnerRef.Op, ask.OwnerRef.Op+":prepare", ask.OwnerRef.Op+":handoff")
 		// A recorded direction is spent with the switch it directed: the
 		// release names the direction by the preparation it references.
 		for op, holder := range idx.ext.holders {

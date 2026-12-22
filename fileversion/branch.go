@@ -605,6 +605,9 @@ func branchLineNameTaken(idx *index, op, name string) (bool, string) {
 		if !ok {
 			continue
 		}
+		if operationCancelled(idx, OperationID(requestID)) {
+			continue
+		}
 		var ask SwitchRequestAsk
 		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
 			continue
@@ -625,11 +628,12 @@ func branchLineNameTaken(idx *index, op, name string) (bool, string) {
 // the completion, so it is public exactly when the copy is; the commit
 // is keyed by the operation, so a retry of an interrupted publication
 // finds the same node.
-func (w *Workspace) branchLine(ctx context.Context, op OperationID, name string, target NodeID) (NodeID, LineID, error) {
-	result, err := w.store.CommitNode(ctx, string(op)+":line", NodeRequest{
+func (w *Workspace) branchLine(ctx context.Context, op OperationID, name string, target NodeID,
+	precondition func(*index) error) (NodeID, LineID, error) {
+	result, err := w.store.commitNodeWith(ctx, string(op)+":line", NodeRequest{
 		NewLine: name, Parent: target,
 		Desc: Description{By: ByAuto, Text: "branch from v" + fmt.Sprint(target)},
-	})
+	}, precondition)
 	if err != nil {
 		return 0, 0, fmt.Errorf("fileversion: open the line of the branch: %w", err)
 	}
@@ -864,6 +868,11 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 				CopyCode:  out.CopyCode,
 			}
 			return nil
+		}
+		// The approval ran before this transaction: a cancellation it
+		// recorded stops the registration here.
+		if _, cancelled := idx.ext.records[recordKey(string(op)+":cancel", "operation_cancel")]; cancelled {
+			return fmt.Errorf("fileversion: the branch %q was cancelled: %w", op, ErrBranchCancelled)
 		}
 		if _, exists := idx.ext.copies[plan.NewCopyID]; exists {
 			return fmt.Errorf("fileversion: the copy %q is already registered: %w", plan.NewCopyID, ErrLineNameTaken)
@@ -1282,6 +1291,11 @@ func (w *Workspace) MaterializeBranch(ctx context.Context, req BranchMaterialize
 	if outcome, done, err := w.branchCompletion(ctx, req.Intent); done || err != nil {
 		return outcome, err
 	}
+	if err := w.store.withReadIndex(ctx, func(idx *index) error {
+		return checkBranchIntentExits(idx, req.Intent)
+	}); err != nil {
+		return BranchOutcome{}, err
+	}
 	prepared, err := w.prepareBranch(ctx, req, hint)
 	if err != nil {
 		return BranchOutcome{}, err
@@ -1601,6 +1615,9 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 		// the transaction that would record it, and never after it.
 		if _, cancelled := idx.ext.records[recordKey(string(op)+":cancel", "operation_cancel")]; cancelled {
 			return fmt.Errorf("fileversion: the branch %q was cancelled: %w", op, ErrBranchCancelled)
+		}
+		if err := checkBranchDutyExits(idx, &prepared.intent); err != nil {
+			return err
 		}
 		ask := &DirPrepareAsk{
 			Project:        w.project,
@@ -2513,7 +2530,8 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 	// exactly when the completion makes the copy public. The commit is
 	// keyed by the operation, so a retry of a publication interrupted
 	// here finds the same node.
-	node, line, err := w.branchLine(ctx, op, prepared.intent.NewLineName, prepared.node)
+	node, line, err := w.branchLine(ctx, op, prepared.intent.NewLineName, prepared.node,
+		func(idx *index) error { return checkBranchDutyExits(idx, &prepared.intent) })
 	if err != nil {
 		return BranchOutcome{}, err
 	}
@@ -2558,6 +2576,9 @@ func (w *Workspace) completeBranch(ctx context.Context, prepared branchPreparati
 		Writes:       writes,
 	}
 	err = w.withProject(ctx, func(idx *index) error {
+		if err := checkBranchDutyExits(idx, &prepared.intent); err != nil {
+			return err
+		}
 		if bind.DecisionFinish != nil {
 			// The directory decision completes with the directory: the
 			// conflict and the decision the intent answered are named.
@@ -2819,6 +2840,9 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 		if _, done := idx.ext.records[recordKey(string(req.Intent)+":complete", "dir_complete")]; done {
 			return fmt.Errorf("fileversion: the branch %q is complete: %w", req.Intent, ErrInvalid)
 		}
+		if err := checkOperationCancellable(idx, req.Intent); err != nil {
+			return err
+		}
 		intentInfo, ok := idx.ext.records[recordKey(string(req.Intent), "switch_request")]
 		if !ok {
 			return fmt.Errorf("fileversion: the branch %q has no request: %w", req.Intent, ErrNotFound)
@@ -2880,6 +2904,28 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 	})
 	if err != nil {
 		return RecordRef{}, err
+	}
+	if len(reserved) == 0 {
+		// A replay that finds the cancellation without its release, and a
+		// bare request whose reservation the first transaction never read,
+		// release what the operation still holds.
+		if err := w.withProject(ctx, func(idx *index) error {
+			if _, released := idx.ext.records[recordKey(string(req.Intent)+":release", "reserve_release")]; released {
+				return nil
+			}
+			stored, ok := idx.receipts[receiptKey{string(req.Intent) + ":reserve", "reserve"}]
+			if !ok {
+				return nil
+			}
+			var reserveOut ReserveOut
+			if err := decodeCanonicalShape(stored.out, &reserveOut); err != nil {
+				return err
+			}
+			reserved = reserveOut.ReservationIDs
+			return nil
+		}); err != nil {
+			return RecordRef{}, err
+		}
 	}
 	if len(reserved) == 0 {
 		return ref, nil

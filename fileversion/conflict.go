@@ -257,7 +257,7 @@ func checkConflictResolution(idx *index, project string, req ConflictResolution)
 	if !open {
 		// The conflict closed: the lane of a decision finished it.
 		if _, _, ok := findConflictDecision(idx, req.ConflictID, req.DecisionID); ok {
-			return nil, ConflictResolutionResult{DecisionID: req.DecisionID, Choice: req.Choice, Status: ConflictCompleted}, true, nil
+			return nil, ConflictResolutionResult{DecisionID: req.DecisionID, Choice: req.Choice, Status: closedConflictStatus(idx, req.ConflictID, req.DecisionID)}, true, nil
 		}
 		return nil, none, false, fmt.Errorf("fileversion: the conflict %q is not recorded: %w", req.ConflictID, ErrNotFound)
 	}
@@ -374,11 +374,40 @@ func knownConflictResolution(idx *index, ref RecordRef, req ConflictResolution) 
 	state, open := idx.ext.conflicts[req.ConflictID]
 	switch {
 	case !open:
-		result.Status = ConflictCompleted
+		result.Status = closedConflictStatus(idx, req.ConflictID, prior.DecisionID)
 	case state.Decision != prior.DecisionID:
 		result.Status = ConflictSuperseded
 	}
 	return result, nil
+}
+
+func closedConflictStatus(idx *index, conflictID, decisionID string) string {
+	if winner, ok := conflictWinner(idx, conflictID); ok && winner != decisionID {
+		return ConflictSuperseded
+	}
+	return ConflictCompleted
+}
+
+// Only the decision the terminal frame of the conflict finished is
+// completed; every other recorded decision of that conflict was superseded.
+func conflictWinner(idx *index, conflictID string) (string, bool) {
+	for _, stored := range idx.receipts {
+		switch stored.kind {
+		case "switch_commit":
+			var ask SwitchCommitAsk
+			if decodeCanonicalShape(stored.ask, &ask) != nil || ask.Bind.DecisionFinish == nil || ask.Bind.DecisionFinish.ConflictID != conflictID {
+				continue
+			}
+			return ask.Bind.DecisionFinish.DecisionID, true
+		case "dir_complete":
+			var ask DirCompleteAsk
+			if decodeCanonicalShape(stored.ask, &ask) != nil || ask.Bind.DecisionFinish == nil || ask.Bind.DecisionFinish.ConflictID != conflictID {
+				continue
+			}
+			return ask.Bind.DecisionFinish.DecisionID, true
+		}
+	}
+	return "", false
 }
 
 // conflictDecisionRef returns the reference of the latest conflict_decision

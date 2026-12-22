@@ -198,9 +198,23 @@ func (s *Seat) CommitSwitch(ctx context.Context, req SwitchCommitRequest) (Switc
 	// commits through its frame, and a call that hides it is refused.
 	if !req.Apply.Prepared {
 		err := w.withProject(ctx, func(idx *index) error {
+			// The adoption that already landed answers first: a retry is
+			// answered from the log before any mutable state is read.
+			prior, err := w.lookupAdoptCommit(idx, req)
+			if err != nil {
+				return err
+			}
+			if prior != nil {
+				result = *prior
+				return nil
+			}
 			if _, prepared := idx.ext.records[recordKey(string(switchPrepareOp(req.Plan.Operation)), "restore_prepared")]; prepared {
 				return fmt.Errorf("fileversion: the switch %q holds a durable preparation; commit it through that preparation or cancel it: %w",
 					req.Plan.Operation, ErrInvalid)
+			}
+			// A cancelled request authorizes no adoption.
+			if err := checkOperationNotCancelled(idx, req.Plan.Operation); err != nil {
+				return err
 			}
 			return w.adoptSwitchIfCurrent(idx, req, &result)
 		})
@@ -226,7 +240,15 @@ func (s *Seat) CommitSwitch(ctx context.Context, req SwitchCommitRequest) (Switc
 	}
 	// The saved boundary and the request are the truth about the plan;
 	// the plan and the consent are the caller's word for them.
-	if _, err := w.checkSwitchSavedSource(ctx, SwitchApplyRequest{Plan: req.Plan, Consent: req.Consent}); err != nil {
+	conflictRef, err := w.checkSwitchSavedSource(ctx, SwitchApplyRequest{Plan: req.Plan, Consent: req.Consent})
+	if err != nil {
+		return SwitchCommitResult{}, err
+	}
+	// The lane is read before anything is staged: a cancelled operation
+	// authorizes no commit.
+	if err := w.store.withReadIndex(ctx, func(idx *index) error {
+		return checkSwitchLaneAuthority(idx, req.Plan.Operation, conflictRef, req.Plan.Obligation, req.Plan.Copy)
+	}); err != nil {
 		return SwitchCommitResult{}, err
 	}
 	// The observation tree of the final state and the bytes of the load
@@ -582,6 +604,44 @@ func (w *Workspace) lookupSwitchCommit(idx *index, req SwitchCommitRequest) (*Sw
 	return result, nil
 }
 
+// lookupAdoptCommit returns the result of an adoption that already
+// landed.
+//
+// The bind record of the operation is the key: a retry of the same commit
+// is answered from the log, whatever the line shows now. The attachment
+// is the one the route of the request recorded, not the one the copy
+// shows after a later commit moved the head.
+func (w *Workspace) lookupAdoptCommit(idx *index, req SwitchCommitRequest) (*SwitchCommitResult, error) {
+	op := string(req.Plan.Operation) + ":adopt"
+	info, ok := idx.ext.records[recordKey(op, "bind")]
+	if !ok {
+		return nil, nil
+	}
+	var ask BindAsk
+	var out BindOut
+	if err := idx.receiptInto(op, "bind", &ask, &out); err != nil {
+		return nil, err
+	}
+	var request SwitchRequestAsk
+	if err := idx.receiptInto(string(req.Plan.Operation), "switch_request", &request, nil); err != nil {
+		return nil, err
+	}
+	attached := switchAttachHead
+	if request.Selection.Route == switchRouteHistory {
+		attached = switchAttachHistory
+	}
+	after := ask.Effect.ExpectedAfter
+	return &SwitchCommitResult{
+		Commit:     RecordRef{Seq: info.Seq, Op: op, Step: "bind"},
+		Adopted:    true,
+		Generation: out.Generation,
+		Line:       after.ExpectedLine,
+		Node:       after.AnchorNode,
+		ResultNode: after.AnchorNode,
+		Attachment: attached,
+	}, nil
+}
+
 // switchRoute is what the route of a selection turns into at the commit:
 // the line effect, the line and node the copy is bound to after it, and
 // the image of the result.
@@ -747,6 +807,10 @@ func (idx *index) switchLineNameTakenBy(name, requestOp string) (bool, string) {
 		if other == requestOp {
 			continue
 		}
+		// A cancelled request claims nothing.
+		if operationCancelled(idx, OperationID(other)) {
+			continue
+		}
 		if taken, where := switchLineNameTakenFor(idx, name, other); taken {
 			return true, where
 		}
@@ -784,6 +848,12 @@ func (w *Workspace) commitSwitch(idx *index, req SwitchCommitRequest, observatio
 	plan := req.Plan
 	records, err := idx.readSwitchCommitRecords(req.Apply.PreparedRef)
 	if err != nil {
+		return err
+	}
+	// The lane is read under the lock of the frame: the operation was not
+	// cancelled, no other lane of its conflict started, and the exits of
+	// the duty still prove what the preparation was admitted under.
+	if err := checkSwitchLaneAuthority(idx, plan.Operation, records.request.ConflictRef, records.saved.Obligation, plan.Copy); err != nil {
 		return err
 	}
 	prepared := &records.prepared

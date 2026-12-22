@@ -662,10 +662,10 @@ func checkSwitchConflict(idx *index, duty *obligationState, req SwitchRequest) e
 		return fmt.Errorf("fileversion: the duty %q has not exited before executing conflict %q: %w",
 			req.Obligation, conflict.ConflictID, ErrPendingWork)
 	}
-	// A cancelled run is executed only once its session settled: the
-	// settled redirect of the duty has to be in the log, whichever entry
-	// plans the switch.
-	if err := checkDutySessionSettled(idx, req.Obligation, nil); err != nil {
+	// The latest exit of the duty is the proof the switch executes under:
+	// it records the copy the plan acts on, and a cancelled run is executed
+	// only once its session settled, whichever entry plans the switch.
+	if err := checkConflictDutyExits(idx, req.Obligation, req.Copy); err != nil {
 		return err
 	}
 	decision, seq, ok := findConflictDecision(idx, conflict.ConflictID, state.Decision)
@@ -1108,6 +1108,11 @@ func switchLineNameTaken(idx *index, name string) (bool, string) {
 	for requestID := range idx.ext.switches {
 		stored, ok := idx.receipts[receiptKey{requestID, "switch_request"}]
 		if !ok {
+			continue
+		}
+		// A cancelled request claims nothing: the name it asked for is
+		// free for the operation that supersedes it.
+		if operationCancelled(idx, OperationID(requestID)) {
 			continue
 		}
 		var ask SwitchRequestAsk

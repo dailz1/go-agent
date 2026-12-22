@@ -102,7 +102,8 @@ func (s *Store) discardStaged(staged map[Hash]stagedObject) {
 // nodePublish is phase two: under the project lock, compare the receipt
 // table again, recheck the preconditions, admit the new bytes, publish the
 // staged objects and append the record.
-func (s *Store) nodePublish(ctx context.Context, op string, r NodeRequest, ask []byte, staged map[Hash]stagedObject, root Hash) (NodeResult, error) {
+func (s *Store) nodePublish(ctx context.Context, op string, r NodeRequest, ask []byte, staged map[Hash]stagedObject, root Hash,
+	precondition func(*index) error) (NodeResult, error) {
 	var result NodeResult
 	err := s.withProject(ctx, func() error {
 		found, err := s.idx.lookupReceipt(op, stepCommit, kindNode, ask)
@@ -116,6 +117,11 @@ func (s *Store) nodePublish(ctx context.Context, op string, r NodeRequest, ask [
 			}
 			result = NodeResult{ID: out.ID, Line: out.Line}
 			return nil
+		}
+		if precondition != nil {
+			if err := precondition(s.idx); err != nil {
+				return err
+			}
 		}
 		if err := s.validateNodeRequest(r); err != nil {
 			return err

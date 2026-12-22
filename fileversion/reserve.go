@@ -151,6 +151,14 @@ func NewCapacityManager(plan CapacityPlan) *CapacityManager {
 // host cannot protect, is refused with ErrUnsupported. A class whose arena
 // cannot hold the bytes is refused with ErrReserveUnavailable.
 func (m *CapacityManager) Reserve(ctx context.Context, s *Store, op string, ask ReserveAsk) (ReserveOut, error) {
+	return m.reserveWith(ctx, s, op, ask, nil)
+}
+
+// reserveWith is Reserve under a precondition the reservation record is
+// appended under: the capacity is allocated outside the project lock, so
+// the authority for the record is read under the lock that appends it.
+func (m *CapacityManager) reserveWith(ctx context.Context, s *Store, op string, ask ReserveAsk,
+	precondition func(*index) error) (ReserveOut, error) {
 	if op == "" {
 		return ReserveOut{}, fmt.Errorf("fileversion: the reservation has no operation: %w", ErrInvalid)
 	}
@@ -180,7 +188,7 @@ func (m *CapacityManager) Reserve(ctx context.Context, s *Store, op string, ask 
 		created = append(created, res)
 	}
 	out := ReserveOut{AtUTCns: time.Now().UnixNano(), ReservationIDs: reservationIDs(ask.Allocations)}
-	if _, _, err := s.AppendOperation(ctx, op, ask, &out); err != nil {
+	if _, _, err := s.appendOperation(ctx, op, ask, &out, precondition); err != nil {
 		m.discard(s, created)
 		return ReserveOut{}, err
 	}

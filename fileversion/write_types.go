@@ -112,6 +112,11 @@ type WriteRequest struct {
 
 	// Mode holds the proposed permission bits. A deletion ignores it.
 	Mode uint32
+
+	// laneGuard is the authority of the lane the write belongs to, read
+	// again under the project lock before the intent and before the
+	// mutation. Only a lane of this package sets it.
+	laneGuard func(*index) error
 }
 
 // WriteReceipt is the outcome of one write. It is the verified report of

@@ -196,6 +196,16 @@ func (s *Store) requirePublished(objects []string) error {
 // grants a new execution right. The same operation with another ask is
 // ErrOperationMismatch. Both answers come before any mutable precondition.
 func (s *Store) AppendOperation(ctx context.Context, op string, ask RecordAsk, out RecordOut) (RecordOut, bool, error) {
+	return s.appendOperation(ctx, op, ask, out, nil)
+}
+
+// appendOperation is AppendOperation under a precondition the record is
+// appended under. The precondition runs inside the project-lock
+// transaction, after the receipt lookup and before the frame is appended:
+// a caller that allocated something outside the lock reads the authority
+// for its record under the lock that lands it.
+func (s *Store) appendOperation(ctx context.Context, op string, ask RecordAsk, out RecordOut,
+	precondition func(*index) error) (RecordOut, bool, error) {
 	if op == "" || !validOp(op) {
 		return nil, false, fmt.Errorf("fileversion: invalid operation ID: %w", ErrInvalid)
 	}
@@ -235,6 +245,11 @@ func (s *Store) AppendOperation(ctx context.Context, op string, ask RecordAsk, o
 			}
 			result = priorOut
 			return nil
+		}
+		if precondition != nil {
+			if err := precondition(s.idx); err != nil {
+				return err
+			}
 		}
 		rec.Seq = s.idx.seq + 1
 		plan, err := s.idx.prepareOperation(rec)

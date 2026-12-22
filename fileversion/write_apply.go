@@ -49,6 +49,11 @@ func (w *Workspace) applyAndReceipt(ctx context.Context, plan writePlan, req Wri
 		ReadbackResult: writeReadbackSkipped, DirSyncResult: writeDirSyncSkipped,
 	}
 	err := w.withProject(ctx, func(idx *index) error {
+		if req.laneGuard != nil {
+			if err := req.laneGuard(idx); err != nil {
+				return err
+			}
+		}
 		if err := writeApply(func() error {
 			w.applyWrite(plan, dir, temp, candidate, &receipt)
 			return nil

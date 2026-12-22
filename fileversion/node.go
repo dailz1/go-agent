@@ -23,6 +23,13 @@ var timeNow = time.Now
 // A retry under the same op returns the original result, even after the
 // node was deleted, and never reads a source again.
 func (s *Store) CommitNode(ctx context.Context, op string, r NodeRequest) (NodeResult, error) {
+	return s.commitNodeWith(ctx, op, r, nil)
+}
+
+// commitNodeWith is CommitNode under a precondition: the publication
+// transaction runs it after its receipt lookup and before it validates
+// the request.
+func (s *Store) commitNodeWith(ctx context.Context, op string, r NodeRequest, precondition func(*index) error) (NodeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return NodeResult{}, err
 	}
@@ -51,7 +58,7 @@ func (s *Store) CommitNode(ctx context.Context, op string, r NodeRequest) (NodeR
 		return NodeResult{}, err
 	}
 	defer s.discardStaged(staged)
-	return s.nodePublish(ctx, op, r, ask, staged, root)
+	return s.nodePublish(ctx, op, r, ask, staged, root, precondition)
 }
 
 // nodeState is what the first phase reads under the lock: the parent's tree

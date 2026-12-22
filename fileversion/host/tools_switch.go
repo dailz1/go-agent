@@ -749,9 +749,17 @@ func (p *switchPermit) branchConsent(plan fileversion.BranchPlan) (fileversion.C
 // softSwitchRefusal reports whether a refusal of a switch is a soft
 // result the model may read and correct: an invalid request, a version,
 // line or path that does not exist, a selection that does not fit and a
-// refusal of the version layer the model can answer with another call.
+// refusal of the version layer the model can answer with another call. A
+// refusal that left work pending is never soft, whatever soft cause it is
+// joined with.
 func softSwitchRefusal(err error) bool {
 	switch {
+	case errors.Is(err, fileversion.ErrRecoveryRequired),
+		errors.Is(err, fileversion.ErrSavePending),
+		errors.Is(err, fileversion.ErrPendingWork),
+		errors.Is(err, fileversion.ErrBranchCancelled),
+		errors.Is(err, fileversion.ErrStopPending):
+		return false
 	case errors.Is(err, fileversion.ErrInvalid),
 		errors.Is(err, fileversion.ErrNotFound),
 		errors.Is(err, fileversion.ErrQueryLimit),

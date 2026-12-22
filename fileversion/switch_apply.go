@@ -403,6 +403,13 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 	if err := w.checkSwitchLoad(ctx, req, rows); err != nil {
 		return SwitchApplyOutcome{}, err
 	}
+	// The cancellation of the operation is read before anything is reserved
+	// or written: a cancelled request authorizes nothing.
+	if err := w.store.withReadIndex(ctx, func(idx *index) error {
+		return checkOperationNotCancelled(idx, req.Plan.Operation)
+	}); err != nil {
+		return SwitchApplyOutcome{}, err
+	}
 	reservations, err := w.reserveSwitchCapacity(ctx, req, rows)
 	if err != nil {
 		return SwitchApplyOutcome{}, err
@@ -419,7 +426,7 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 	for _, row := range rows {
 		outcome.Rows = append(outcome.Rows, row.row)
 	}
-	writes, err := w.materializeSwitch(ctx, req, rows)
+	writes, err := w.materializeSwitch(ctx, req, rows, conflictRef)
 	outcome.Writes = writes
 	if err != nil {
 		return outcome, err
@@ -1556,7 +1563,13 @@ func (w *Workspace) reserveSwitchCapacity(ctx context.Context, req SwitchApplyRe
 		Limits:      req.Limits,
 		Allocations: allocations,
 	}
-	out, err := req.Capacity.Reserve(ctx, w.store, string(switchChildOp(req.Plan.Operation, ":reserve")), ask)
+	// The reservation is the first record the application appends, and
+	// the capacity is allocated outside the project lock: the cancellation
+	// of the operation is read again under the lock of that append.
+	out, err := req.Capacity.reserveWith(ctx, w.store, string(switchChildOp(req.Plan.Operation, ":reserve")), ask,
+		func(idx *index) error {
+			return checkOperationNotCancelled(idx, req.Plan.Operation)
+		})
 	if err != nil {
 		return nil, err
 	}
@@ -1754,10 +1767,15 @@ func (w *Workspace) commitRestorePrepared(ctx context.Context, req SwitchApplyRe
 	var prepared RecordRef
 	err = w.withProject(ctx, func(idx *index) error {
 		// The authority is read again under the lock, right before the
-		// preparation lands: the seat is still the acquisition of the copy,
-		// the holder still owns the duty, and the copy is still bound where
-		// the plan found it. A handoff, a claim or a bind between the
-		// preflight and this point stops the switch with nothing written.
+		// preparation lands: the operation was not cancelled, no other lane
+		// of its conflict started, the exits of the duty still prove the
+		// plan, the seat is still the acquisition of the copy, the holder
+		// still owns the duty, and the copy is still bound where the plan
+		// found it. A handoff, a claim or a bind between the preflight and
+		// this point stops the switch with nothing written.
+		if err := checkSwitchLaneAuthority(idx, req.Plan.Operation, conflictRef, req.Plan.Obligation, req.Plan.Copy); err != nil {
+			return err
+		}
 		if err := req.Seat.checkLive(req.Seat, req.Plan.Copy.CopyID); err != nil {
 			return err
 		}
@@ -1889,7 +1907,7 @@ func (w *Workspace) switchSourceRef(ctx context.Context, plan SwitchPlan) (Recor
 // refuses stops the materialization: the earlier writes stay real and
 // the completion does not happen.
 func (w *Workspace) materializeSwitch(ctx context.Context, req SwitchApplyRequest,
-	rows []switchRow) ([]WriteReceipt, error) {
+	rows []switchRow, conflictRef *RecordRef) ([]WriteReceipt, error) {
 	var receipts []WriteReceipt
 	// The ordinal is the number of the real write: the write service
 	// numbers writes, and a checked no-write row takes no number. The
@@ -1913,6 +1931,14 @@ func (w *Workspace) materializeSwitch(ctx context.Context, req SwitchApplyReques
 			Limits:    req.Limits,
 			Data:      row.data,
 			Mode:      row.mode,
+		}
+		if ordinal == 1 && conflictRef != nil {
+			// The first live write is the last point before the site
+			// changes: the exits of the duty are read again under the lock
+			// of the intent and under the lock of the mutation.
+			request.laneGuard = func(idx *index) error {
+				return checkConflictDutyExits(idx, req.Plan.Obligation, req.Plan.Copy)
+			}
 		}
 		var receipt WriteReceipt
 		switch row.action {
