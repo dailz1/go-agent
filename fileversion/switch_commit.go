@@ -631,6 +631,19 @@ func (w *Workspace) lookupAdoptCommit(idx *index, req SwitchCommitRequest) (*Swi
 		attached = switchAttachHistory
 	}
 	after := ask.Effect.ExpectedAfter
+	want, err := encodeCanonical(request.Selection)
+	if err != nil {
+		return nil, err
+	}
+	got, err := encodeCanonical(req.Plan.Selection)
+	if err != nil {
+		return nil, err
+	}
+	if string(want) != string(got) || request.Base.Copy != req.Plan.Copy || request.Base.Thread != req.Plan.Thread ||
+		request.Base.Owner != req.Plan.Owner || request.Selection.TargetV != req.Plan.Target ||
+		ask.Effect.DecisionID != req.Consent.DecisionID || after.ExpectedGeneration != req.Plan.Generation {
+		return nil, fmt.Errorf("fileversion: the adoption of %q landed for another request: %w", req.Plan.Operation, ErrOperationMismatch)
+	}
 	return &SwitchCommitResult{
 		Commit:     RecordRef{Seq: info.Seq, Op: op, Step: "bind"},
 		Adopted:    true,

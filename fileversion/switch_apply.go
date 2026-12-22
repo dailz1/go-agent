@@ -403,14 +403,15 @@ func (s *Seat) ApplySwitch(ctx context.Context, req SwitchApplyRequest) (SwitchA
 	if err := w.checkSwitchLoad(ctx, req, rows); err != nil {
 		return SwitchApplyOutcome{}, err
 	}
-	// The cancellation of the operation is read before anything is reserved
-	// or written: a cancelled request authorizes nothing.
+	// The lane is read before anything is reserved or written: a cancelled
+	// request, a second lane of its conflict or an exit that no longer
+	// proves the plan authorizes nothing.
 	if err := w.store.withReadIndex(ctx, func(idx *index) error {
-		return checkOperationNotCancelled(idx, req.Plan.Operation)
+		return checkSwitchLaneAuthority(idx, req.Plan.Operation, conflictRef, req.Plan.Obligation, req.Plan.Copy)
 	}); err != nil {
 		return SwitchApplyOutcome{}, err
 	}
-	reservations, err := w.reserveSwitchCapacity(ctx, req, rows)
+	reservations, err := w.reserveSwitchCapacity(ctx, req, rows, conflictRef)
 	if err != nil {
 		return SwitchApplyOutcome{}, err
 	}
@@ -1494,7 +1495,7 @@ func preflightAncestors(root writeDir, name string, parents, seenParent map[stri
 // space that protects the old content are allocated before the first
 // write. A sample of the free space is not a reservation.
 func (w *Workspace) reserveSwitchCapacity(ctx context.Context, req SwitchApplyRequest,
-	rows []switchRow) ([]string, error) {
+	rows []switchRow, conflictRef *RecordRef) ([]string, error) {
 	if req.Capacity == nil {
 		return nil, fmt.Errorf("fileversion: the switch reserves no capacity: %w", ErrReserveUnavailable)
 	}
@@ -1563,12 +1564,12 @@ func (w *Workspace) reserveSwitchCapacity(ctx context.Context, req SwitchApplyRe
 		Limits:      req.Limits,
 		Allocations: allocations,
 	}
-	// The reservation is the first record the application appends, and
-	// the capacity is allocated outside the project lock: the cancellation
-	// of the operation is read again under the lock of that append.
+	// The reservation is the first record the application appends, and the
+	// capacity is allocated outside the project lock: the lane is read
+	// again under the lock of that append.
 	out, err := req.Capacity.reserveWith(ctx, w.store, string(switchChildOp(req.Plan.Operation, ":reserve")), ask,
 		func(idx *index) error {
-			return checkOperationNotCancelled(idx, req.Plan.Operation)
+			return checkSwitchLaneAuthority(idx, req.Plan.Operation, conflictRef, req.Plan.Obligation, req.Plan.Copy)
 		})
 	if err != nil {
 		return nil, err

@@ -137,6 +137,7 @@ func (w *Workspace) write(ctx context.Context, seat *Seat, req WriteRequest, act
 	candidate := plan.candidate
 	var temp *preparedTemp
 	var staged stagedCandidate
+	published := false
 	if action != writeActionDelete {
 		temp, err = prepareCandidate(dir, plan, req)
 		if err != nil {
@@ -150,6 +151,11 @@ func (w *Workspace) write(ctx context.Context, seat *Seat, req WriteRequest, act
 		if err != nil {
 			return WriteReceipt{}, err
 		}
+		defer func() {
+			if !published {
+				_ = removeObjectTemp(w.store.fs, staged.tmp)
+			}
+		}()
 		if plan.candidate.Blob == nil || *plan.candidate.Blob != staged.hash.String() {
 			return WriteReceipt{}, fmt.Errorf("fileversion: the candidate object %s does not match the proposed bytes: %w",
 				staged.hash.String(), ErrInvalid)
@@ -158,6 +164,7 @@ func (w *Workspace) write(ctx context.Context, seat *Seat, req WriteRequest, act
 	if err := w.intentPhase(ctx, plan, req, temp, candidate, staged); err != nil {
 		return WriteReceipt{}, err
 	}
+	published = true
 	return w.applyAndReceipt(ctx, plan, req, dir, temp, candidate)
 }
 

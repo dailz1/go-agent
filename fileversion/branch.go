@@ -871,7 +871,7 @@ func (w *Workspace) registerBranchIntent(ctx context.Context, plan BranchPlan, c
 		}
 		// The approval ran before this transaction: a cancellation it
 		// recorded stops the registration here.
-		if _, cancelled := idx.ext.records[recordKey(string(op)+":cancel", "operation_cancel")]; cancelled {
+		if operationCancelled(idx, op) {
 			return fmt.Errorf("fileversion: the branch %q was cancelled: %w", op, ErrBranchCancelled)
 		}
 		if _, exists := idx.ext.copies[plan.NewCopyID]; exists {
@@ -998,7 +998,7 @@ func (w *Workspace) HandoffBranch(ctx context.Context, req BranchHandoff) (Recor
 			ref = RecordRef{Seq: info.Seq, Op: string(handoffOp), Step: "dir_handoff"}
 			return nil
 		}
-		if _, cancelled := idx.ext.records[recordKey(string(req.Intent)+":cancel", "operation_cancel")]; cancelled {
+		if operationCancelled(idx, req.Intent) {
 			return fmt.Errorf("fileversion: the branch %q was cancelled: %w", req.Intent, ErrBranchCancelled)
 		}
 		intentRef := RecordRef{Op: string(req.Intent), Step: "dir_intent"}
@@ -1449,7 +1449,7 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 	op := req.Intent
 	var prepared branchPreparation
 	err := w.withProject(ctx, func(idx *index) error {
-		if _, cancelled := idx.ext.records[recordKey(string(op)+":cancel", "operation_cancel")]; cancelled {
+		if operationCancelled(idx, op) {
 			return fmt.Errorf("fileversion: the branch %q was cancelled: %w", op, ErrBranchCancelled)
 		}
 		intentInfo, ok := idx.ext.records[recordKey(string(op), "dir_intent")]
@@ -1613,7 +1613,7 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 		// under the project lock, so whichever lands first decides. A
 		// cancellation already in the log stops the preparation here, in
 		// the transaction that would record it, and never after it.
-		if _, cancelled := idx.ext.records[recordKey(string(op)+":cancel", "operation_cancel")]; cancelled {
+		if operationCancelled(idx, op) {
 			return fmt.Errorf("fileversion: the branch %q was cancelled: %w", op, ErrBranchCancelled)
 		}
 		if err := checkBranchDutyExits(idx, &prepared.intent); err != nil {
@@ -1838,7 +1838,10 @@ func (w *Workspace) reserveBranchCapacity(ctx context.Context, op OperationID, i
 		Limits:      req.Limits,
 		Allocations: allocations,
 	}
-	out, err := req.Capacity.Reserve(ctx, w.store, string(op)+":reserve", ask)
+	out, err := req.Capacity.reserveWith(ctx, w.store, string(op)+":reserve", ask,
+		func(idx *index) error {
+			return checkOperationNotCancelled(idx, op)
+		})
 	if err != nil {
 		return nil, err
 	}
@@ -2893,36 +2896,21 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 			return err
 		}
 		ref = foldedRef(idx, string(cancelOp), "operation_cancel")
-		if stored, ok := idx.receipts[receiptKey{string(req.Intent) + ":reserve", "reserve"}]; ok {
-			var reserveOut ReserveOut
-			if err := decodeCanonicalShape(stored.out, &reserveOut); err != nil {
-				return err
-			}
-			reserved = reserveOut.ReservationIDs
-		}
-		return nil
+		var err error
+		reserved, err = reservationIDsOf(idx, req.Intent)
+		return err
 	})
 	if err != nil {
 		return RecordRef{}, err
 	}
 	if len(reserved) == 0 {
-		// A replay that finds the cancellation without its release, and a
-		// bare request whose reservation the first transaction never read,
-		// release what the operation still holds.
 		if err := w.withProject(ctx, func(idx *index) error {
-			if _, released := idx.ext.records[recordKey(string(req.Intent)+":release", "reserve_release")]; released {
+			if _, released := idx.ext.records[recordKey(string(switchChildOp(req.Intent, ":release")), "reserve_release")]; released {
 				return nil
 			}
-			stored, ok := idx.receipts[receiptKey{string(req.Intent) + ":reserve", "reserve"}]
-			if !ok {
-				return nil
-			}
-			var reserveOut ReserveOut
-			if err := decodeCanonicalShape(stored.out, &reserveOut); err != nil {
-				return err
-			}
-			reserved = reserveOut.ReservationIDs
-			return nil
+			var err error
+			reserved, err = reservationIDsOf(idx, req.Intent)
+			return err
 		}); err != nil {
 			return RecordRef{}, err
 		}
@@ -2930,19 +2918,53 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 	if len(reserved) == 0 {
 		return ref, nil
 	}
-	release := &ReserveReleaseAsk{
-		Project:        w.project,
-		OwnerOp:        req.Intent,
-		ReservationIDs: reserved,
-		TerminalRef:    ref,
-	}
 	if err := w.withProject(ctx, func(idx *index) error {
-		_, err := w.appendSwitchRecord(OperationID(string(req.Intent)+":release"), release, &ReserveReleaseOut{AtUTCns: timeNow().UnixNano()}, nil)
+		held := make([]string, 0, len(reserved))
+		for _, id := range reserved {
+			if state, known := idx.ext.reservations[id]; !known || !state.Released {
+				held = append(held, id)
+			}
+		}
+		if len(held) == 0 {
+			return nil
+		}
+		release := &ReserveReleaseAsk{
+			Project:        w.project,
+			OwnerOp:        req.Intent,
+			ReservationIDs: held,
+			TerminalRef:    ref,
+		}
+		_, err := w.appendSwitchRecord(switchChildOp(req.Intent, ":release"), release, &ReserveReleaseOut{AtUTCns: timeNow().UnixNano()}, nil)
 		return err
 	}); err != nil {
 		return ref, err
 	}
 	return ref, nil
+}
+
+// reservationIDsOf returns the IDs of the reservation the operation
+// recorded, under either child key a switch may use, and only when the
+// record belongs to the operation.
+func reservationIDsOf(idx *index, op OperationID) ([]string, error) {
+	for _, key := range []string{string(op) + ":reserve", string(switchChildOp(op, ":reserve"))} {
+		stored, ok := idx.receipts[receiptKey{key, "reserve"}]
+		if !ok {
+			continue
+		}
+		var ask ReserveAsk
+		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+			return nil, err
+		}
+		if ask.OwnerOp != op {
+			continue
+		}
+		var out ReserveOut
+		if err := decodeCanonicalShape(stored.out, &out); err != nil {
+			return nil, err
+		}
+		return out.ReservationIDs, nil
+	}
+	return nil, nil
 }
 
 // noComponentCreated proves that nothing of the destination exists.

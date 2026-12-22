@@ -979,7 +979,7 @@ func TestRollbackEqualAbsenceAndPreparedRetry(t *testing.T) {
 		requireOK(t, err)
 		rows, err := f.workspace.switchRowsFromPlan(ctx, plan, target)
 		requireOK(t, err)
-		reservations, err := f.workspace.reserveSwitchCapacity(ctx, apply, rows)
+		reservations, err := f.workspace.reserveSwitchCapacity(ctx, apply, rows, nil)
 		requireOK(t, err)
 		_, err = f.workspace.commitRestorePrepared(ctx, apply, rows, reservations, nil)
 		requireOK(t, err)

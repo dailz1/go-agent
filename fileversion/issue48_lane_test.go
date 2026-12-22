@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -169,6 +170,7 @@ func TestIssue48ExitDuringAllocate(t *testing.T) {
 		t.Fatal("the application armed or wrote after the exits of the duty changed")
 	}
 	f.requireNoRecord(t, "op:lane:prepare", "restore_prepared")
+	f.requireNoRecord(t, "op:lane:reserve", "reserve")
 	f.requireConflict(t, false)
 }
 
@@ -195,6 +197,11 @@ func TestIssue48WriteGuardAtMutation(t *testing.T) {
 	}
 	if _, found, err := f.workspace.WriteReceiptAt(t.Context(), f.operation, 1); err != nil || found {
 		t.Fatal("the refused write left a receipt")
+	}
+	entries, err := os.ReadDir(filepath.Join(f.store.root, objectsName, "tmp"))
+	requireOK(t, err)
+	if len(entries) != 0 {
+		t.Fatalf("the refused write left %d staged objects", len(entries))
 	}
 }
 

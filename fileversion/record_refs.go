@@ -208,7 +208,7 @@ var holderReleases = map[string][]string{
 	// redirect alone (completeRedirect), never by the finish of another duty.
 	"obligation_finish": {"prepared", "backup_line_pending", "save_prepared"},
 	"switch_commit":     {"restore_prepared", "switch_request", "load_intent"},
-	"operation_cancel":  {"restore_prepared", "switch_request", "dir_intent", "dir_prepare", "dir_handoff"},
+	"operation_cancel":  {"restore_prepared", "switch_request", "dir_intent"},
 	"dir_complete":      {"dir_intent", "switch_request"},
 	"program_loss":      {"save_prepared", "load_intent"},
 }

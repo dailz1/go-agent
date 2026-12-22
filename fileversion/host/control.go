@@ -599,7 +599,7 @@ func (l *switchLane) run(ctx context.Context, op fileversion.OperationID, select
 	if err != nil {
 		// A prepared switch stays with the recovery lane.
 		if outcome.Prepared {
-			return fileversion.SwitchCommitResult{}, err
+			return fileversion.SwitchCommitResult{}, errors.Join(fileversion.ErrRecoveryRequired, err)
 		}
 		return fileversion.SwitchCommitResult{}, l.withdrawIfSoft(ctx, op, err)
 	}
@@ -619,7 +619,7 @@ func (l *switchLane) run(ctx context.Context, op fileversion.OperationID, select
 	if err != nil {
 		// A prepared switch stays with the recovery lane.
 		if outcome.Prepared {
-			return fileversion.SwitchCommitResult{}, err
+			return fileversion.SwitchCommitResult{}, errors.Join(fileversion.ErrRecoveryRequired, err)
 		}
 		return fileversion.SwitchCommitResult{}, l.withdrawIfSoft(ctx, op, err)
 	}

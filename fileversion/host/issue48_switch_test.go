@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/dailz1/go-agent/fileversion"
@@ -28,23 +27,19 @@ func TestIssue48PreparedSwitchIsNotWithdrawn(t *testing.T) {
 			}
 			t.Cleanup(swapSeam(&applySwitch, func(context.Context, *fileversion.Seat, fileversion.SwitchApplyRequest) (fileversion.SwitchApplyOutcome, error) {
 				if mode == "apply" {
-					return prepared, fileversion.ErrLineAdvanced
+					return prepared, fileversion.ErrWriteConflict
 				}
 				return prepared, nil
 			}))
 			t.Cleanup(swapSeam(&commitSwitch, func(context.Context, *fileversion.Seat, fileversion.SwitchCommitRequest) (fileversion.SwitchCommitResult, error) {
-				return fileversion.SwitchCommitResult{}, fileversion.ErrLineAdvanced
+				return fileversion.SwitchCommitResult{}, fileversion.ErrWriteConflict
 			}))
-			result, err := run.Run(t.Context())
-			if err != nil {
-				t.Fatalf("the run failed on a soft refusal of the prepared switch: %v", err)
+			_, err := run.Run(t.Context())
+			if !errors.Is(err, fileversion.ErrRecoveryRequired) {
+				t.Fatalf("the run answered %v, want the pending work of the prepared switch", err)
 			}
 			if withdrawn {
 				t.Fatal("the prepared switch was withdrawn")
-			}
-			results := toolResults(t, result.History)
-			if len(results) != 1 || !strings.Contains(results[0], "the line moved") {
-				t.Fatalf("the tool results are %q, want the soft refusal of the version layer", results)
 			}
 		})
 	}

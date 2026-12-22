@@ -256,8 +256,8 @@ func checkConflictResolution(idx *index, project string, req ConflictResolution)
 	state, open := idx.ext.conflicts[req.ConflictID]
 	if !open {
 		// The conflict closed: the lane of a decision finished it.
-		if _, _, ok := findConflictDecision(idx, req.ConflictID, req.DecisionID); ok {
-			return nil, ConflictResolutionResult{DecisionID: req.DecisionID, Choice: req.Choice, Status: closedConflictStatus(idx, req.ConflictID, req.DecisionID)}, true, nil
+		if decision, seq, ok := findConflictDecision(idx, req.ConflictID, req.DecisionID); ok {
+			return nil, ConflictResolutionResult{DecisionID: req.DecisionID, Choice: req.Choice, Status: closedConflictStatus(idx, req.ConflictID, decision.Obligation, req.DecisionID, seq)}, true, nil
 		}
 		return nil, none, false, fmt.Errorf("fileversion: the conflict %q is not recorded: %w", req.ConflictID, ErrNotFound)
 	}
@@ -374,15 +374,15 @@ func knownConflictResolution(idx *index, ref RecordRef, req ConflictResolution) 
 	state, open := idx.ext.conflicts[req.ConflictID]
 	switch {
 	case !open:
-		result.Status = closedConflictStatus(idx, req.ConflictID, prior.DecisionID)
+		result.Status = closedConflictStatus(idx, req.ConflictID, prior.Obligation, prior.DecisionID, ref.Seq)
 	case state.Decision != prior.DecisionID:
 		result.Status = ConflictSuperseded
 	}
 	return result, nil
 }
 
-func closedConflictStatus(idx *index, conflictID, decisionID string) string {
-	if winner, ok := conflictWinner(idx, conflictID); ok && winner != decisionID {
+func closedConflictStatus(idx *index, conflictID string, obligation ObligationID, decisionID string, decisionSeq uint64) string {
+	if winner, ok := conflictWinner(idx, conflictID, obligation, decisionSeq); ok && winner != decisionID {
 		return ConflictSuperseded
 	}
 	return ConflictCompleted
@@ -390,18 +390,40 @@ func closedConflictStatus(idx *index, conflictID, decisionID string) string {
 
 // Only the decision the terminal frame of the conflict finished is
 // completed; every other recorded decision of that conflict was superseded.
-func conflictWinner(idx *index, conflictID string) (string, bool) {
+// The conflict is the record the decision was made on, so a reused
+// conflict ID on another duty or a later conflict answers for itself.
+func conflictWinner(idx *index, conflictID string, obligation ObligationID, beforeSeq uint64) (string, bool) {
+	var conflict RecordRef
+	found := false
+	for key, stored := range idx.receipts {
+		if stored.kind != "head_conflict" || stored.seq >= beforeSeq {
+			continue
+		}
+		var ask HeadConflictAsk
+		if decodeCanonicalShape(stored.ask, &ask) != nil || ask.ConflictID != conflictID || ask.Obligation != obligation {
+			continue
+		}
+		if !found || stored.seq > conflict.Seq {
+			conflict = RecordRef{Seq: stored.seq, Op: key.op, Step: key.step}
+			found = true
+		}
+	}
+	if !found {
+		return "", false
+	}
 	for _, stored := range idx.receipts {
 		switch stored.kind {
 		case "switch_commit":
 			var ask SwitchCommitAsk
-			if decodeCanonicalShape(stored.ask, &ask) != nil || ask.Bind.DecisionFinish == nil || ask.Bind.DecisionFinish.ConflictID != conflictID {
+			if decodeCanonicalShape(stored.ask, &ask) != nil || ask.Bind.DecisionFinish == nil ||
+				ask.Bind.DecisionFinish.ConflictRef == nil || *ask.Bind.DecisionFinish.ConflictRef != conflict {
 				continue
 			}
 			return ask.Bind.DecisionFinish.DecisionID, true
 		case "dir_complete":
 			var ask DirCompleteAsk
-			if decodeCanonicalShape(stored.ask, &ask) != nil || ask.Bind.DecisionFinish == nil || ask.Bind.DecisionFinish.ConflictID != conflictID {
+			if decodeCanonicalShape(stored.ask, &ask) != nil || ask.Bind.DecisionFinish == nil ||
+				ask.Bind.DecisionFinish.ConflictRef == nil || *ask.Bind.DecisionFinish.ConflictRef != conflict {
 				continue
 			}
 			return ask.Bind.DecisionFinish.DecisionID, true

@@ -10,8 +10,13 @@ import "fmt"
 // lands the effect, or under the reader gate before the first reservation.
 
 func operationCancelled(idx *index, op OperationID) bool {
-	_, ok := idx.ext.records[recordKey(string(op)+":cancel", "operation_cancel")]
-	return ok
+	if state, live := idx.ext.switches[string(op)]; live && state.Stage == "cancelled" {
+		return true
+	}
+	if state, live := idx.ext.dirs[string(op)]; live && state.Stage == "cancelled" {
+		return true
+	}
+	return false
 }
 
 func checkOperationNotCancelled(idx *index, op OperationID) error {
