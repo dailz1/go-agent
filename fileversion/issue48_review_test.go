@@ -272,20 +272,22 @@ func TestIssue48ConflictWinnerByRecord(t *testing.T) {
 		return raw
 	}
 	first := RecordRef{Seq: 10, Op: "op:conflict-a", Step: "head_conflict"}
-	second := RecordRef{Seq: 20, Op: "op:conflict-b", Step: "head_conflict"}
+	bare := RecordRef{Op: "op:conflict-b", Step: "head_conflict"}
 	idx.receipts[receiptKey{"op:conflict-a", "head_conflict"}] = receipt{seq: 10, kind: "head_conflict", ask: askBytes(HeadConflictAsk{
 		Project: operationProject, Obligation: "ob-1", ConflictID: "conflict-1",
 	})}
 	idx.receipts[receiptKey{"op:conflict-b", "head_conflict"}] = receipt{seq: 20, kind: "head_conflict", ask: askBytes(HeadConflictAsk{
 		Project: operationProject, Obligation: "ob-2", ConflictID: "conflict-1",
 	})}
+	idx.ext.records[recordKey("op:conflict-a", "head_conflict")] = recordInfo{Kind: "head_conflict", Seq: 10, Op: "op:conflict-a", Step: "head_conflict"}
+	idx.ext.records[recordKey("op:conflict-b", "head_conflict")] = recordInfo{Kind: "head_conflict", Seq: 20, Op: "op:conflict-b", Step: "head_conflict"}
 	idx.receipts[receiptKey{"op:lane-a", "switch_commit"}] = receipt{seq: 30, kind: "switch_commit", ask: askBytes(SwitchCommitAsk{
 		Project: operationProject,
 		Bind:    BindPlus{DecisionFinish: &DecisionFinish{Obligation: "ob-1", ConflictID: "conflict-1", DecisionID: "A", ConflictRef: &first}},
 	})}
 	idx.receipts[receiptKey{"op:lane-b", "switch_commit"}] = receipt{seq: 40, kind: "switch_commit", ask: askBytes(SwitchCommitAsk{
 		Project: operationProject,
-		Bind:    BindPlus{DecisionFinish: &DecisionFinish{Obligation: "ob-2", ConflictID: "conflict-1", DecisionID: "B", ConflictRef: &second}},
+		Bind:    BindPlus{DecisionFinish: &DecisionFinish{Obligation: "ob-2", ConflictID: "conflict-1", DecisionID: "B", ConflictRef: &bare}},
 	})}
 	for _, tc := range []struct {
 		obligation ObligationID
@@ -301,6 +303,25 @@ func TestIssue48ConflictWinnerByRecord(t *testing.T) {
 		if got := closedConflictStatus(idx, "conflict-1", tc.obligation, tc.decision, tc.seq); got != tc.want {
 			t.Fatalf("the decision %q of %q answered %q, want %q", tc.decision, tc.obligation, got, tc.want)
 		}
+	}
+	owner := Owner{HolderID: "holder-1", ClaimEpoch: 1}
+	selection := Selection{Action: switchActionWhole, Route: switchRouteHead, TargetV: VersionRef{LineID: 1, NodeID: 3}}
+	digest, err := switchSelectionDigest(selection)
+	requireOK(t, err)
+	held := CopyState{CopyID: "copy-1", RegistrationID: "reg-1", Generation: 1}
+	idx.receipts[receiptKey{"op:decision-a", "conflict_decision"}] = receipt{seq: 25, kind: "conflict_decision", ask: askBytes(ConflictDecisionAsk{
+		Project: operationProject, Obligation: "ob-1", ConflictID: "conflict-1", DecisionID: "A", Copy: held,
+		Choice: "adoptObserved", TargetV: selection.TargetV, ObservedHead: 3,
+		Extension: ConflictDecisionExt{Holder: owner, SelectionDigest: digest},
+	})}
+	idx.ext.conflicts["conflict-1"] = &conflictState{ID: "conflict-1", Obligation: "ob-2", Decision: "B"}
+	result, err := knownConflictResolution(idx, RecordRef{Seq: 25, Op: "op:decision-a", Step: "conflict_decision"}, ConflictResolution{
+		ConflictID: "conflict-1", DecisionID: "A", Choice: "adoptObserved", Copy: held, ObservedHead: 3,
+		Selection: selection, Owner: owner,
+	})
+	requireOK(t, err)
+	if result.Status != ConflictCompleted {
+		t.Fatalf("the decision of the closed instance answered %q, want %q", result.Status, ConflictCompleted)
 	}
 }
 

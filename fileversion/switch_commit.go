@@ -212,6 +212,9 @@ func (s *Seat) CommitSwitch(ctx context.Context, req SwitchCommitRequest) (Switc
 				return fmt.Errorf("fileversion: the switch %q holds a durable preparation; commit it through that preparation or cancel it: %w",
 					req.Plan.Operation, ErrInvalid)
 			}
+			if _, err := idx.sameAdoptionRequest(req); err != nil {
+				return err
+			}
 			// A cancelled request authorizes no adoption.
 			if err := checkOperationNotCancelled(idx, req.Plan.Operation); err != nil {
 				return err
@@ -622,27 +625,18 @@ func (w *Workspace) lookupAdoptCommit(idx *index, req SwitchCommitRequest) (*Swi
 	if err := idx.receiptInto(op, "bind", &ask, &out); err != nil {
 		return nil, err
 	}
-	var request SwitchRequestAsk
-	if err := idx.receiptInto(string(req.Plan.Operation), "switch_request", &request, nil); err != nil {
+	request, err := idx.sameAdoptionRequest(req)
+	if err != nil {
 		return nil, err
+	}
+	after := ask.Effect.ExpectedAfter
+	if ask.Effect.Reason != BindCauseAdopt || ask.Effect.CopyID != req.Plan.Copy.CopyID || ask.Effect.Thread != req.Plan.Thread ||
+		ask.Effect.NewV != req.Plan.Target || ask.Effect.DecisionID != req.Consent.DecisionID || after.ExpectedGeneration != req.Plan.Generation {
+		return nil, fmt.Errorf("fileversion: the adoption of %q landed for another request: %w", req.Plan.Operation, ErrOperationMismatch)
 	}
 	attached := switchAttachHead
 	if request.Selection.Route == switchRouteHistory {
 		attached = switchAttachHistory
-	}
-	after := ask.Effect.ExpectedAfter
-	want, err := encodeCanonical(request.Selection)
-	if err != nil {
-		return nil, err
-	}
-	got, err := encodeCanonical(req.Plan.Selection)
-	if err != nil {
-		return nil, err
-	}
-	if string(want) != string(got) || request.Base.Copy != req.Plan.Copy || request.Base.Thread != req.Plan.Thread ||
-		request.Base.Owner != req.Plan.Owner || request.Selection.TargetV != req.Plan.Target ||
-		ask.Effect.DecisionID != req.Consent.DecisionID || after.ExpectedGeneration != req.Plan.Generation {
-		return nil, fmt.Errorf("fileversion: the adoption of %q landed for another request: %w", req.Plan.Operation, ErrOperationMismatch)
 	}
 	return &SwitchCommitResult{
 		Commit:     RecordRef{Seq: info.Seq, Op: op, Step: "bind"},
@@ -653,6 +647,28 @@ func (w *Workspace) lookupAdoptCommit(idx *index, req SwitchCommitRequest) (*Swi
 		ResultNode: after.AnchorNode,
 		Attachment: attached,
 	}, nil
+}
+
+// sameAdoptionRequest compares the plan of an adoption with the request
+// the operation recorded.
+func (idx *index) sameAdoptionRequest(req SwitchCommitRequest) (*SwitchRequestAsk, error) {
+	var request SwitchRequestAsk
+	if err := idx.receiptInto(string(req.Plan.Operation), "switch_request", &request, nil); err != nil {
+		return nil, err
+	}
+	want, err := encodeCanonical(request.Selection)
+	if err != nil {
+		return nil, err
+	}
+	got, err := encodeCanonical(req.Plan.Selection)
+	if err != nil {
+		return nil, err
+	}
+	if string(want) != string(got) || request.Base.Copy != req.Plan.Copy || request.Base.Thread != req.Plan.Thread ||
+		request.Base.Owner != req.Plan.Owner || request.Selection.TargetV != req.Plan.Target {
+		return nil, fmt.Errorf("fileversion: the adoption of %q answers another request than the recorded one: %w", req.Plan.Operation, ErrOperationMismatch)
+	}
+	return &request, nil
 }
 
 // switchRoute is what the route of a selection turns into at the commit:

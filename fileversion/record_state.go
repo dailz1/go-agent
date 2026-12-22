@@ -36,6 +36,7 @@ type extIndex struct {
 	redirects    map[string]*stageState
 	switches     map[string]*stageState
 	dirs         map[string]*stageState
+	cancelled    map[string]bool
 	programs     map[string]*programState
 	credentials  map[string]string
 	consumed     map[string]string
@@ -187,6 +188,7 @@ func newExtIndex() *extIndex {
 		redirects:    make(map[string]*stageState),
 		switches:     make(map[string]*stageState),
 		dirs:         make(map[string]*stageState),
+		cancelled:    make(map[string]bool),
 		programs:     make(map[string]*programState),
 		credentials:  make(map[string]string),
 		consumed:     make(map[string]string),

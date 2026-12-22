@@ -55,13 +55,12 @@ func (idx *index) planOperationCancel(r record, ask *OperationCancelAsk, _ *Oper
 		if branch {
 			idx.ext.dirs[ask.OwnerRef.Op].Stage = "cancelled"
 		}
+		idx.ext.cancelled[ask.OwnerRef.Op] = true
 		idx.releaseHolderOps("operation_cancel", ask.OwnerRef.Op)
-		if holder, pending := idx.ext.holders[ask.OwnerRef.Op+":prepare"]; pending &&
-			(holder.Kind == "restore_prepared" || holder.Kind == "dir_prepare") {
-			idx.releaseHolder(ask.OwnerRef.Op + ":prepare")
-		}
-		if holder, pending := idx.ext.holders[ask.OwnerRef.Op+":handoff"]; pending && holder.Kind == "dir_handoff" {
-			idx.releaseHolder(ask.OwnerRef.Op + ":handoff")
+		for _, key := range []string{string(switchPrepareOp(OperationID(ask.OwnerRef.Op))), ask.OwnerRef.Op + ":prepare", ask.OwnerRef.Op + ":handoff"} {
+			if holder, pending := idx.ext.holders[key]; pending && idx.holderIsChildOf(key, holder.Kind, ask.OwnerRef.Op) {
+				idx.releaseHolder(key)
+			}
 		}
 		// A recorded direction is spent with the switch it directed: the
 		// release names the direction by the preparation it references.
@@ -69,12 +68,60 @@ func (idx *index) planOperationCancel(r record, ask *OperationCancelAsk, _ *Oper
 			if holder.Kind != "restore_direction" {
 				continue
 			}
-			if owner, ok := idx.directionOwner(op); ok && owner == ask.OwnerRef.Op+":prepare" {
+			if owner, ok := idx.directionOwner(op); ok &&
+				(owner == ask.OwnerRef.Op+":prepare" || owner == string(switchPrepareOp(OperationID(ask.OwnerRef.Op)))) {
 				idx.releaseHolder(op)
 			}
 		}
 		idx.addHolder(r.Op, "operation_cancel", r.Seq, recordRefs{}, "the cancellation holds no reference")
 	}, nil
+}
+
+// holderIsChildOf reports whether the holder at a child key is the child
+// of the owner operation: the kind is one the lane writes under that key,
+// and the record the holder stands for names the owner.
+func (idx *index) holderIsChildOf(key, kind, owner string) bool {
+	stored, ok := idx.receipts[receiptKey{key, kind}]
+	if !ok {
+		return false
+	}
+	var ref RecordRef
+	switch kind {
+	case "restore_prepared":
+		var ask RestorePreparedAsk
+		if decodeCanonicalShape(stored.ask, &ask) != nil {
+			return false
+		}
+		source, err := idx.resolveRef(ask.SourceRef)
+		if err != nil {
+			return false
+		}
+		if source.Kind == "switch_request" {
+			ref = ask.SourceRef
+			break
+		}
+		var saved BoundarySavedAsk
+		if err := idx.receiptInto(source.Op, source.Step, &saved, nil); err != nil || saved.RequestRef == nil {
+			return false
+		}
+		ref = *saved.RequestRef
+	case "dir_prepare":
+		var ask DirPrepareAsk
+		if decodeCanonicalShape(stored.ask, &ask) != nil {
+			return false
+		}
+		ref = ask.IntentRef
+	case "dir_handoff":
+		var ask DirHandoffAsk
+		if decodeCanonicalShape(stored.ask, &ask) != nil {
+			return false
+		}
+		ref = ask.IntentRef
+	default:
+		return false
+	}
+	request, err := idx.resolveRef(ref)
+	return err == nil && request.Op == owner
 }
 
 // planRehomePrepared reserves the candidate registration of a relocation,

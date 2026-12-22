@@ -42,6 +42,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -2834,7 +2835,6 @@ func (w *Workspace) cancelBranchSuccessor(ctx context.Context, req BranchCancel)
 func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, successor bool) (RecordRef, error) {
 	cancelOp := OperationID(string(req.Intent) + ":cancel")
 	var ref RecordRef
-	var reserved []string
 	err := w.withProject(ctx, func(idx *index) error {
 		if info, ok := idx.ext.records[recordKey(string(cancelOp), "operation_cancel")]; ok {
 			ref = RecordRef{Seq: info.Seq, Op: string(cancelOp), Step: "operation_cancel"}
@@ -2896,31 +2896,18 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 			return err
 		}
 		ref = foldedRef(idx, string(cancelOp), "operation_cancel")
-		var err error
-		reserved, err = reservationIDsOf(idx, req.Intent)
-		return err
+		return nil
 	})
 	if err != nil {
 		return RecordRef{}, err
 	}
-	if len(reserved) == 0 {
-		if err := w.withProject(ctx, func(idx *index) error {
-			if _, released := idx.ext.records[recordKey(string(switchChildOp(req.Intent, ":release")), "reserve_release")]; released {
-				return nil
-			}
-			var err error
-			reserved, err = reservationIDsOf(idx, req.Intent)
-			return err
-		}); err != nil {
-			return RecordRef{}, err
-		}
-	}
-	if len(reserved) == 0 {
-		return ref, nil
-	}
 	if err := w.withProject(ctx, func(idx *index) error {
-		held := make([]string, 0, len(reserved))
-		for _, id := range reserved {
+		ids, err := reservationIDsOf(idx, req.Intent)
+		if err != nil {
+			return err
+		}
+		held := make([]string, 0, len(ids))
+		for _, id := range ids {
 			if state, known := idx.ext.reservations[id]; !known || !state.Released {
 				held = append(held, id)
 			}
@@ -2928,13 +2915,20 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 		if len(held) == 0 {
 			return nil
 		}
+		key := switchChildOp(req.Intent, ":release")
+		for n := 2; ; n++ {
+			if _, taken := idx.ext.records[recordKey(string(key), "reserve_release")]; !taken {
+				break
+			}
+			key = switchChildOp(req.Intent, ":release:"+strconv.Itoa(n))
+		}
 		release := &ReserveReleaseAsk{
 			Project:        w.project,
 			OwnerOp:        req.Intent,
 			ReservationIDs: held,
 			TerminalRef:    ref,
 		}
-		_, err := w.appendSwitchRecord(switchChildOp(req.Intent, ":release"), release, &ReserveReleaseOut{AtUTCns: timeNow().UnixNano()}, nil)
+		_, err = w.appendSwitchRecord(key, release, &ReserveReleaseOut{AtUTCns: timeNow().UnixNano()}, nil)
 		return err
 	}); err != nil {
 		return ref, err

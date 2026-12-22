@@ -372,8 +372,10 @@ func knownConflictResolution(idx *index, ref RecordRef, req ConflictResolution) 
 		Status:     ConflictKnown,
 	}
 	state, open := idx.ext.conflicts[req.ConflictID]
+	instance, known := conflictInstance(idx, req.ConflictID, prior.Obligation, ref.Seq)
+	live, hasLive := conflictInstance(idx, req.ConflictID, "", 0)
 	switch {
-	case !open:
+	case !open, known && (!hasLive || live != instance):
 		result.Status = closedConflictStatus(idx, req.ConflictID, prior.Obligation, prior.DecisionID, ref.Seq)
 	case state.Decision != prior.DecisionID:
 		result.Status = ConflictSuperseded
@@ -388,46 +390,62 @@ func closedConflictStatus(idx *index, conflictID string, obligation ObligationID
 	return ConflictCompleted
 }
 
-// Only the decision the terminal frame of the conflict finished is
-// completed; every other recorded decision of that conflict was superseded.
-// The conflict is the record the decision was made on, so a reused
-// conflict ID on another duty or a later conflict answers for itself.
-func conflictWinner(idx *index, conflictID string, obligation ObligationID, beforeSeq uint64) (string, bool) {
-	var conflict RecordRef
+// conflictInstance returns the head_conflict record a decision was made
+// on: the newest one with this ID, of this duty when one is named, that
+// precedes the decision. Without a duty and a bound it is the newest
+// record with this ID, whatever instance of it is open now.
+func conflictInstance(idx *index, conflictID string, obligation ObligationID, beforeSeq uint64) (RecordRef, bool) {
+	var newest RecordRef
 	found := false
 	for key, stored := range idx.receipts {
-		if stored.kind != "head_conflict" || stored.seq >= beforeSeq {
+		if stored.kind != "head_conflict" || (beforeSeq != 0 && stored.seq >= beforeSeq) {
 			continue
 		}
 		var ask HeadConflictAsk
-		if decodeCanonicalShape(stored.ask, &ask) != nil || ask.ConflictID != conflictID || ask.Obligation != obligation {
+		if decodeCanonicalShape(stored.ask, &ask) != nil || ask.ConflictID != conflictID ||
+			(obligation != "" && ask.Obligation != obligation) {
 			continue
 		}
-		if !found || stored.seq > conflict.Seq {
-			conflict = RecordRef{Seq: stored.seq, Op: key.op, Step: key.step}
+		if !found || stored.seq > newest.Seq {
+			newest = RecordRef{Seq: stored.seq, Op: key.op, Step: key.step}
 			found = true
 		}
 	}
+	return newest, found
+}
+
+// Only the decision the terminal frame of the conflict finished is
+// completed; every other recorded decision of that conflict was superseded.
+// The frame is matched to the conflict record the decision was made on, so
+// a reused conflict ID on another duty or a later conflict answers for
+// itself, and a reference that names no sequence resolves like any other.
+func conflictWinner(idx *index, conflictID string, obligation ObligationID, beforeSeq uint64) (string, bool) {
+	conflict, found := conflictInstance(idx, conflictID, obligation, beforeSeq)
 	if !found {
 		return "", false
 	}
 	for _, stored := range idx.receipts {
+		var finish *DecisionFinish
 		switch stored.kind {
 		case "switch_commit":
 			var ask SwitchCommitAsk
-			if decodeCanonicalShape(stored.ask, &ask) != nil || ask.Bind.DecisionFinish == nil ||
-				ask.Bind.DecisionFinish.ConflictRef == nil || *ask.Bind.DecisionFinish.ConflictRef != conflict {
-				continue
+			if decodeCanonicalShape(stored.ask, &ask) == nil {
+				finish = ask.Bind.DecisionFinish
 			}
-			return ask.Bind.DecisionFinish.DecisionID, true
 		case "dir_complete":
 			var ask DirCompleteAsk
-			if decodeCanonicalShape(stored.ask, &ask) != nil || ask.Bind.DecisionFinish == nil ||
-				ask.Bind.DecisionFinish.ConflictRef == nil || *ask.Bind.DecisionFinish.ConflictRef != conflict {
-				continue
+			if decodeCanonicalShape(stored.ask, &ask) == nil {
+				finish = ask.Bind.DecisionFinish
 			}
-			return ask.Bind.DecisionFinish.DecisionID, true
 		}
+		if finish == nil || finish.ConflictRef == nil {
+			continue
+		}
+		info, err := idx.resolveRef(*finish.ConflictRef)
+		if err != nil || info.Seq != conflict.Seq || info.Op != conflict.Op || info.Step != conflict.Step {
+			continue
+		}
+		return finish.DecisionID, true
 	}
 	return "", false
 }
@@ -700,11 +718,23 @@ func checkNoLiveChild(idx *index, conflict recordInfo, own string) error {
 // childSettled reports whether the lane of an operation ended: its
 // switch committed, its directory completed or it was cancelled.
 func childSettled(idx *index, op string) bool {
-	for _, step := range []string{"commit", "cancel", "complete"} {
-		if _, ok := idx.ext.records[recordKey(op+":"+step, map[string]string{
-			"commit": "switch_commit", "cancel": "operation_cancel", "complete": "dir_complete",
-		}[step])]; ok {
-			return true
+	if operationCancelled(idx, OperationID(op)) {
+		return true
+	}
+	if stored, ok := idx.receipts[receiptKey{op + ":commit", "switch_commit"}]; ok {
+		var ask SwitchCommitAsk
+		if decodeCanonicalShape(stored.ask, &ask) == nil {
+			if records, err := idx.readSwitchCommitRecords(ask.PreparedRef); err == nil && records.requestOp == op {
+				return true
+			}
+		}
+	}
+	if stored, ok := idx.receipts[receiptKey{op + ":complete", "dir_complete"}]; ok {
+		var ask DirCompleteAsk
+		if decodeCanonicalShape(stored.ask, &ask) == nil {
+			if intent, err := idx.resolveRef(ask.IntentRef); err == nil && intent.Op == op {
+				return true
+			}
 		}
 	}
 	return false
