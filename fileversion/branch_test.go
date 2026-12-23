@@ -835,7 +835,7 @@ func TestBranchMaterializeRefusesBeforeTheHandoffAndAfterACancel(t *testing.T) {
 	f.requireNoRecord(t, "op:early:prepare", "dir_prepare")
 	// The cancellation is idempotent and a cancelled branch cannot be
 	// handed off.
-	again, err := f.workspace.CancelBranch(t.Context(), BranchCancel{Intent: "op:early", DecisionID: "cancel-1", Owner: f.owner})
+	again, err := f.workspace.CancelBranch(t.Context(), BranchCancel{Intent: "op:early", DecisionID: "cancel-1", Owner: f.owner, Reason: "user"})
 	requireOK(t, err)
 	if again != ref {
 		t.Fatal("the retry of the cancellation answered with another record")
@@ -1368,7 +1368,7 @@ func TestDirectoryCancelCompletionAndIdempotencyRace(t *testing.T) {
 		t.Fatal("the cancelled branch created its destination")
 	}
 	if again, err := f.workspace.CancelBranch(t.Context(), BranchCancel{
-		Intent: "op:race-cut", DecisionID: "cancel-cut", Owner: f.owner,
+		Intent: "op:race-cut", DecisionID: "cancel-cut", Owner: f.owner, Reason: "user",
 	}); err != nil || again != cancelled {
 		t.Fatalf("the retry of the cancellation answered %v, %v", again, err)
 	}

@@ -2837,6 +2837,12 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 	var ref RecordRef
 	err := w.withProject(ctx, func(idx *index) error {
 		if info, ok := idx.ext.records[recordKey(string(cancelOp), "operation_cancel")]; ok {
+			// The terminal of the release is the cancellation this request
+			// asks for: a record that sits at its key and names another
+			// request, or another decision, releases nothing.
+			if err := idx.cancelRecordAnswers(cancelOp, req); err != nil {
+				return err
+			}
 			ref = RecordRef{Seq: info.Seq, Op: string(cancelOp), Step: "operation_cancel"}
 			return nil
 		}
@@ -2864,7 +2870,7 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 					req.Seat.copyID, ask.Base.Copy.CopyID, ErrInvalid)
 			}
 		}
-		state := idx.ext.dirs[string(req.Intent)]
+		laneOp, state := idx.ownedDirLane(string(req.Intent))
 		if state == nil {
 			// A request whose intent was never registered, because its
 			// approval was refused, is cancelled as a request alone: its
@@ -2878,7 +2884,7 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 				return fmt.Errorf("fileversion: the branch %q is in the stage %q: the materialization started: %w",
 					req.Intent, state.Stage, ErrPendingWork)
 			}
-			if err := w.noComponentCreated(ctx, idx, req.Intent); err != nil {
+			if err := w.noComponentCreated(ctx, idx, OperationID(laneOp)); err != nil {
 				return err
 			}
 		}
@@ -2915,34 +2921,76 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 		if len(held) == 0 {
 			return nil
 		}
-		key := switchChildOp(req.Intent, ":release")
-		for n := 2; ; n++ {
-			if _, taken := idx.ext.records[recordKey(string(key), "reserve_release")]; !taken {
-				break
+		// One record releases a bounded list: the reservations of an
+		// operation that recorded several of them are released in as many
+		// records as the bound takes, each under the first key no release
+		// of the operation holds.
+		for len(held) > 0 {
+			batch := held
+			if len(batch) > maxTerminalList {
+				batch = held[:maxTerminalList]
 			}
-			key = switchChildOp(req.Intent, ":release:"+strconv.Itoa(n))
+			held = held[len(batch):]
+			key := switchChildOp(req.Intent, ":release")
+			for n := 2; ; n++ {
+				if _, taken := idx.ext.records[recordKey(string(key), "reserve_release")]; !taken {
+					break
+				}
+				key = switchChildOp(req.Intent, ":release:"+strconv.Itoa(n))
+			}
+			release := &ReserveReleaseAsk{
+				Project:        w.project,
+				OwnerOp:        req.Intent,
+				ReservationIDs: batch,
+				TerminalRef:    ref,
+			}
+			if _, err := w.appendSwitchRecord(key, release, &ReserveReleaseOut{AtUTCns: timeNow().UnixNano()}, nil); err != nil {
+				return err
+			}
 		}
-		release := &ReserveReleaseAsk{
-			Project:        w.project,
-			OwnerOp:        req.Intent,
-			ReservationIDs: held,
-			TerminalRef:    ref,
-		}
-		_, err = w.appendSwitchRecord(key, release, &ReserveReleaseOut{AtUTCns: timeNow().UnixNano()}, nil)
-		return err
+		return nil
 	}); err != nil {
 		return ref, err
 	}
 	return ref, nil
 }
 
-// reservationIDsOf returns the IDs of the reservation the operation
-// recorded, under either child key a switch may use, and only when the
-// record belongs to the operation.
+// cancelRecordAnswers reports whether the cancellation filed under a
+// record ID is the cancellation this request asks for: the record names
+// the request of the operation, with the same decision, owner, reason and
+// disposition. The stage is not compared: it is read from the state the
+// cancellation changed.
+func (idx *index) cancelRecordAnswers(op OperationID, req BranchCancel) error {
+	stored, ok := idx.receipts[receiptKey{string(op), "operation_cancel"}]
+	if !ok {
+		return fmt.Errorf("fileversion: the cancellation %q is not in the log: %w", op, ErrNotFound)
+	}
+	var prior OperationCancelAsk
+	if err := decodeCanonicalShape(stored.ask, &prior); err != nil {
+		return err
+	}
+	if prior.OwnerRef.Op != string(req.Intent) || prior.OwnerRef.Step != "switch_request" ||
+		prior.DecisionID != req.DecisionID || prior.Owner != req.Owner || prior.Reason != req.Reason ||
+		!sameRecordRef(prior.DispositionRef, req.DispositionRef) {
+		return fmt.Errorf("fileversion: the cancellation %q was recorded for another request: %w", op, ErrOperationMismatch)
+	}
+	return nil
+}
+
+func sameRecordRef(a, b *RecordRef) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// reservationIDsOf returns the IDs of every reservation the operation
+// recorded, whatever record ID each of them was filed under.
 func reservationIDsOf(idx *index, op OperationID) ([]string, error) {
-	for _, key := range []string{string(op) + ":reserve", string(switchChildOp(op, ":reserve"))} {
-		stored, ok := idx.receipts[receiptKey{key, "reserve"}]
-		if !ok {
+	seen := map[string]bool{}
+	var ids []string
+	for _, stored := range idx.receipts {
+		if stored.kind != "reserve" {
 			continue
 		}
 		var ask ReserveAsk
@@ -2956,9 +3004,15 @@ func reservationIDsOf(idx *index, op OperationID) ([]string, error) {
 		if err := decodeCanonicalShape(stored.out, &out); err != nil {
 			return nil, err
 		}
-		return out.ReservationIDs, nil
+		for _, id := range out.ReservationIDs {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
 	}
-	return nil, nil
+	slices.Sort(ids)
+	return ids, nil
 }
 
 // noComponentCreated proves that nothing of the destination exists.

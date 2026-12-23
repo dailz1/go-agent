@@ -438,11 +438,23 @@ func conflictWinner(idx *index, conflictID string, obligation ObligationID, befo
 				finish = ask.Bind.DecisionFinish
 			}
 		}
-		if finish == nil || finish.ConflictRef == nil {
+		if finish == nil {
 			continue
 		}
-		info, err := idx.resolveRef(*finish.ConflictRef)
-		if err != nil || info.Seq != conflict.Seq || info.Op != conflict.Op || info.Step != conflict.Step {
+		if finish.ConflictRef != nil {
+			info, err := idx.resolveRef(*finish.ConflictRef)
+			if err != nil || info.Seq != conflict.Seq || info.Op != conflict.Op || info.Step != conflict.Step {
+				continue
+			}
+			return finish.DecisionID, true
+		}
+		// A frame that names no conflict record finished the instance
+		// that was open when it landed.
+		if finish.ConflictID != conflictID || finish.Obligation == "" {
+			continue
+		}
+		at, ok := conflictInstance(idx, finish.ConflictID, finish.Obligation, stored.seq)
+		if !ok || at.Seq != conflict.Seq || at.Op != conflict.Op {
 			continue
 		}
 		return finish.DecisionID, true
@@ -719,22 +731,25 @@ func checkNoLiveChild(idx *index, conflict recordInfo, own string) error {
 // switch committed, its directory completed or it was cancelled.
 func childSettled(idx *index, op string) bool {
 	if operationCancelled(idx, OperationID(op)) {
+		return idx.cancellationSettled(op)
+	}
+	return idx.committedFor(op) || idx.completedFor(op)
+}
+
+// cancellationSettled reports whether the cancellation of an operation
+// settled its lane for a replacement. A lane that never armed left no
+// work to reconcile; an armed one is settled once a recorded direction
+// disposes of one of its preparations.
+func (idx *index) cancellationSettled(op string) bool {
+	if !idx.armedFor(op) {
 		return true
 	}
-	if stored, ok := idx.receipts[receiptKey{op + ":commit", "switch_commit"}]; ok {
-		var ask SwitchCommitAsk
-		if decodeCanonicalShape(stored.ask, &ask) == nil {
-			if records, err := idx.readSwitchCommitRecords(ask.PreparedRef); err == nil && records.requestOp == op {
-				return true
-			}
+	for key, stored := range idx.receipts {
+		if stored.kind != "restore_direction" {
+			continue
 		}
-	}
-	if stored, ok := idx.receipts[receiptKey{op + ":complete", "dir_complete"}]; ok {
-		var ask DirCompleteAsk
-		if decodeCanonicalShape(stored.ask, &ask) == nil {
-			if intent, err := idx.resolveRef(ask.IntentRef); err == nil && intent.Op == op {
-				return true
-			}
+		if prepared, ok := idx.directionOwner(key.op); ok && idx.preparedIsChildOf(prepared, op) {
+			return true
 		}
 	}
 	return false

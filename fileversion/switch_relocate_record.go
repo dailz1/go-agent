@@ -24,6 +24,11 @@ var switchRelocateRecordPlanners = map[string]operationPlanner{
 // branch keeps the stage of its lane under its intent, so the expected
 // stage is compared with that stage first, and a cancelled branch is
 // marked cancelled under both.
+//
+// The record is folded on what the log holds, not on the stage the caller
+// states: an operation that landed is never cancelled. The release reads
+// the owner from every pending record of the lane, whatever key the
+// record was filed under.
 func (idx *index) planOperationCancel(r record, ask *OperationCancelAsk, _ *OperationCancelOut) (recordRefs, func(), error) {
 	owner, err := idx.resolveRef(ask.OwnerRef)
 	if err != nil {
@@ -35,93 +40,225 @@ func (idx *index) planOperationCancel(r record, ask *OperationCancelAsk, _ *Oper
 	if ask.DecisionID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the cancellation has no decision ID")
 	}
-	_, branch := idx.ext.dirs[ask.OwnerRef.Op]
+	op := ask.OwnerRef.Op
+	if err := idx.checkCancelLanded(op); err != nil {
+		return recordRefs{}, nil, err
+	}
+	intents := idx.intentsAnswering(op)
 	if ask.ExpectedStage != "" {
-		state := idx.ext.switches[ask.OwnerRef.Op]
-		if branch {
-			state = idx.ext.dirs[ask.OwnerRef.Op]
+		state := idx.ext.switches[op]
+		if _, lane := idx.ownedDirLane(op); lane != nil {
+			state = lane
 		}
 		if state == nil {
-			return recordRefs{}, nil, fmt.Errorf("the request %q is unknown", ask.OwnerRef.Op)
+			return recordRefs{}, nil, fmt.Errorf("the request %q is unknown", op)
 		}
 		if state.Stage != ask.ExpectedStage {
 			return recordRefs{}, nil, fmt.Errorf("the request is in stage %q, not %q", state.Stage, ask.ExpectedStage)
 		}
 	}
 	return recordRefs{}, func() {
-		if state, ok := idx.ext.switches[ask.OwnerRef.Op]; ok {
+		if state, ok := idx.ext.switches[op]; ok {
 			state.Stage = "cancelled"
 		}
-		if branch {
-			idx.ext.dirs[ask.OwnerRef.Op].Stage = "cancelled"
+		for _, intentOp := range intents {
+			if state := idx.ext.dirs[intentOp]; state != nil {
+				state.Stage = "cancelled"
+			}
 		}
-		idx.ext.cancelled[ask.OwnerRef.Op] = true
-		idx.releaseHolderOps("operation_cancel", ask.OwnerRef.Op)
-		for _, key := range []string{string(switchPrepareOp(OperationID(ask.OwnerRef.Op))), ask.OwnerRef.Op + ":prepare", ask.OwnerRef.Op + ":handoff"} {
-			if holder, pending := idx.ext.holders[key]; pending && idx.holderIsChildOf(key, holder.Kind, ask.OwnerRef.Op) {
-				idx.releaseHolder(key)
+		idx.ext.cancelled[op] = true
+		if holder, pending := idx.ext.holders[op]; pending && holder.Kind == "switch_request" {
+			idx.releaseHolder(op)
+		}
+		for key, holder := range idx.ext.holders {
+			switch holder.Kind {
+			case "restore_prepared", "dir_prepare", "dir_handoff", "dir_intent":
+				if idx.holderIsChildOf(key, holder.Kind, op) {
+					idx.releaseHolder(key)
+				}
 			}
 		}
 		// A recorded direction is spent with the switch it directed: the
-		// release names the direction by the preparation it references.
-		for op, holder := range idx.ext.holders {
+		// direction is released when the preparation it references is a
+		// preparation of the cancelled operation.
+		for key, holder := range idx.ext.holders {
 			if holder.Kind != "restore_direction" {
 				continue
 			}
-			if owner, ok := idx.directionOwner(op); ok &&
-				(owner == ask.OwnerRef.Op+":prepare" || owner == string(switchPrepareOp(OperationID(ask.OwnerRef.Op)))) {
-				idx.releaseHolder(op)
+			if prepared, ok := idx.directionOwner(key); ok && idx.preparedIsChildOf(prepared, op) {
+				idx.releaseHolder(key)
 			}
 		}
 		idx.addHolder(r.Op, "operation_cancel", r.Seq, recordRefs{}, "the cancellation holds no reference")
 	}, nil
 }
 
-// holderIsChildOf reports whether the holder at a child key is the child
-// of the owner operation: the kind is one the lane writes under that key,
-// and the record the holder stands for names the owner.
+// checkCancelLanded refuses the cancellation of an operation that landed:
+// a commit of its request, an adoption that answers its request, or the
+// completion of a directory lane that answers it, under any record ID.
+func (idx *index) checkCancelLanded(op string) error {
+	if idx.committedFor(op) {
+		return fmt.Errorf("the switch %q landed: %w", op, ErrInvalid)
+	}
+	if idx.completedFor(op) {
+		return fmt.Errorf("the branch %q is complete: %w", op, ErrInvalid)
+	}
+	if stored, ok := idx.receipts[receiptKey{op + ":adopt", "bind"}]; ok {
+		var ask BindAsk
+		var request SwitchRequestAsk
+		if decodeCanonicalShape(stored.ask, &ask) == nil && idx.receiptInto(op, "switch_request", &request, nil) == nil &&
+			ask.Effect.Reason == BindCauseAdopt && ask.Effect.CopyID == request.Base.Copy.CopyID &&
+			ask.Effect.Thread == request.Base.Thread && ask.Effect.NewV == request.Selection.TargetV {
+			return fmt.Errorf("the switch %q landed: %w", op, ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// committedFor reports whether a switch commit of the request of an
+// operation is on record, under any record ID.
+func (idx *index) committedFor(op string) bool {
+	for _, stored := range idx.receipts {
+		if stored.kind != "switch_commit" {
+			continue
+		}
+		var ask SwitchCommitAsk
+		if decodeCanonicalShape(stored.ask, &ask) != nil {
+			continue
+		}
+		if records, err := idx.readSwitchCommitRecords(ask.PreparedRef); err == nil && records.requestOp == op {
+			return true
+		}
+	}
+	return false
+}
+
+// completedFor reports whether a directory completion of a lane that
+// answers the request of an operation is on record, under any record ID.
+func (idx *index) completedFor(op string) bool {
+	for _, stored := range idx.receipts {
+		if stored.kind != "dir_complete" {
+			continue
+		}
+		var ask DirCompleteAsk
+		if decodeCanonicalShape(stored.ask, &ask) == nil && idx.intentRefAnswers(ask.IntentRef, op) {
+			return true
+		}
+	}
+	return false
+}
+
+// armedFor reports whether a preparation of the request of an operation is
+// on record, under any record ID.
+func (idx *index) armedFor(op string) bool {
+	for key, stored := range idx.receipts {
+		if stored.kind == "restore_prepared" && idx.preparedIsChildOf(key.op, op) {
+			return true
+		}
+	}
+	return false
+}
+
+// intentsAnswering lists the directory intents that answer the request of
+// an operation, whatever operation ID each was filed under.
+func (idx *index) intentsAnswering(op string) []string {
+	var intents []string
+	for key, stored := range idx.receipts {
+		if stored.kind == "dir_intent" && idx.intentAnswers(key.op, op) {
+			intents = append(intents, key.op)
+		}
+	}
+	return intents
+}
+
+// ownedDirLane returns the operation ID and the stage of the directory
+// lane of an operation: the lane of an intent that answers its request.
+func (idx *index) ownedDirLane(op string) (string, *stageState) {
+	for _, intentOp := range idx.intentsAnswering(op) {
+		if state := idx.ext.dirs[intentOp]; state != nil {
+			return intentOp, state
+		}
+	}
+	return "", nil
+}
+
+// preparedIsChildOf reports whether the preparation filed under a record
+// ID is a preparation of the owner operation: its source is the request of
+// the owner, or the saved source that names that request.
+func (idx *index) preparedIsChildOf(preparedOp, owner string) bool {
+	stored, ok := idx.receipts[receiptKey{preparedOp, "restore_prepared"}]
+	if !ok {
+		return false
+	}
+	var ask RestorePreparedAsk
+	if decodeCanonicalShape(stored.ask, &ask) != nil {
+		return false
+	}
+	source, err := idx.resolveRef(ask.SourceRef)
+	if err != nil {
+		return false
+	}
+	if source.Kind == "switch_request" {
+		return source.Op == owner
+	}
+	var saved BoundarySavedAsk
+	if err := idx.receiptInto(source.Op, source.Step, &saved, nil); err != nil || saved.RequestRef == nil {
+		return false
+	}
+	request, err := idx.resolveRef(*saved.RequestRef)
+	return err == nil && request.Kind == "switch_request" && request.Op == owner
+}
+
+// intentAnswers reports whether the directory intent filed under an
+// operation ID answers the switch request of the owner operation.
+func (idx *index) intentAnswers(intentOp, owner string) bool {
+	stored, ok := idx.receipts[receiptKey{intentOp, "dir_intent"}]
+	if !ok {
+		return false
+	}
+	var ask DirIntentAsk
+	if decodeCanonicalShape(stored.ask, &ask) != nil {
+		return false
+	}
+	request, err := idx.resolveRef(ask.SourceRef)
+	return err == nil && request.Kind == "switch_request" && request.Op == owner
+}
+
+// intentRefAnswers reports whether the intent a reference names answers
+// the switch request of the owner operation.
+func (idx *index) intentRefAnswers(ref RecordRef, owner string) bool {
+	intent, err := idx.resolveRef(ref)
+	return err == nil && intent.Kind == "dir_intent" && idx.intentAnswers(intent.Op, owner)
+}
+
+// holderIsChildOf reports whether the holder at a key is a child of the
+// owner operation: the kind is one the lane writes under a child key, and
+// the record the holder stands for names the owner as the request it
+// answers.
 func (idx *index) holderIsChildOf(key, kind, owner string) bool {
 	stored, ok := idx.receipts[receiptKey{key, kind}]
 	if !ok {
 		return false
 	}
-	var ref RecordRef
 	switch kind {
 	case "restore_prepared":
-		var ask RestorePreparedAsk
-		if decodeCanonicalShape(stored.ask, &ask) != nil {
-			return false
-		}
-		source, err := idx.resolveRef(ask.SourceRef)
-		if err != nil {
-			return false
-		}
-		if source.Kind == "switch_request" {
-			ref = ask.SourceRef
-			break
-		}
-		var saved BoundarySavedAsk
-		if err := idx.receiptInto(source.Op, source.Step, &saved, nil); err != nil || saved.RequestRef == nil {
-			return false
-		}
-		ref = *saved.RequestRef
+		return idx.preparedIsChildOf(key, owner)
 	case "dir_prepare":
 		var ask DirPrepareAsk
 		if decodeCanonicalShape(stored.ask, &ask) != nil {
 			return false
 		}
-		ref = ask.IntentRef
+		return idx.intentRefAnswers(ask.IntentRef, owner)
 	case "dir_handoff":
 		var ask DirHandoffAsk
 		if decodeCanonicalShape(stored.ask, &ask) != nil {
 			return false
 		}
-		ref = ask.IntentRef
-	default:
-		return false
+		return idx.intentRefAnswers(ask.IntentRef, owner)
+	case "dir_intent":
+		return idx.intentAnswers(key, owner)
 	}
-	request, err := idx.resolveRef(ref)
-	return err == nil && request.Op == owner
+	return false
 }
 
 // planRehomePrepared reserves the candidate registration of a relocation,

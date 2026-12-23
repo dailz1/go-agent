@@ -219,7 +219,7 @@ func TestIssue48ReleaseLookup(t *testing.T) {
 		requireOK(t, f.capacity.Release(ctx, f.store, "op:sweep", ReserveReleaseAsk{
 			Project: f.workspace.project, OwnerOp: "op:race", ReservationIDs: ids, TerminalRef: cancelRef,
 		}))
-		ref, err := f.workspace.CancelBranch(ctx, BranchCancel{Intent: "op:race", Owner: f.owner, DecisionID: "cancel"})
+		ref, err := f.workspace.CancelBranch(ctx, BranchCancel{Intent: "op:race", Owner: f.owner, DecisionID: "cancel", Reason: "interrupted before the release"})
 		requireOK(t, err)
 		if ref.Step != "operation_cancel" {
 			t.Fatalf("the replay answered %v", ref)

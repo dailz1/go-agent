@@ -108,9 +108,16 @@ func dirKindCases() []kindCase {
 			}, &DirCompleteOut{AtUTCns: 51, CopyCode: 2, Line: opened.Line})
 		}},
 		{kind: "operation_cancel", op: "op:cancel", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
+			// A request of its own: the switch of the catalog landed already,
+			// and a landed switch is never cancelled.
+			shown, head, _ := switchCatalogState(t, f)
+			request, requestOut := f.switchRequestAsk("op:withdrawn", head.NodeID)
+			request.Base.Version, request.Base.Expectation.AnchorNode = shown, shown.NodeID
+			requestOut.RequestID = "req-withdrawn"
+			appendRecord(t, f.store, "op:withdrawn", request, requestOut)
 			return wrap(&OperationCancelAsk{
 				Project:    operationProject,
-				OwnerRef:   holderRef(t, f.store, "op:switch", "switch_request"),
+				OwnerRef:   holderRef(t, f.store, "op:withdrawn", "switch_request"),
 				DecisionID: "decision-5",
 				Owner:      Owner{HolderID: "holder-1", ClaimEpoch: 1},
 				Reason:     "cancelled",

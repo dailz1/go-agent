@@ -208,7 +208,7 @@ func (s *Seat) CommitSwitch(ctx context.Context, req SwitchCommitRequest) (Switc
 				result = *prior
 				return nil
 			}
-			if _, prepared := idx.ext.records[recordKey(string(switchPrepareOp(req.Plan.Operation)), "restore_prepared")]; prepared {
+			if idx.armedFor(string(req.Plan.Operation)) {
 				return fmt.Errorf("fileversion: the switch %q holds a durable preparation; commit it through that preparation or cancel it: %w",
 					req.Plan.Operation, ErrInvalid)
 			}
@@ -630,8 +630,15 @@ func (w *Workspace) lookupAdoptCommit(idx *index, req SwitchCommitRequest) (*Swi
 		return nil, err
 	}
 	after := ask.Effect.ExpectedAfter
+	want := Expectation{
+		CopyID:             req.Plan.Copy.CopyID,
+		ExpectedLine:       req.Plan.Target.LineID,
+		ExpectedGeneration: req.Plan.Generation,
+		AnchorNode:         req.Plan.Target.NodeID,
+	}
 	if ask.Effect.Reason != BindCauseAdopt || ask.Effect.CopyID != req.Plan.Copy.CopyID || ask.Effect.Thread != req.Plan.Thread ||
-		ask.Effect.NewV != req.Plan.Target || ask.Effect.DecisionID != req.Consent.DecisionID || after.ExpectedGeneration != req.Plan.Generation {
+		ask.Effect.NewV != req.Plan.Target || ask.Effect.DecisionID != req.Consent.DecisionID || after != want ||
+		out.Generation != req.Plan.Generation || ask.Effect.NewGeneration != req.Plan.Generation {
 		return nil, fmt.Errorf("fileversion: the adoption of %q landed for another request: %w", req.Plan.Operation, ErrOperationMismatch)
 	}
 	attached := switchAttachHead
@@ -665,7 +672,8 @@ func (idx *index) sameAdoptionRequest(req SwitchCommitRequest) (*SwitchRequestAs
 		return nil, err
 	}
 	if string(want) != string(got) || request.Base.Copy != req.Plan.Copy || request.Base.Thread != req.Plan.Thread ||
-		request.Base.Owner != req.Plan.Owner || request.Selection.TargetV != req.Plan.Target {
+		request.Base.Owner != req.Plan.Owner || request.Selection.TargetV != req.Plan.Target ||
+		request.Base.ScopeHash != req.Plan.ScopeHash {
 		return nil, fmt.Errorf("fileversion: the adoption of %q answers another request than the recorded one: %w", req.Plan.Operation, ErrOperationMismatch)
 	}
 	return &request, nil

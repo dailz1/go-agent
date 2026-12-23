@@ -106,6 +106,11 @@ func (idx *index) planReserveRelease(_ record, ask *ReserveReleaseAsk, _ *Reserv
 		if state.Released {
 			return recordRefs{}, nil, fmt.Errorf("reservation %q is already released", id)
 		}
+		stored, ok := idx.receipts[receiptKey{state.Op, "reserve"}]
+		var reserved ReserveAsk
+		if !ok || decodeCanonicalShape(stored.ask, &reserved) != nil || reserved.OwnerOp != ask.OwnerOp {
+			return recordRefs{}, nil, fmt.Errorf("reservation %q belongs to another operation than %q", id, ask.OwnerOp)
+		}
 		released = append(released, state)
 	}
 	terminal, err := idx.resolveRef(ask.TerminalRef)
@@ -114,6 +119,15 @@ func (idx *index) planReserveRelease(_ record, ask *ReserveReleaseAsk, _ *Reserv
 	}
 	if !terminalKindIsTerminal(terminal.Kind) {
 		return recordRefs{}, nil, fmt.Errorf("record %q is not a terminal state", terminal.Kind)
+	}
+	// A cancellation releases the reservations of the operation it
+	// cancels: the terminal of a release is the cancellation of its owner.
+	if terminal.Kind == "operation_cancel" {
+		stored, ok := idx.receipts[receiptKey{terminal.Op, "operation_cancel"}]
+		var cancel OperationCancelAsk
+		if !ok || decodeCanonicalShape(stored.ask, &cancel) != nil || cancel.OwnerRef.Op != string(ask.OwnerOp) {
+			return recordRefs{}, nil, fmt.Errorf("the release of %q follows the cancellation of another operation", ask.OwnerOp)
+		}
 	}
 	return recordRefs{}, func() {
 		for _, state := range released {

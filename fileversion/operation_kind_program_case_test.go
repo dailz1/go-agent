@@ -174,7 +174,7 @@ func programKindCases() []kindCase {
 		}},
 		{kind: "reserve_release", op: "op:reserve-release", build: func(t *testing.T, f *operationFixture) (RecordAsk, RecordOut) {
 			return wrap(&ReserveReleaseAsk{
-				Project: operationProject, OwnerOp: "op:reserve", ReservationIDs: []string{"res-1"},
+				Project: operationProject, OwnerOp: "op:obligation", ReservationIDs: []string{"res-1"},
 				TerminalRef: holderRef(t, f.store, "op:applied", "applied"),
 			}, &ReserveReleaseOut{AtUTCns: 42})
 		}},

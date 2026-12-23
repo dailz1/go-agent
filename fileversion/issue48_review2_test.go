@@ -185,7 +185,7 @@ func TestIssue48PartialRelease(t *testing.T) {
 	requireOK(t, f.capacity.Release(ctx, f.store, "op:race:release", ReserveReleaseAsk{
 		Project: f.workspace.project, OwnerOp: "op:race", ReservationIDs: ids[:1], TerminalRef: cancelRef,
 	}))
-	_, err = f.workspace.CancelBranch(ctx, BranchCancel{Intent: "op:race", Owner: f.owner, DecisionID: "cancel"})
+	_, err = f.workspace.CancelBranch(ctx, BranchCancel{Intent: "op:race", Owner: f.owner, DecisionID: "cancel", Reason: "interrupted before the release"})
 	requireOK(t, err)
 	requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
 		for _, id := range ids {

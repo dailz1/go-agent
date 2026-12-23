@@ -174,6 +174,24 @@ func TestIssue48ExitDuringAllocate(t *testing.T) {
 	f.requireConflict(t, false)
 }
 
+func TestIssue48WriteGuardAtIntent(t *testing.T) {
+	f := newWriteFixture(t)
+	read := f.readForUpdate(t, "new.txt")
+	row := f.row("new.txt", []string{"create"}, read.State, read.ReadID)
+	req := f.request(1, row, read, "hello", 0o644)
+	req.laneGuard = func(*index) error { return ErrSavePending }
+	_, err := f.workspace.Create(t.Context(), f.seat, req)
+	requireError(t, err, ErrSavePending)
+	if f.exists(t, "new.txt") {
+		t.Fatal("the refused write installed the file")
+	}
+	entries, err := os.ReadDir(filepath.Join(f.store.root, objectsName, "tmp"))
+	requireOK(t, err)
+	if len(entries) != 0 {
+		t.Fatalf("the refused write left %d staged objects", len(entries))
+	}
+}
+
 func TestIssue48WriteGuardAtMutation(t *testing.T) {
 	f := newWriteFixture(t)
 	read := f.readForUpdate(t, "new.txt")
@@ -413,7 +431,7 @@ func TestIssue48CancelReleases(t *testing.T) {
 			}, &OperationCancelOut{AtUTCns: timeNow().UnixNano()}, nil)
 			return err
 		}))
-		ref, err := f.workspace.CancelBranch(ctx, BranchCancel{Intent: "op:race", Owner: f.owner, DecisionID: "cancel"})
+		ref, err := f.workspace.CancelBranch(ctx, BranchCancel{Intent: "op:race", Owner: f.owner, DecisionID: "legacy", Reason: "the release never ran"})
 		requireOK(t, err)
 		if ref.Step != "operation_cancel" {
 			t.Fatalf("the replay answered %v", ref)

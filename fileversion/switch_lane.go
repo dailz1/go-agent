@@ -58,15 +58,10 @@ func checkSwitchLaneAuthority(idx *index, op OperationID, conflictRef *RecordRef
 }
 
 func checkOperationCancellable(idx *index, op OperationID) error {
-	for _, landed := range [][2]string{
-		{string(switchCommitOp(op)), "switch_commit"},
-		{string(op) + ":adopt", "bind"},
-	} {
-		if _, ok := idx.ext.records[recordKey(landed[0], landed[1])]; ok {
-			return fmt.Errorf("fileversion: the switch %q landed: %w", op, ErrInvalid)
-		}
+	if err := idx.checkCancelLanded(string(op)); err != nil {
+		return fmt.Errorf("fileversion: %w", err)
 	}
-	if _, armed := idx.ext.records[recordKey(string(switchPrepareOp(op)), "restore_prepared")]; armed {
+	if idx.armedFor(string(op)) {
 		return fmt.Errorf("fileversion: the switch %q is armed: reconcile its writes before cancelling it: %w", op, ErrRecoveryRequired)
 	}
 	return nil
