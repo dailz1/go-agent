@@ -298,7 +298,7 @@ func (idx *index) planOutboxAck(_ record, ask *OutboxAckAsk, _ *OutboxAckOut) (r
 	}
 	return recordRefs{}, func() {
 		key := outboxHolderKey(ask.NotificationID)
-		idx.ext.releaseRefsUnder(key)
+		idx.ext.releaseRefsUnder(holderKey{Op: key})
 		// The holder key goes with its pins: the ledger lists the pending
 		// notices by the holder keys the frames registered.
 		delete(idx.ext.holderKeys, key)

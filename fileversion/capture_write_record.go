@@ -29,6 +29,10 @@ func (idx *index) planWriteIntent(r record, ask *WriteIntentAsk, _ *WriteIntentO
 		"prepared", "write_plan", "restore_prepared", "dir_identity", "save_intent", "rehome_prepared"); err != nil {
 		return recordRefs{}, nil, err
 	}
+	if err := idx.checkOwnerLive(string(ask.OwnerOp),
+		"prepared", "write_plan", "restore_prepared", "dir_identity", "save_intent", "rehome_prepared"); err != nil {
+		return recordRefs{}, nil, err
+	}
 	if ask.Ordinal == 0 {
 		return recordRefs{}, nil, fmt.Errorf("the write ordinal is zero")
 	}
@@ -75,6 +79,10 @@ func (idx *index) planActualWrite(r record, ask *ActualWriteAsk, _ *ActualWriteO
 	if !ok {
 		return recordRefs{}, nil, fmt.Errorf("write %d of operation %q has no intent", ask.Ordinal, ask.OwnerOp)
 	}
+	if err := idx.checkOwnerLive(string(ask.OwnerOp),
+		"prepared", "write_plan", "restore_prepared", "dir_identity", "save_intent", "rehome_prepared"); err != nil {
+		return recordRefs{}, nil, err
+	}
 	if intent.Verified {
 		return recordRefs{}, nil, fmt.Errorf("write %d of operation %q already has a receipt", ask.Ordinal, ask.OwnerOp)
 	}
@@ -110,6 +118,10 @@ func (idx *index) planActualWrite(r record, ask *ActualWriteAsk, _ *ActualWriteO
 // planStopped records the immutable stop evidence of an operation.
 func (idx *index) planStopped(r record, ask *StoppedAsk, _ *StoppedOut) (recordRefs, func(), error) {
 	if err := idx.requireOwnerKind(string(ask.OwnerOp),
+		"prepared", "restore_prepared", "dir_identity", "obligation_open", "save_intent"); err != nil {
+		return recordRefs{}, nil, err
+	}
+	if err := idx.checkOwnerLive(string(ask.OwnerOp),
 		"prepared", "restore_prepared", "dir_identity", "obligation_open", "save_intent"); err != nil {
 		return recordRefs{}, nil, err
 	}
@@ -185,7 +197,7 @@ func (idx *index) planBackupLinePending(r record, ask *BackupLinePendingAsk, _ *
 // checkAppliedNotice checks the notice the frame of a switch's fork queues
 // against the binding it lands in, the preparation it answers and the
 // writes that operation proved: the facts the switch commit checks as well.
-func (idx *index) checkAppliedNotice(ask *AppliedAsk, out *AppliedOut, records *switchCommitRecords, switchOps []string) error {
+func (idx *index) checkAppliedNotice(ask *AppliedAsk, out *AppliedOut, records *switchCommitRecords, switchOps []holderKey) error {
 	item, bind := ask.Outbox, ask.BindingEffect
 	if records == nil || bind == nil {
 		return fmt.Errorf("the notice %q has no switch preparation or binding to land in", item.NotificationID)
@@ -224,7 +236,7 @@ func (idx *index) checkAppliedNotice(ask *AppliedAsk, out *AppliedOut, records *
 
 // switchWritesProved counts the verified write receipts of a switch's
 // preparation among the operations its commit releases.
-func (idx *index) switchWritesProved(switchOps []string) int64 {
+func (idx *index) switchWritesProved(switchOps []holderKey) int64 {
 	var proved int64
 	for _, stored := range idx.receipts {
 		if stored.kind != writePurposeReceipt {
@@ -234,7 +246,7 @@ func (idx *index) switchWritesProved(switchOps []string) int64 {
 		if err := decodeCanonicalShape(stored.ask, &receipt); err != nil || receipt.Status != writeStatusVerified {
 			continue
 		}
-		if slices.Contains(switchOps, writeOpID(receipt.OwnerOp, writePurposeIntent, receipt.Ordinal)) {
+		if slices.Contains(switchOps, holderKey{Op: writeOpID(receipt.OwnerOp, writePurposeIntent, receipt.Ordinal), Kind: writePurposeIntent}) {
 			proved++
 		}
 	}
@@ -328,7 +340,7 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 	}
 	// A fork owned by a switch preparation ends that switch: its pending
 	// holders, its request and its write intents give way to the frame.
-	var switchOps []string
+	var switchOps []holderKey
 	var requestOp string
 	var records *switchCommitRecords
 	if info, ok := idx.ext.records[recordKey(string(ask.CaptureOp), "restore_prepared")]; ok {
@@ -455,8 +467,8 @@ func (idx *index) planApplied(r record, ask *AppliedAsk, out *AppliedOut) (recor
 		}
 		idx.ext.transfers = append(idx.ext.transfers, ask.Transfers...)
 		idx.releaseHolders("applied")
-		for _, op := range switchOps {
-			idx.releaseHolder(op)
+		for _, key := range switchOps {
+			idx.releaseHolderOf(key)
 		}
 		if stage := idx.ext.switches[requestOp]; stage != nil {
 			stage.Stage = "committed"

@@ -37,7 +37,7 @@ func (idx *index) planSwitchRequest(r record, ask *SwitchRequestAsk, out *Switch
 	if out.RequestID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the request has no ID")
 	}
-	if _, exists := idx.ext.switches[out.RequestID]; exists {
+	if idx.ext.requestIDs[out.RequestID] {
 		return recordRefs{}, nil, fmt.Errorf("request %q already exists", out.RequestID)
 	}
 	refs := recordRefs{
@@ -48,7 +48,8 @@ func (idx *index) planSwitchRequest(r record, ask *SwitchRequestAsk, out *Switch
 		Reservations: []reservationRef{{Class: reservationScope, ID: ask.Base.ScopeHash}},
 	}
 	return refs, func() {
-		idx.ext.switches[out.RequestID] = &stageState{Stage: "requested"}
+		idx.ext.requestIDs[out.RequestID] = true
+		idx.ext.switches[r.Op] = &stageState{Stage: "requested"}
 		idx.addHolder(r.Op, "switch_request", r.Seq, refs, "the request holds its anchors")
 	}, nil
 }
@@ -56,7 +57,11 @@ func (idx *index) planSwitchRequest(r record, ask *SwitchRequestAsk, out *Switch
 // planRestorePrepared seals a switch after every precondition passed. The
 // copy stays bound to the save source until the commit lands.
 func (idx *index) planRestorePrepared(r record, ask *RestorePreparedAsk, out *RestorePreparedOut) (recordRefs, func(), error) {
-	if _, err := idx.resolveRef(ask.SourceRef); err != nil {
+	source, err := idx.resolveRef(ask.SourceRef)
+	if err != nil {
+		return recordRefs{}, nil, err
+	}
+	if err := idx.checkOwnerRecordLive(source); err != nil {
 		return recordRefs{}, nil, err
 	}
 	if ask.NewG != ask.OldG+1 {
@@ -153,7 +158,7 @@ func (idx *index) planRestoreDirection(r record, ask *RestoreDirectionAsk, _ *Re
 	if ask.DecisionID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the direction has no decision ID")
 	}
-	if _, pending := idx.ext.holders[prepared.Op]; !pending {
+	if _, pending := idx.ext.holders[holderKey{Op: prepared.Op, Kind: "restore_prepared"}]; !pending {
 		return recordRefs{}, nil, fmt.Errorf("the preparation %q is not pending", prepared.Op)
 	}
 	if ask.PreviousDirectionRef != nil {

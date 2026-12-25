@@ -985,6 +985,16 @@ type BranchHandoff struct {
 // cancellation barriers of the duty stay where they are. A retry
 // answers with the record the operation committed. Once the record is
 // durable the source seat is released.
+// handoffAnswers reports whether a handoff record answers an intent.
+func handoffAnswers(ask *DirHandoffAsk, intent OperationID) bool {
+	return ask.IntentRef.Op == string(intent) && ask.IntentRef.Step == "dir_intent"
+}
+
+// completionAnswers reports whether a completion record completes an intent.
+func completionAnswers(ask *DirCompleteAsk, intent OperationID) bool {
+	return ask.IntentRef.Op == string(intent) && ask.IntentRef.Step == "dir_intent"
+}
+
 func (w *Workspace) HandoffBranch(ctx context.Context, req BranchHandoff) (RecordRef, error) {
 	if !req.Intent.Valid() {
 		return RecordRef{}, fmt.Errorf("fileversion: the handoff names no intent: %w", ErrInvalid)
@@ -996,6 +1006,11 @@ func (w *Workspace) HandoffBranch(ctx context.Context, req BranchHandoff) (Recor
 	var ref RecordRef
 	err := w.withProject(ctx, func(idx *index) error {
 		if info, ok := idx.ext.records[recordKey(string(handoffOp), "dir_handoff")]; ok {
+			stored, found := idx.receipts[receiptKey{string(handoffOp), "dir_handoff"}]
+			var prior DirHandoffAsk
+			if !found || decodeCanonicalShape(stored.ask, &prior) != nil || !handoffAnswers(&prior, req.Intent) {
+				return fmt.Errorf("fileversion: the handoff %q was recorded for another intent: %w", handoffOp, ErrOperationMismatch)
+			}
 			ref = RecordRef{Seq: info.Seq, Op: string(handoffOp), Step: "dir_handoff"}
 			return nil
 		}
@@ -1380,16 +1395,17 @@ func (w *Workspace) branchCompletion(ctx context.Context, intent OperationID) (B
 		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
 			return err
 		}
+		if !completionAnswers(&ask, intent) {
+			return fmt.Errorf("fileversion: the completion %q was recorded for another intent: %w", intent+":complete", ErrOperationMismatch)
+		}
 		var out DirCompleteOut
 		if err := decodeCanonicalShape(stored.out, &out); err != nil {
 			return err
 		}
-		intentInfo := idx.ext.records[recordKey(string(intent), "dir_intent")]
-		prepareInfo := idx.ext.records[recordKey(string(intent)+":prepare", "dir_prepare")]
 		outcome = BranchOutcome{
 			Completed:    true,
-			IntentRef:    RecordRef{Seq: intentInfo.Seq, Op: string(intent), Step: "dir_intent"},
-			PrepareRef:   RecordRef{Seq: prepareInfo.Seq, Op: string(intent) + ":prepare", Step: "dir_prepare"},
+			IntentRef:    ask.IntentRef,
+			PrepareRef:   ask.PrepareRef,
 			CompleteRef:  RecordRef{Seq: info.Seq, Op: string(intent) + ":complete", Step: "dir_complete"},
 			Copy:         CopyState{CopyID: ask.Bind.CopyID, RegistrationID: ask.FinalR.RegistrationID, Generation: ask.Bind.NewGeneration},
 			Code:         out.CopyCode,
@@ -1495,6 +1511,11 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 		if !ok {
 			return fmt.Errorf("fileversion: the branch %q has no handoff: %w", op, ErrPendingWork)
 		}
+		handoff, ok := idx.receipts[receiptKey{handoffInfo.Op, handoffInfo.Step}]
+		var handoffAsk DirHandoffAsk
+		if !ok || decodeCanonicalShape(handoff.ask, &handoffAsk) != nil || !handoffAnswers(&handoffAsk, op) {
+			return fmt.Errorf("fileversion: the handoff of %q was recorded for another intent: %w", op, ErrOperationMismatch)
+		}
 		// The source physical identity and generation are the ones the
 		// intent named. The source copy keeps its binding; only a
 		// same-generation save may have moved its node since.
@@ -1515,7 +1536,7 @@ func (w *Workspace) prepareBranch(ctx context.Context, req BranchMaterialize, hi
 			reservationTarget + "/" + ask.Destination.CanonicalPath,
 			reservationThread + "/" + threadKey(ask.NewT),
 		} {
-			if !idx.ext.resPins[held][string(op)] {
+			if !idx.ext.resPins[held][holderKey{Op: string(op), Kind: "dir_intent"}] {
 				return fmt.Errorf("fileversion: the intent %q no longer holds its reservation %s: %w", op, held, ErrInvalid)
 			}
 		}
@@ -1681,15 +1702,11 @@ func verifyRegistration(reg Registration) error {
 // created. The bytes of a row come from the object store, never from a
 // site.
 func (w *Workspace) branchRowsFromPlan(ctx context.Context, intent DirIntentAsk, target []ManifestEntry) ([]switchRow, error) {
-	partInfo, ok := w.recordRef(ctx, string(switchPlanOp(OperationID(intent.SourceRef.Op))), "plan_part")
-	if !ok || intent.Seal.PlanID != string(switchPlanOp(OperationID(intent.SourceRef.Op))) {
-		return nil, fmt.Errorf("fileversion: the intent %q seals no recorded plan: %w", intent.SourceRef.Op, ErrApprovalStale)
-	}
 	var part PlanPartAsk
 	err := w.store.withReadIndex(ctx, func(idx *index) error {
-		stored, ok := idx.receipts[receiptKey{partInfo.Op, "plan_part"}]
+		_, stored, ok := idx.planPartOf(string(intent.SourceRef.Op), intent.Seal.PlanID)
 		if !ok {
-			return fmt.Errorf("fileversion: the plan part of %q is not in the log: %w", partInfo.Op, ErrNotFound)
+			return fmt.Errorf("fileversion: the intent %q seals no recorded plan: %w", intent.SourceRef.Op, ErrApprovalStale)
 		}
 		return decodeCanonicalShape(stored.ask, &part)
 	})
@@ -2846,7 +2863,7 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 			ref = RecordRef{Seq: info.Seq, Op: string(cancelOp), Step: "operation_cancel"}
 			return nil
 		}
-		if _, done := idx.ext.records[recordKey(string(req.Intent)+":complete", "dir_complete")]; done {
+		if idx.completedFor(string(req.Intent)) {
 			return fmt.Errorf("fileversion: the branch %q is complete: %w", req.Intent, ErrInvalid)
 		}
 		if err := checkOperationCancellable(idx, req.Intent); err != nil {
@@ -2953,66 +2970,6 @@ func (w *Workspace) cancelBranchLocked(ctx context.Context, req BranchCancel, su
 		return ref, err
 	}
 	return ref, nil
-}
-
-// cancelRecordAnswers reports whether the cancellation filed under a
-// record ID is the cancellation this request asks for: the record names
-// the request of the operation, with the same decision, owner, reason and
-// disposition. The stage is not compared: it is read from the state the
-// cancellation changed.
-func (idx *index) cancelRecordAnswers(op OperationID, req BranchCancel) error {
-	stored, ok := idx.receipts[receiptKey{string(op), "operation_cancel"}]
-	if !ok {
-		return fmt.Errorf("fileversion: the cancellation %q is not in the log: %w", op, ErrNotFound)
-	}
-	var prior OperationCancelAsk
-	if err := decodeCanonicalShape(stored.ask, &prior); err != nil {
-		return err
-	}
-	if prior.OwnerRef.Op != string(req.Intent) || prior.OwnerRef.Step != "switch_request" ||
-		prior.DecisionID != req.DecisionID || prior.Owner != req.Owner || prior.Reason != req.Reason ||
-		!sameRecordRef(prior.DispositionRef, req.DispositionRef) {
-		return fmt.Errorf("fileversion: the cancellation %q was recorded for another request: %w", op, ErrOperationMismatch)
-	}
-	return nil
-}
-
-func sameRecordRef(a, b *RecordRef) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-// reservationIDsOf returns the IDs of every reservation the operation
-// recorded, whatever record ID each of them was filed under.
-func reservationIDsOf(idx *index, op OperationID) ([]string, error) {
-	seen := map[string]bool{}
-	var ids []string
-	for _, stored := range idx.receipts {
-		if stored.kind != "reserve" {
-			continue
-		}
-		var ask ReserveAsk
-		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
-			return nil, err
-		}
-		if ask.OwnerOp != op {
-			continue
-		}
-		var out ReserveOut
-		if err := decodeCanonicalShape(stored.out, &out); err != nil {
-			return nil, err
-		}
-		for _, id := range out.ReservationIDs {
-			if !seen[id] {
-				seen[id] = true
-				ids = append(ids, id)
-			}
-		}
-	}
-	slices.Sort(ids)
-	return ids, nil
 }
 
 // noComponentCreated proves that nothing of the destination exists.

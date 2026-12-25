@@ -124,8 +124,8 @@ func (idx *index) planObligationFinish(r record, ask *ObligationFinishAsk, out *
 		// The scans of the duty are evidence of a duty in flight: the finish
 		// frame roots the saved node, so the holders of its opening and end
 		// scan give way with it instead of keeping the duty pending forever.
-		idx.releaseHolder(string(ask.Obligation) + ":opening")
-		idx.releaseHolder(string(ask.Obligation) + ":end")
+		idx.releaseHolder(string(ask.Obligation)+":opening", "scan_result")
+		idx.releaseHolder(string(ask.Obligation)+":end", "scan_result")
 		if completion != nil {
 			idx.completeRedirect(*completion)
 		}
@@ -266,7 +266,7 @@ func (idx *index) completeRedirect(freeze redirectFreezeRecord) {
 	if state, ok := idx.ext.redirects[freeze.ask.RedirectID]; ok {
 		state.Stage, state.Frozen = RedirectStageD, false
 	}
-	idx.releaseHolder(freeze.ref.Op)
+	idx.releaseHolder(freeze.ref.Op, "redirect_freeze")
 }
 
 // planBoundarySaved publishes a manual save or the save of a switch source.

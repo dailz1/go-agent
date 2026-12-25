@@ -2886,17 +2886,17 @@ func TestSwitchScopeIsPinnedAndConsistent(t *testing.T) {
 				var refs struct{ Objects, Nodes []string }
 				requireOK(t, f.workspace.store.withReadIndex(ctx, func(idx *index) error {
 					info := idx.ext.records[recordKey("op:six", "switch_request")]
-					holder := idx.ext.holders["op:six"]
+					holder := idx.ext.holders[holderKey{Op: "op:six", Kind: "switch_request"}]
 					if holder == nil || holder.Seq != info.Seq {
 						return fmt.Errorf("the request holds no pins")
 					}
 					for r := range idx.ext.resPins {
-						if idx.ext.resPins[r]["op:six"] {
+						if idx.ext.resPins[r][holderKey{Op: "op:six", Kind: "switch_request"}] {
 							refs.Objects = append(refs.Objects, r)
 						}
 					}
 					for n := range idx.ext.pins {
-						if idx.ext.pins[n]["op:six"] {
+						if idx.ext.pins[n][holderKey{Op: "op:six", Kind: "switch_request"}] {
 							refs.Nodes = append(refs.Nodes, n.String())
 						}
 					}
@@ -3171,7 +3171,7 @@ func TestSwitchReservationsAreExclusiveAndFullyFunded(t *testing.T) {
 					}
 					pinned := false
 					requireOK(t, f.workspace.store.withReadIndex(ctx, func(idx *index) error {
-						pinned = idx.ext.resPins[reservationLineName+"/booked"]["op:six:prepare"]
+						pinned = idx.ext.resPins[reservationLineName+"/booked"][holderKey{Op: "op:six:prepare", Kind: "restore_prepared"}]
 						return nil
 					}))
 					if !pinned {

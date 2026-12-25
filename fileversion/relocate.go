@@ -538,7 +538,7 @@ func (r *relocation) readLedger(ctx context.Context) error {
 			}
 			return checkRelocateIdle(idx, req.Copy.CopyID, string(req.Operation))
 		}
-		if err := checkThreadKeyFree(idx, threadKey(*r.newT), string(req.Operation)); err != nil {
+		if err := checkThreadKeyFree(idx, threadKey(*r.newT), holderKey{Op: string(req.Operation), Kind: "rehome_prepared"}); err != nil {
 			return err
 		}
 		if !r.reconciling {
@@ -595,13 +595,13 @@ func relocateThread(req RelocateRequest) *ThreadRef {
 
 // checkThreadKeyFree requires a thread key that no expectation is bound
 // to and no other operation reserves.
-func checkThreadKeyFree(idx *index, key, self string) error {
+func checkThreadKeyFree(idx *index, key string, self holderKey) error {
 	if _, bound := idx.ext.threads[key]; bound {
 		return fmt.Errorf("fileversion: the thread already holds an expectation: a copy needs a fresh thread: %w", ErrBindingConfirmationRequired)
 	}
 	for holder := range idx.ext.resPins[reservationThread+"/"+key] {
 		if holder != self {
-			return fmt.Errorf("fileversion: the thread is reserved by the pending operation %q: a copy needs a fresh thread: %w", holder, ErrBusy)
+			return fmt.Errorf("fileversion: the thread is reserved by the pending operation %q: a copy needs a fresh thread: %w", holder.Op, ErrBusy)
 		}
 	}
 	return nil
@@ -700,29 +700,29 @@ func checkRelocateIdle(idx *index, copyID, self string) error {
 			return fmt.Errorf("fileversion: the duty %q of the copy %q is not finished: settle it at its registration first: %w", id, copyID, ErrBusy)
 		}
 	}
-	for op, holder := range idx.ext.holders {
-		if op == self {
+	for key, holder := range idx.ext.holders {
+		if key.Op == self {
 			continue
 		}
 		switch holder.Kind {
 		case "save_intent":
-			ask, ok := idx.saveIntentAsk(op)
+			ask, ok := idx.saveIntentAsk(key.Op)
 			if !ok || ask.Copy.CopyID != copyID {
 				continue
 			}
 			if _, started := idx.receipts[receiptKey{string(ask.AttemptOp), "program_start"}]; !started {
 				return fmt.Errorf("fileversion: the export save %q of the copy %q was intended and never started: settle it at its registration first: %w",
-					op, copyID, ErrPendingWork)
+					key.Op, copyID, ErrPendingWork)
 			}
 		case "write_intent":
-			if copy, verified := copyOfWriteIntent(idx, op); copy == copyID && !verified {
+			if copy, verified := copyOfWriteIntent(idx, key.Op); copy == copyID && !verified {
 				return fmt.Errorf("fileversion: the write %q of the copy %q left no receipt: recover it at its registration first: %w",
-					op, copyID, ErrRecoveryRequired)
+					key.Op, copyID, ErrRecoveryRequired)
 			}
 		case "restore_prepared", "dir_intent", "rehome_prepared":
-			if copyOfPreparation(idx, op, holder.Kind) == copyID {
+			if copyOfPreparation(idx, key.Op, holder.Kind) == copyID {
 				return fmt.Errorf("fileversion: the %s %q of the copy %q is still pending: settle or dispose of it at its registration first: %w",
-					holder.Kind, op, copyID, ErrRecoveryRequired)
+					holder.Kind, key.Op, copyID, ErrRecoveryRequired)
 			}
 		}
 	}
@@ -746,7 +746,11 @@ func copyOfPreparation(idx *index, op, kind string) string {
 	}
 	switch kind {
 	case "restore_prepared":
-		request, ok := idx.receipts[receiptKey{strings.TrimSuffix(op, ":prepare"), "switch_request"}]
+		requestOp, ok := idx.preparedOwner(op)
+		if !ok {
+			return ""
+		}
+		request, ok := idx.receipts[receiptKey{requestOp, "switch_request"}]
 		if !ok {
 			return ""
 		}

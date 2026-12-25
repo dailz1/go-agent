@@ -432,7 +432,7 @@ func TestCancelledRunDirectoryChoiceHandoff(t *testing.T) {
 	f.requireDuty(t, true, true)
 	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
 		for _, op := range []string{"op:decide", "op:lane:source-finished", "op:lane"} {
-			if _, pending := idx.ext.holders[op]; pending {
+			if anyHolderPending(idx, op) {
 				return errors.New("the completion left the holder of " + op + " pending")
 			}
 		}
@@ -625,13 +625,13 @@ func TestCancelAndCompleteReleaseOnlyTheirOwnHolders(t *testing.T) {
 	})
 	requireOK(t, err)
 	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
-		if _, pending := idx.ext.holders["op:cancelled"]; pending {
+		if holderPending(idx, "op:cancelled", "dir_intent") {
 			return errors.New("the cancellation left the holder of the cancelled branch pending")
 		}
-		if _, pending := idx.ext.holders["op:kept"]; !pending {
+		if !holderPending(idx, "op:kept", "dir_intent") {
 			return errors.New("the cancellation released the holder of the other branch")
 		}
-		if _, pending := idx.ext.holders["op:bystander"]; !pending {
+		if !holderPending(idx, "op:bystander", "dir_intent") {
 			return errors.New("the cancellation released the holder of the bystander")
 		}
 		return nil
@@ -646,10 +646,10 @@ func TestCancelAndCompleteReleaseOnlyTheirOwnHolders(t *testing.T) {
 		t.Fatal("the kept branch did not complete")
 	}
 	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
-		if _, pending := idx.ext.holders["op:kept"]; pending {
+		if holderPending(idx, "op:kept", "dir_intent") {
 			return errors.New("the completion left the holder of the completed branch pending")
 		}
-		if _, pending := idx.ext.holders["op:bystander"]; !pending {
+		if !holderPending(idx, "op:bystander", "dir_intent") {
 			return errors.New("the completion released the holder of the bystander")
 		}
 		if idx.ext.copies[kept.Plan.NewCopyID].Visibility != copyVisibilityOnline {

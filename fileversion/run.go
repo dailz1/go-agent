@@ -101,13 +101,13 @@ func (idx *index) checkThreadRecoverable(req RunObligationRequest) error {
 		return fmt.Errorf("fileversion: the thread %q is frozen by a redirect that did not complete: %w",
 			req.Thread.ThreadID, ErrRecoveryRequired)
 	}
-	for op, holder := range idx.ext.holders {
+	for key, holder := range idx.ext.holders {
 		if terminalKindIsTerminal(holder.Kind) || holder.Kind == "obligation_open" {
 			continue
 		}
-		if holderCopy(idx, op, holder.Kind) == req.Copy.CopyID {
+		if holderCopy(idx, key.Op, holder.Kind) == req.Copy.CopyID {
 			return fmt.Errorf("fileversion: the copy %q holds the pending %s %q the recovery has not settled: %w",
-				req.Copy.CopyID, holder.Kind, op, ErrRecoveryRequired)
+				req.Copy.CopyID, holder.Kind, key.Op, ErrRecoveryRequired)
 		}
 	}
 	return nil

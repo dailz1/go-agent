@@ -182,7 +182,7 @@ func TestCompositeSwitchCommitInstallsBindingAndOutbox(t *testing.T) {
 			t.Fatalf("the history switch moved the head of the line to %v", head)
 		}
 		holders := idx.ext.pins[f.first.ID]
-		if !holders[outboxHolderKey(notice.NotificationID)] {
+		if !holders[holderKey{Op: outboxHolderKey(notice.NotificationID)}] {
 			t.Fatalf("the notification holds no pin, the pins are %v", holders)
 		}
 		return nil

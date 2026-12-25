@@ -129,18 +129,20 @@ func (f *operationFixture) openProject(t *testing.T) {
 
 // copyRegisterAsk is the ask and the result of the copy registration.
 func (f *operationFixture) copyRegisterAsk() (*CopyRegisterAsk, *CopyRegisterOut) {
-	return &CopyRegisterAsk{
-			Project:       operationProject,
-			CopyID:        f.copyID,
-			Registration:  &Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
-			ScopeHash:     "scope-1",
-			Visibility:    "online",
-			InitialV:      VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
-			BaselineImage: NodeImage{Kind: "existing", NodeID: f.second.ID, Tree: f.treeSecond},
-		}, &CopyRegisterOut{
-			AtUTCns: 2, NewCopyCodes: []uint64{1}, Generation: 1, CopyCode: 1,
-			Node: f.second.ID, Line: f.second.Line,
-		}
+	ask := &CopyRegisterAsk{
+		Project:       operationProject,
+		CopyID:        f.copyID,
+		Registration:  &Registration{RegistrationID: "reg-1", CanonicalPath: "/tmp/work", FsID: "fs-1", HandleType: "dir"},
+		ScopeHash:     "scope-1",
+		Visibility:    "online",
+		InitialV:      VersionRef{LineID: f.second.Line, NodeID: f.second.ID},
+		BaselineImage: NodeImage{Kind: "existing", NodeID: f.second.ID, Tree: f.treeSecond},
+	}
+	out := &CopyRegisterOut{
+		AtUTCns: 2, NewCopyCodes: []uint64{1}, Generation: 1, CopyCode: 1,
+		Node: f.second.ID, Line: f.second.Line,
+	}
+	return ask, out
 }
 
 // registerCopy registers the copy of the fixture.

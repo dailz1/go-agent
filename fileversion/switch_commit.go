@@ -513,7 +513,7 @@ func (idx *index) readSwitchCommitRecords(preparedRef RecordRef) (*switchCommitR
 	// The rows the plan sealed are the rows of its part, and the seal of
 	// that part is the seal of the preparation.
 	planOp := switchPlanOp(OperationID(requestInfo.Op))
-	part, ok := idx.receipts[receiptKey{string(planOp), "plan_part"}]
+	_, part, ok := idx.planPartOf(requestInfo.Op, string(planOp))
 	if !ok {
 		return nil, fmt.Errorf("fileversion: the sealed rows of %q are not in the log: %w", requestInfo.Op, ErrNotFound)
 	}
@@ -835,7 +835,7 @@ func (idx *index) switchLineNameTakenBy(name, requestOp string) (bool, string) {
 	}
 	if idx.ext.resPins[reservationLineName+"/"+name] != nil {
 		for holder := range idx.ext.resPins[reservationLineName+"/"+name] {
-			if holder != string(switchPrepareOp(OperationID(requestOp))) {
+			if !idx.preparedIsChildOf(holder.Op, requestOp) {
 				return true, "a pending switch preparation"
 			}
 		}
@@ -1256,9 +1256,9 @@ func (idx *index) provedSwitchWrites(records *switchCommitRecords) ([]WriteRecei
 		// A preparation that was directed writes its rows again at new
 		// ordinals: the receipt that proves a row is the newest one of its
 		// path, and no receipt may name a path outside the sealed rows.
-		return idx.provedDirectedWrites(records, switchPrepareOp(OperationID(records.requestOp)))
+		return idx.provedDirectedWrites(records, OperationID(records.preparedOp))
 	}
-	owner := switchPrepareOp(OperationID(records.requestOp))
+	owner := OperationID(records.preparedOp)
 	// The receipt that proves a row is the newest one of its path: a
 	// recovery under a direction writes a row again at a new ordinal, and
 	// the latest write of the path is the one whose result the site holds.
@@ -1814,6 +1814,9 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 	if err != nil {
 		return recordRefs{}, nil, err
 	}
+	if operationCancelled(idx, OperationID(records.requestOp)) {
+		return recordRefs{}, nil, fmt.Errorf("the request %q of the switch was cancelled: %w", records.requestOp, ErrBranchCancelled)
+	}
 	prepared := &records.prepared
 	copyState, ok := idx.ext.copies[ask.Bind.CopyID]
 	if !ok {
@@ -1966,7 +1969,10 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 		})
 	}
 	revoke := idx.copyCredentialIDs(copyState)
-	released := idx.switchReleaseOps(records, []string{conflictOp, decisionOp}, ask.Bind.ProgramLoads)
+	released := idx.switchReleaseOps(records, []holderKey{
+		{Op: conflictOp, Kind: "head_conflict"},
+		{Op: decisionOp, Kind: "conflict_decision"},
+	}, ask.Bind.ProgramLoads)
 	tree, err := parseHash(ask.VisibleI.Tree)
 	if err != nil {
 		return recordRefs{}, nil, err
@@ -2037,11 +2043,8 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 		}
 		// The pending pins of the operation give way to the live
 		// references of the commit.
-		for _, op := range released {
-			if _, pending := idx.ext.holders[op]; pending {
-				delete(idx.ext.holders, op)
-				idx.ext.releaseRefs(op)
-			}
+		for _, key := range released {
+			idx.releaseHolderOf(key)
 		}
 		if stage, ok := idx.ext.switches[records.requestOp]; ok {
 			stage.Stage = "committed"
@@ -2054,21 +2057,23 @@ func (idx *index) planSwitchCommit(r record, ask *SwitchCommitAsk, out *SwitchCo
 // the preparation, the request, the decision it finished, the load intent
 // with the start that redeemed it, the stop proof of the writers and the
 // write intents of the materialization, whose receipts are durable.
-func (idx *index) switchReleaseOps(records *switchCommitRecords, decisionOps []string, loads []ProgramLoad) []string {
-	released := []string{records.preparedOp, records.requestOp, records.preparedOp + ":stopped"}
+func (idx *index) switchReleaseOps(records *switchCommitRecords, decisionOps []holderKey, loads []ProgramLoad) []holderKey {
+	released := []holderKey{
+		{Op: records.preparedOp, Kind: "restore_prepared"},
+		{Op: records.requestOp, Kind: "switch_request"},
+	}
+	for _, stop := range idx.stopsOf(records.preparedOp) {
+		released = append(released, holderKey{Op: stop, Kind: "stopped"})
+	}
 	released = append(released, decisionOps...)
-	// A recorded direction is spent with the switch it directed: the
-	// release names the direction by the preparation it references.
-	for op, holder := range idx.ext.holders {
-		if holder.Kind != "restore_direction" {
-			continue
-		}
-		if owner, ok := idx.directionOwner(op); ok && owner == records.preparedOp {
-			released = append(released, op)
-		}
+	for _, direction := range idx.directionsOfPreparation(records.preparedOp) {
+		released = append(released, holderKey{Op: direction, Kind: "restore_direction"})
 	}
 	for _, load := range loads {
-		released = append(released, load.IntentRef.Op, load.IntentRef.Op+":start")
+		released = append(released, holderKey{Op: load.IntentRef.Op, Kind: "load_intent"})
+		for _, start := range idx.startsOf(string(load.IntentRef.Op)) {
+			released = append(released, holderKey{Op: start, Kind: "program_start"})
+		}
 	}
 	for _, stored := range idx.receipts {
 		if stored.kind != writePurposeReceipt {
@@ -2081,7 +2086,7 @@ func (idx *index) switchReleaseOps(records *switchCommitRecords, decisionOps []s
 		if receipt.OwnerOp != OperationID(records.preparedOp) {
 			continue
 		}
-		released = append(released, writeOpID(receipt.OwnerOp, writePurposeIntent, receipt.Ordinal))
+		released = append(released, holderKey{Op: writeOpID(receipt.OwnerOp, writePurposeIntent, receipt.Ordinal), Kind: writePurposeIntent})
 	}
 	return released
 }

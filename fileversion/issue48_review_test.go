@@ -335,10 +335,10 @@ func TestIssue48ForeignChildKey(t *testing.T) {
 	_, err = f.workspace.CancelBranch(ctx, BranchCancel{Seat: f.seat, Owner: f.owner, Intent: "op:x", DecisionID: "withdraw"})
 	requireOK(t, err)
 	requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
-		if _, pending := idx.ext.holders["op:x:handoff"]; !pending {
+		if !holderPending(idx, "op:x:handoff", "switch_request") {
 			return errors.New("the cancellation released the request of another operation")
 		}
-		if _, pending := idx.ext.holders["op:x"]; pending {
+		if holderPending(idx, "op:x", "switch_request") {
 			return errors.New("the cancelled request still holds its anchors")
 		}
 		return nil

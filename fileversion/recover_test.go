@@ -115,9 +115,9 @@ func pendingHoldersOf(t *testing.T, s *Store, kind string) []string {
 	t.Helper()
 	var ops []string
 	requireOK(t, s.withReadIndex(t.Context(), func(idx *index) error {
-		for op, holder := range idx.ext.holders {
+		for key, holder := range idx.ext.holders {
 			if holder.Kind == kind {
-				ops = append(ops, op)
+				ops = append(ops, key.Op)
 			}
 		}
 		return nil
@@ -668,10 +668,10 @@ func TestRetainedReleaseRefusesWhileRequired(t *testing.T) {
 	requireOK(t, err)
 	var holds []RecordRef
 	requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
-		for op, holder := range idx.ext.holders {
+		for key, holder := range idx.ext.holders {
 			if holder.Kind == "restore_observed" {
-				info := idx.ext.records[recordKey(op, "restore_observed")]
-				holds = append(holds, RecordRef{Seq: info.Seq, Op: op, Step: "restore_observed"})
+				info := idx.ext.records[recordKey(key.Op, "restore_observed")]
+				holds = append(holds, RecordRef{Seq: info.Seq, Op: key.Op, Step: "restore_observed"})
 			}
 		}
 		return nil

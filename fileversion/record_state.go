@@ -26,16 +26,17 @@ type extIndex struct {
 	copies       map[string]*copyState
 	threads      map[string]Expectation
 	reservations map[string]*reservationState
-	holders      map[string]*pendingHolder
-	pins         map[NodeID]map[string]bool
-	roots        map[string]map[string]bool
-	resPins      map[string]map[string]bool
+	holders      map[holderKey]*pendingHolder
+	pins         map[NodeID]map[holderKey]bool
+	roots        map[string]map[holderKey]bool
+	resPins      map[string]map[holderKey]bool
 	plans        map[string]*planState
 	conflicts    map[string]*conflictState
 	intents      map[string]*intentState
 	redirects    map[string]*stageState
 	switches     map[string]*stageState
 	dirs         map[string]*stageState
+	requestIDs   map[string]bool
 	cancelled    map[string]bool
 	programs     map[string]*programState
 	credentials  map[string]string
@@ -106,6 +107,14 @@ type reservationState struct {
 // pendingHolder is one operation that still holds references. A holder is
 // released by its terminal record or by an explicit retained release; it
 // never expires.
+// holderKey identifies one pending holder: the record it stands for. A
+// holder of a synthetic pin (a reservation, a notification, a write) has
+// no kind.
+type holderKey struct {
+	Op   string
+	Kind string
+}
+
 type pendingHolder struct {
 	Kind   string
 	Op     string
@@ -178,15 +187,16 @@ func newExtIndex() *extIndex {
 		copies:       make(map[string]*copyState),
 		threads:      make(map[string]Expectation),
 		reservations: make(map[string]*reservationState),
-		holders:      make(map[string]*pendingHolder),
-		pins:         make(map[NodeID]map[string]bool),
-		roots:        make(map[string]map[string]bool),
-		resPins:      make(map[string]map[string]bool),
+		holders:      make(map[holderKey]*pendingHolder),
+		pins:         make(map[NodeID]map[holderKey]bool),
+		roots:        make(map[string]map[holderKey]bool),
+		resPins:      make(map[string]map[holderKey]bool),
 		plans:        make(map[string]*planState),
 		conflicts:    make(map[string]*conflictState),
 		intents:      make(map[string]*intentState),
 		redirects:    make(map[string]*stageState),
 		switches:     make(map[string]*stageState),
+		requestIDs:   make(map[string]bool),
 		dirs:         make(map[string]*stageState),
 		cancelled:    make(map[string]bool),
 		programs:     make(map[string]*programState),

@@ -177,14 +177,14 @@ func (idx *index) checkSaveStage(stage ProgramStage) error {
 // its attempt ends: an attempt that verified its save or that retired is
 // over and holds nothing.
 func (idx *index) saveStageHolder(reservation string) (string, bool) {
-	for op, holder := range idx.ext.holders {
+	for key, holder := range idx.ext.holders {
 		if holder.Kind != "save_intent" {
 			continue
 		}
 		if !holderHoldsReservation(holder, reservationStage, reservation) {
 			continue
 		}
-		ask, ok := idx.saveIntentAsk(op)
+		ask, ok := idx.saveIntentAsk(key.Op)
 		if !ok {
 			continue
 		}

@@ -104,16 +104,16 @@ func TestIssue48HolderKeys(t *testing.T) {
 	}, &RestoreDirectionOut{AtUTCns: 43})
 	issue48Cancel(t, f, "op:a:cancel", "op:a", "cancel", "the first request is withdrawn")
 	requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
-		if _, pending := idx.ext.holders["op:a:prepared-elsewhere"]; pending {
+		if holderPending(idx, "op:a:prepared-elsewhere", "restore_prepared") {
 			return errors.New("the cancellation left the preparation of the operation pending")
 		}
-		if _, pending := idx.ext.holders["op:a:direction"]; pending {
+		if holderPending(idx, "op:a:direction", "restore_direction") {
 			return errors.New("the cancellation left the direction of the operation pending")
 		}
-		if _, pending := idx.ext.holders["op:a:prepare"]; !pending {
+		if !holderPending(idx, "op:a:prepare", "restore_prepared") {
 			return errors.New("the cancellation released the preparation of another operation")
 		}
-		if _, pending := idx.ext.holders["op:a:direction-b"]; !pending {
+		if !holderPending(idx, "op:a:direction-b", "restore_direction") {
 			return errors.New("the cancellation released the direction of another operation")
 		}
 		return nil
@@ -150,9 +150,9 @@ func TestIssue48DirLaneOwner(t *testing.T) {
 			Owner: f.owner, ExpectedStage: "requested", Reason: "the first request is withdrawn",
 		}, &OperationCancelOut{AtUTCns: 53})
 		requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
-			for _, key := range []string{"op:a:prepare", "op:a:handoff"} {
-				if _, pending := idx.ext.holders[key]; !pending {
-					return errors.New("the cancellation released the lane of another request: " + key)
+			for _, held := range [][2]string{{"op:a:prepare", "dir_prepare"}, {"op:a:handoff", "dir_handoff"}} {
+				if !holderPending(idx, held[0], held[1]) {
+					return errors.New("the cancellation released the lane of another request: " + held[0])
 				}
 			}
 			return nil
@@ -164,9 +164,9 @@ func TestIssue48DirLaneOwner(t *testing.T) {
 			Owner: f.owner, ExpectedStage: "prepared", Reason: "the second request is withdrawn",
 		}, &OperationCancelOut{AtUTCns: 54})
 		requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
-			for _, key := range []string{"op:a:prepare", "op:a:handoff"} {
-				if _, pending := idx.ext.holders[key]; pending {
-					return errors.New("the cancellation of the request left its lane pending: " + key)
+			for _, held := range [][2]string{{"op:a:prepare", "dir_prepare"}, {"op:a:handoff", "dir_handoff"}} {
+				if holderPending(idx, held[0], held[1]) {
+					return errors.New("the cancellation of the request left its lane pending: " + held[0])
 				}
 			}
 			if state := idx.ext.dirs["op:a"]; state == nil || state.Stage != "cancelled" {
@@ -204,6 +204,21 @@ func TestIssue48DirLaneOwner(t *testing.T) {
 			t.Fatal("the completion of the lane of the request did not settle it")
 		}
 	})
+	t.Run("cancelled lane", func(t *testing.T) {
+		ctx := t.Context()
+		f := newSwitchFixture(t)
+		_, err := f.seat.PlanSwitch(ctx, f.request("op:b"))
+		requireOK(t, err)
+		appendRecord(t, f.store, "op:lane", &DirIntentAsk{
+			Project: f.workspace.project, SourceRef: issue48Ref(t, f, "op:b", "switch_request"),
+			Registration: f.workspace.Registration(), Copy: f.state, P: f.node, TargetV: f.target,
+			Seal: issue48Seal, Destination: Destination{CanonicalPath: "/tmp/cancelled-lane"},
+			NewCopyID: "copy-lane", NewT: ThreadRef{StoreNamespace: "ns", ThreadID: "th-lane"}, NewLineName: "cancelled-lane",
+		}, &DirIntentOut{AtUTCns: 50, IntentID: "op:lane"})
+		issue48Cancel(t, f, "op:b:cancel", "op:b", "cancel", "the request is withdrawn")
+		_, err = f.workspace.HandoffBranch(ctx, BranchHandoff{Intent: "op:lane", Seat: f.seat, Owner: f.owner})
+		requireError(t, err, ErrBranchCancelled)
+	})
 }
 
 func TestIssue48CancelArmed(t *testing.T) {
@@ -240,7 +255,7 @@ func TestIssue48CancelArmed(t *testing.T) {
 			if !childSettled(idx, "op:x") {
 				return errors.New("the cancellation under a direction did not settle the lane")
 			}
-			if _, pending := idx.ext.holders["op:x:direction"]; pending {
+			if holderPending(idx, "op:x:direction", "restore_direction") {
 				return errors.New("the cancellation left the direction pending")
 			}
 			return nil

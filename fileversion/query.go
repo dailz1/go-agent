@@ -710,13 +710,19 @@ func (idx *index) operationStatus(op string) (OperationStatus, bool) {
 			status.Done = true
 		}
 	}
-	if holder, ok := idx.ext.holders[op]; ok {
+	var newest *pendingHolder
+	for key, holder := range idx.ext.holders {
+		if key.Op == op && (newest == nil || holder.Seq > newest.Seq) {
+			newest = holder
+		}
+	}
+	if newest != nil {
 		known = true
-		status.Kind = holder.Kind
-		status.Reason = holder.Reason
-		status.Pending = !terminalKindIsTerminal(holder.Kind)
-		if holder.Seq > status.Seq {
-			status.Seq = holder.Seq
+		status.Kind = newest.Kind
+		status.Reason = newest.Reason
+		status.Pending = !terminalKindIsTerminal(newest.Kind)
+		if newest.Seq > status.Seq {
+			status.Seq = newest.Seq
 		}
 	}
 	if !known {

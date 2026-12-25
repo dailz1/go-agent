@@ -1473,7 +1473,7 @@ func TestCommitFinishesTheConflictAndReleasesItsPins(t *testing.T) {
 		}
 	}
 	requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
-		if pins := idx.ext.pins[f.node]; pins["op:switch-conflict"] {
+		if pins := idx.ext.pins[f.node]; pins[holderKey{Op: "op:switch-conflict", Kind: "head_conflict"}] {
 			t.Errorf("the conflict still pins the original head %v: %v", f.node, pins)
 		}
 		return nil

@@ -1547,7 +1547,7 @@ func TestRelocateCopyNeedsAnUnreservedOwnedThreadKey(t *testing.T) {
 		requireError(t, err, ErrBusy)
 		var reserved bool
 		requireOK(t, f.store.withReadIndex(t.Context(), func(idx *index) error {
-			reserved = idx.ext.resPins[reservationThread+"/"+threadKey(f.newThread)]["gate:pending"]
+			reserved = idx.ext.resPins[reservationThread+"/"+threadKey(f.newThread)][holderKey{Op: "gate:pending", Kind: "dir_intent"}]
 			return nil
 		}))
 		if !reserved {

@@ -253,10 +253,16 @@ func TestIssue48HolderKinds(t *testing.T) {
 	}, &DirIntentOut{AtUTCns: 41, IntentID: "op:a:lane"})
 	issue48Cancel(t, f, "op:a:cancel", "op:a", "cancel", "withdrawn")
 	requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
-		if _, pending := idx.ext.holders["op:a"]; !pending {
+		if !holderPending(idx, "op:a", "restore_prepared") {
 			return errors.New("the cancellation released the preparation of another operation")
 		}
-		if _, pending := idx.ext.holders["op:a:lane"]; pending {
+		if holderPending(idx, "op:a", "switch_request") {
+			return errors.New("the cancellation left the request of the operation pending")
+		}
+		if !holderPinsNode(idx, "op:a", "restore_prepared", f.node) || holderPinsNode(idx, "op:a", "switch_request", f.node) {
+			return errors.New("the pins of the two records under one name were not kept apart")
+		}
+		if holderPending(idx, "op:a:lane", "dir_intent") {
 			return errors.New("the cancellation left the intent of the operation pending")
 		}
 		return nil

@@ -106,14 +106,14 @@ func (m *CapacityManager) checkRelease(ctx context.Context, s *Store, ask Reserv
 				info.Kind, ErrInvalid)
 		}
 		for _, id := range ask.ReservationIDs {
-			own := reservationHolderKey(id)
+			own := holderKey{Op: reservationHolderKey(id)}
 			for _, class := range []string{reservationSeat, reservationStage} {
 				for holder := range idx.ext.resPins[class+"/"+id] {
 					if holder == own {
 						continue
 					}
 					return fmt.Errorf("fileversion: the reservation %q is still held by %q: %w",
-						id, holder, ErrInvalid)
+						id, holder.Op, ErrInvalid)
 				}
 			}
 		}

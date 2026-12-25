@@ -155,13 +155,9 @@ func (w *Workspace) checkSwitchSavedSource(ctx context.Context, req SwitchApplyR
 	var copyState copyState
 	var duty *obligationState
 	err := w.store.withReadIndex(ctx, func(idx *index) error {
-		info, ok := idx.ext.records[recordKey(string(plan.Operation)+":source", "boundary_saved")]
+		_, stored, ok := idx.savedSourceOf(string(plan.Operation))
 		if !ok {
 			return fmt.Errorf("fileversion: the switch %q has no source save: %w", plan.Operation, ErrNotFound)
-		}
-		stored, ok := idx.receipts[receiptKey{info.Op, info.Step}]
-		if !ok {
-			return fmt.Errorf("fileversion: the source save of %q is not in the log: %w", plan.Operation, ErrNotFound)
 		}
 		if err := decodeCanonicalShape(stored.ask, &saved); err != nil {
 			return fmt.Errorf("fileversion: the source save of %q does not decode: %w", plan.Operation, err)
@@ -169,7 +165,7 @@ func (w *Workspace) checkSwitchSavedSource(ctx context.Context, req SwitchApplyR
 		if err := decodeCanonicalShape(stored.out, &savedOut); err != nil {
 			return fmt.Errorf("fileversion: the result of the source save of %q does not decode: %w", plan.Operation, err)
 		}
-		info, ok = idx.ext.records[recordKey(string(plan.Operation), "switch_request")]
+		info, ok := idx.ext.records[recordKey(string(plan.Operation), "switch_request")]
 		if !ok {
 			return fmt.Errorf("fileversion: the operation %q has no request: %w", plan.Operation, ErrNotFound)
 		}
@@ -1891,11 +1887,11 @@ func (w *Workspace) switchSiteTree(rows []switchRow) (string, map[Hash]stagedObj
 func (w *Workspace) switchSourceRef(ctx context.Context, plan SwitchPlan) (RecordRef, error) {
 	var ref RecordRef
 	err := w.store.withReadIndex(ctx, func(idx *index) error {
-		info, ok := idx.ext.records[recordKey(string(plan.Operation)+":source", "boundary_saved")]
+		saved, _, ok := idx.savedSourceOf(string(plan.Operation))
 		if !ok {
 			return fmt.Errorf("fileversion: the switch %q has no source save: %w", plan.Operation, ErrNotFound)
 		}
-		ref = RecordRef{Seq: info.Seq, Op: string(plan.Operation) + ":source", Step: "boundary_saved"}
+		ref = saved
 		return nil
 	})
 	return ref, err

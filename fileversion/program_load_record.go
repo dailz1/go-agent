@@ -26,6 +26,9 @@ func (idx *index) planLoadIntent(r record, ask *LoadIntentAsk, _ *LoadIntentOut)
 	if restore.Kind != "restore_prepared" {
 		return recordRefs{}, nil, fmt.Errorf("the load owner is a %s record", restore.Kind)
 	}
+	if err := idx.checkOwnerRecordLive(restore); err != nil {
+		return recordRefs{}, nil, err
+	}
 	if ask.TargetProgram.InstanceID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the load names no target program")
 	}
@@ -52,6 +55,9 @@ func (idx *index) planLoadIntent(r record, ask *LoadIntentAsk, _ *LoadIntentOut)
 // adapter. The consumption is marked before any side effect of the program.
 func (idx *index) planProgramStart(r record, ask *ProgramStartAsk, _ *ProgramStartOut) (recordRefs, func(), error) {
 	if err := idx.requireOwnerKind(string(ask.AttemptOp), "save_intent", "load_intent"); err != nil {
+		return recordRefs{}, nil, err
+	}
+	if err := idx.checkOwnerLive(string(ask.AttemptOp), "save_intent", "load_intent"); err != nil {
 		return recordRefs{}, nil, err
 	}
 	if ask.CredentialID == "" || ask.ArmID == "" {

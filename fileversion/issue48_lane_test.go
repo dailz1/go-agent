@@ -401,9 +401,9 @@ func TestIssue48CancelReleases(t *testing.T) {
 			if holders := idx.ext.resPins[reservationTarget+"/"+intent.Plan.Destination.CanonicalPath]; len(holders) != 0 {
 				return fmt.Errorf("the cancelled branch still holds its destination: %v", holders)
 			}
-			for _, op := range []string{"op:race:prepare", "op:race:handoff"} {
-				if _, pending := idx.ext.holders[op]; pending {
-					return fmt.Errorf("the cancelled branch still holds %q", op)
+			for _, held := range [][2]string{{"op:race:prepare", "dir_prepare"}, {"op:race:handoff", "dir_handoff"}} {
+				if holderPending(idx, held[0], held[1]) {
+					return fmt.Errorf("the cancelled branch still holds %q", held[0])
 				}
 			}
 			return nil

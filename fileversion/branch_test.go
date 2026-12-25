@@ -318,11 +318,11 @@ func TestBranchPlanRegistersTheIntentAndCreatesNothing(t *testing.T) {
 			reservationTarget + "/" + dest.CanonicalPath,
 			reservationThread + "/" + threadKey(f.newThread),
 		} {
-			if !idx.ext.resPins[held]["op:branch"] {
+			if !holderPinsReservation(idx, "op:branch", "dir_intent", held) {
 				return errors.New("the intent does not hold its reservation " + held)
 			}
 		}
-		if !idx.ext.pins[intent.Plan.Source]["op:branch"] || !idx.ext.pins[intent.Plan.TargetV.NodeID]["op:branch"] {
+		if !holderPinsNode(idx, "op:branch", "dir_intent", intent.Plan.Source) || !holderPinsNode(idx, "op:branch", "dir_intent", intent.Plan.TargetV.NodeID) {
 			return errors.New("the intent does not pin the source and the target")
 		}
 		plan := idx.ext.plans[string(switchPlanOp("op:branch"))]
@@ -673,7 +673,7 @@ func TestBranchMaterializePublishesTheCopyAndPublishesItOnce(t *testing.T) {
 		if expect.CopyID != intent.Plan.NewCopyID || expect.ExpectedGeneration != 1 || expect.AnchorNode != outcome.Node {
 			return errors.New("the completion installed no binding for the new thread")
 		}
-		if idx.ext.pins[intent.Plan.Source]["op:full"] {
+		if holderPinsNode(idx, "op:full", "dir_intent", intent.Plan.Source) {
 			return errors.New("the completion left the pin of the intent on the source")
 		}
 		// The intermediate container and the root were confirmed before
@@ -1643,11 +1643,11 @@ func TestBranchCancelKeepsTheSiblingIntentWhole(t *testing.T) {
 			reservationTarget + "/" + sibling.Plan.Destination.CanonicalPath,
 			reservationThread + "/" + threadKey(second.NewThread),
 		} {
-			if !idx.ext.resPins[held]["op:sibling-b"] {
+			if !holderPinsReservation(idx, "op:sibling-b", "dir_intent", held) {
 				return errors.New("the sibling intent lost its reservation " + held)
 			}
 		}
-		if !idx.ext.pins[sibling.Plan.Source]["op:sibling-b"] {
+		if !holderPinsNode(idx, "op:sibling-b", "dir_intent", sibling.Plan.Source) {
 			return errors.New("the sibling intent lost its pin on the source")
 		}
 		return nil

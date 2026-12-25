@@ -305,7 +305,12 @@ func (s *recoverySurvey) pending() []pendingHolder {
 		}
 		holders = append(holders, holder)
 	}
-	slices.SortFunc(holders, func(a, b pendingHolder) int { return strings.Compare(a.Op, b.Op) })
+	slices.SortFunc(holders, func(a, b pendingHolder) int {
+		if order := strings.Compare(a.Op, b.Op); order != 0 {
+			return order
+		}
+		return strings.Compare(a.Kind, b.Kind)
+	})
 	return holders
 }
 
@@ -480,7 +485,10 @@ func (s *recoverySurvey) owedCaptureOf(obligation ObligationID) []string {
 			continue
 		}
 
-		owner := s.captureOwner(holder.Op)
+		owner, ok := s.captureOwnerOf(holder)
+		if !ok {
+			continue
+		}
 		ask, ok := s.idx.preparedAskOf(OperationID(owner))
 		if !ok || ask.Obligation != obligation {
 			continue
@@ -494,8 +502,12 @@ func (s *recoverySurvey) owedCaptureOf(obligation ObligationID) []string {
 	return owed
 }
 
-// captureOwner names the preparation a record of the capture lane hangs
-// on: the operation itself, or the prefix before its stage suffix.
+// captureOwner names the call a record of the capture lane hangs on from
+// the operation it was filed under: the operation itself, or the prefix
+// before its stage suffix. Only a record that names no call in its own
+// content is read this way: a scan result, a conflict, a decision and a
+// finished source carry their duty, and the capture lane files them
+// beside the call.
 func (s *recoverySurvey) captureOwner(op string) string {
 	for _, suffix := range []string{":writeplan", ":intent:", ":receipt:", ":stop", ":node", ":applied", ":pending"} {
 		if cut, _, found := strings.Cut(op, suffix); found {
@@ -503,6 +515,47 @@ func (s *recoverySurvey) captureOwner(op string) string {
 		}
 	}
 	return op
+}
+
+// captureOwnerOf names the call a record of the capture lane hangs on,
+// read from the record itself. A record that names no call falls back to
+// the operation it was filed under.
+func (s *recoverySurvey) captureOwnerOf(holder pendingHolder) (string, bool) {
+	switch holder.Kind {
+	case "prepared":
+		return holder.Op, true
+	case "write_plan":
+		var ask WritePlanAsk
+		if s.idx.receiptInto(holder.Op, holder.Kind, &ask, nil) == nil {
+			return string(ask.CaptureOp), true
+		}
+	case "write_intent":
+		var ask WriteIntentAsk
+		if s.idx.receiptInto(holder.Op, holder.Kind, &ask, nil) == nil {
+			return string(ask.OwnerOp), true
+		}
+	case "actual_write":
+		var ask ActualWriteAsk
+		if s.idx.receiptInto(holder.Op, holder.Kind, &ask, nil) == nil {
+			return string(ask.OwnerOp), true
+		}
+	case "stopped":
+		var ask StoppedAsk
+		if s.idx.receiptInto(holder.Op, holder.Kind, &ask, nil) == nil {
+			return string(ask.OwnerOp), true
+		}
+	case "backup_line_pending":
+		var ask BackupLinePendingAsk
+		if s.idx.receiptInto(holder.Op, holder.Kind, &ask, nil) == nil {
+			return string(ask.CaptureOp), true
+		}
+	case "applied":
+		var ask AppliedAsk
+		if s.idx.receiptInto(holder.Op, holder.Kind, &ask, nil) == nil {
+			return string(ask.CaptureOp), true
+		}
+	}
+	return s.captureOwner(holder.Op), true
 }
 
 // exitTokenDurable reports that the exit record of the duty's holder kept
@@ -552,10 +605,7 @@ func (s *recoverySurvey) surveyCapture(holders []pendingHolder) {
 			s.surveyPendingFork(holder)
 		case "write_plan", "write_intent", "actual_write", "stopped", "scan_result", "head_conflict",
 			"conflict_decision", "source_finished_directory_pending":
-			owner := s.writeOwner(holder.Op)
-			if owner == "" {
-				owner = s.captureOwner(holder.Op)
-			}
+			owner, _ := s.captureOwnerOf(holder)
 			s.put(RecoveryStep{
 				Kind: holder.Kind, Op: holder.Op, Seq: holder.Seq, Action: RecoveryHold,
 				Prerequisites: []string{owner}, Reason: holder.Reason,
@@ -572,7 +622,7 @@ func (s *recoverySurvey) surveyCapture(holders []pendingHolder) {
 func (s *recoverySurvey) surveyStaged(holder pendingHolder) {
 	step := RecoveryStep{Kind: holder.Kind, Op: holder.Op, Seq: holder.Seq}
 	stopped := s.idx.stoppedOf(OperationID(holder.Op))
-	_, planned := s.idx.ext.records[recordKey(holder.Op+":writeplan", "write_plan")]
+	_, planned := s.idx.writePlanOf(holder.Op)
 	// The candidate imports on its own only when every fact is durable:
 	// the stop proof, the write plan and, at the advance, the sealed clean
 	// result. Anything else keeps the candidate for an explicit decision.
@@ -603,10 +653,7 @@ func (s *recoverySurvey) surveyStaged(holder pendingHolder) {
 // it. A fork a capture owns waits for the capture's own terminal frame.
 func (s *recoverySurvey) surveyPendingFork(holder pendingHolder) {
 	step := RecoveryStep{Kind: holder.Kind, Op: holder.Op, Seq: holder.Seq}
-	pending, ok := s.idx.pendingForkOf(OperationID(strings.TrimSuffix(holder.Op, ":pending")))
-	if !ok {
-		pending, ok = s.idx.pendingForkOf(OperationID(holder.Op))
-	}
+	pending, ok := s.idx.pendingForkAt(holder.Op)
 	if !ok {
 		step.Action = RecoveryHold
 		step.Reports = []string{holder.Reason}
@@ -673,7 +720,7 @@ func (s *recoverySurvey) surveySwitch(holders []pendingHolder) {
 			s.put(RecoveryStep{Kind: holder.Kind, Op: holder.Op, Seq: holder.Seq, Action: RecoveryHold,
 				Prerequisites: s.childrenOf(holder.Op, "restore_prepared", "dir_intent")})
 		case "write_intent", "actual_write", "stopped":
-			if owner := s.writeOwner(holder.Op); owner != "" {
+			if owner, ok := s.captureOwnerOf(holder); ok {
 				s.put(RecoveryStep{Kind: holder.Kind, Op: holder.Op, Seq: holder.Seq, Action: RecoveryHold,
 					Prerequisites: []string{owner}})
 			}
@@ -686,43 +733,17 @@ func (s *recoverySurvey) surveySwitch(holders []pendingHolder) {
 func (s *recoverySurvey) childrenOf(request string, kinds ...string) []string {
 	var out []string
 	for _, kind := range kinds {
-		for op, info := range s.idx.ext.records {
-			if info.Kind != kind || !strings.HasPrefix(op, request+":") {
+		for _, info := range s.idx.ext.records {
+			if info.Kind != kind || !s.idx.holderIsChildOf(info.Op, info.Kind, request) {
 				continue
 			}
-			if _, pending := s.idx.ext.holders[op]; pending {
-				out = append(out, op)
+			if _, pending := s.idx.ext.holders[holderKey{Op: info.Op, Kind: info.Kind}]; pending {
+				out = append(out, info.Op)
 			}
 		}
 	}
 	slices.Sort(out)
 	return out
-}
-
-// writeOwner names the operation whose write lane a write record belongs
-// to: the lane record of the operation the write's operation ID hangs on.
-func (s *recoverySurvey) writeOwner(op string) string {
-	prefix := op
-	for _, marker := range []string{":intent:", ":receipt:"} {
-		if cut, _, found := strings.Cut(op, marker); found {
-			prefix = cut
-		}
-	}
-	for _, kind := range []string{"restore_prepared", "prepared", "write_plan", "dir_identity", "save_intent", "rehome_prepared"} {
-		for key, info := range s.idx.ext.records {
-			if info.Kind != kind {
-				continue
-			}
-			candidate := recordOp(key)
-			if !strings.HasPrefix(prefix, candidate) {
-				continue
-			}
-			if holder, pending := s.idx.ext.holders[candidate]; pending && holder.Kind == kind {
-				return candidate
-			}
-		}
-	}
-	return ""
 }
 
 // surveyPrepared classifies one restore preparation. A direction on
@@ -750,7 +771,7 @@ func (s *recoverySurvey) surveyPrepared(holder pendingHolder) {
 	// A preparation whose fork is pending is settled by the publication of
 	// that fork: it waits for it and needs no direction.
 	for _, fork := range s.holdersOfKind("backup_line_pending") {
-		if pending, ok := s.idx.pendingForkOf(OperationID(strings.TrimSuffix(fork.Op, ":pending"))); ok && string(pending.CaptureOp) == holder.Op {
+		if pending, ok := s.idx.pendingForkAt(fork.Op); ok && string(pending.CaptureOp) == holder.Op {
 			step.Action = RecoveryHold
 			step.Prerequisites = []string{fork.Op}
 			s.put(step)
@@ -792,9 +813,6 @@ func (idx *index) directionOf(prepared string) string {
 			continue
 		}
 		op := recordOp(key)
-		if !strings.HasPrefix(op, prepared+":") {
-			continue
-		}
 		if owner, ok := idx.directionOwner(op); !ok || owner != prepared {
 			continue
 		}
@@ -833,7 +851,7 @@ func (s *recoverySurvey) surveyObserved(holder pendingHolder) {
 	}
 	path := s.rowPath(ask.OwnerRef.Op, ask.Row)
 	expected := expectedState(map[string]any{"hold": holder.Op, "owner": ask.OwnerRef.Op, "side": ask.Side, "row": ask.Row})
-	if _, pending := s.idx.ext.holders[ask.OwnerRef.Op]; pending {
+	if _, pending := s.idx.ext.holders[holderKey{Op: ask.OwnerRef.Op, Kind: "restore_prepared"}]; pending {
 		step.Action = RecoveryHold
 		step.Prerequisites = []string{ask.OwnerRef.Op}
 		step.Reports = []string{ReportThirdState}
@@ -861,9 +879,12 @@ func (s *recoverySurvey) rowPath(prepared string, row uint64) string {
 	if decodeCanonicalShape(stored.ask, &ask) != nil {
 		return ""
 	}
-	request := strings.TrimSuffix(prepared, ":prepare")
-	part, ok := s.idx.receipts[receiptKey{string(switchPlanOp(OperationID(request))), "plan_part"}]
+	request, ok := s.idx.preparedOwner(prepared)
 	if !ok || row == 0 {
+		return ""
+	}
+	_, part, ok := s.idx.planPartOf(request, string(switchPlanOp(OperationID(request))))
+	if !ok {
 		return ""
 	}
 	var rows PlanPartAsk
@@ -886,15 +907,12 @@ func (s *recoverySurvey) thirdStatesOf(prepared string) ([]string, []string) {
 			continue
 		}
 		op := recordOp(key)
-		if !strings.HasPrefix(op, prepared+":") {
-			continue
-		}
 		stored, ok := s.idx.receipts[receiptKey{op, "restore_observed"}]
 		if !ok {
 			continue
 		}
 		var ask RestoreObservedAsk
-		if decodeCanonicalShape(stored.ask, &ask) != nil {
+		if decodeCanonicalShape(stored.ask, &ask) != nil || ask.OwnerRef.Op != prepared {
 			continue
 		}
 		if ask.Side != ObserveSideThird && ask.Side != ObserveSideUnsupported {
@@ -931,16 +949,66 @@ func (s *recoverySurvey) surveyBranch(holders []pendingHolder) {
 		}
 		step := RecoveryStep{Kind: holder.Kind, Op: holder.Op, Seq: holder.Seq, Action: RecoveryPending,
 			Reports: []string{ReportBranchPending}, Reason: holder.Reason}
-		state := s.idx.ext.dirs[holder.Op]
-		if state == nil {
-			state = s.idx.ext.dirs[strings.TrimSuffix(holder.Op, ":handoff")]
-		}
+		state := s.dirStageOf(holder)
 		if holder.Kind == "dir_intent" && (state == nil || state.Stage == "intent") {
 			step.Action = RecoveryHold
 			step.Prerequisites = s.childrenOf(holder.Op, "dir_handoff")
 		}
 		s.put(step)
 	}
+}
+
+// dirStageOf returns the stage of the directory lane a record of the
+// lane belongs to.
+func (s *recoverySurvey) dirStageOf(holder pendingHolder) *stageState {
+	op, ok := s.dirIntentOf(holder)
+	if !ok {
+		return nil
+	}
+	return s.idx.ext.dirs[op]
+}
+
+// dirIntentOf names the intent record a record of a directory lane
+// belongs to, read through the references of the record.
+func (s *recoverySurvey) dirIntentOf(holder pendingHolder) (string, bool) {
+	ref := RecordRef{Op: holder.Op, Step: holder.Kind}
+	switch holder.Kind {
+	case "dir_intent":
+		return holder.Op, true
+	case "dir_handoff":
+		var ask DirHandoffAsk
+		if s.idx.receiptInto(holder.Op, holder.Kind, &ask, nil) != nil {
+			return "", false
+		}
+		ref = ask.IntentRef
+	case "dir_prepare":
+		var ask DirPrepareAsk
+		if s.idx.receiptInto(holder.Op, holder.Kind, &ask, nil) != nil {
+			return "", false
+		}
+		ref = ask.IntentRef
+	case "dir_identity":
+		var ask DirIdentityAsk
+		if s.idx.receiptInto(holder.Op, holder.Kind, &ask, nil) != nil {
+			return "", false
+		}
+		prepare, err := s.idx.resolveRef(ask.PrepareRef)
+		if err != nil || prepare.Kind != "dir_prepare" {
+			return "", false
+		}
+		var prepared DirPrepareAsk
+		if s.idx.receiptInto(prepare.Op, prepare.Step, &prepared, nil) != nil {
+			return "", false
+		}
+		ref = prepared.IntentRef
+	default:
+		return "", false
+	}
+	intent, err := s.idx.resolveRef(ref)
+	if err != nil || intent.Kind != "dir_intent" {
+		return "", false
+	}
+	return intent.Op, true
 }
 
 // surveyRelocate reports a pending relocation: the recorded request
@@ -1273,7 +1341,7 @@ func (w *Workspace) advanceRecovery(ctx context.Context, steps []RecoveryStep, o
 	report *RecoveryReport, done map[string]bool) (int, error) {
 	advanced := 0
 	for _, step := range steps {
-		if step.Action != RecoveryAdvance || step.Kind == "redirect_freeze" || done[step.Op] {
+		if step.Action != RecoveryAdvance || step.Kind == "redirect_freeze" || done[step.Op+"\x00"+step.Kind] {
 			continue
 		}
 		if w.prerequisitePending(step, steps) {
@@ -1283,7 +1351,7 @@ func (w *Workspace) advanceRecovery(ctx context.Context, steps []RecoveryStep, o
 		if err != nil {
 			if errors.Is(err, ErrRecoveryDecisionRequired) {
 				// The candidate stays for the user: the step is reported.
-				done[step.Op] = true
+				done[step.Op+"\x00"+step.Kind] = true
 				continue
 			}
 			return advanced, fmt.Errorf("fileversion: recover %s %q: %w", step.Kind, step.Op, err)
@@ -1292,7 +1360,7 @@ func (w *Workspace) advanceRecovery(ctx context.Context, steps []RecoveryStep, o
 			report.Advanced = append(report.Advanced, step.Op)
 			advanced++
 		}
-		done[step.Op] = true
+		done[step.Op+"\x00"+step.Kind] = true
 	}
 	return advanced, nil
 }
@@ -1344,11 +1412,9 @@ func (w *Workspace) recoverPendingFork(ctx context.Context, step RecoveryStep, o
 	var pending pendingFork
 	var prepared RestorePreparedAsk
 	err := w.withProject(ctx, func(idx *index) error {
-		for _, candidate := range []OperationID{OperationID(strings.TrimSuffix(step.Op, ":pending")), OperationID(step.Op)} {
-			if found, ok := idx.pendingForkOf(candidate); ok {
-				pending = found
-				break
-			}
+		found, ok := idx.pendingForkAt(step.Op)
+		if ok {
+			pending = found
 		}
 		if pending.CaptureOp == "" {
 			return fmt.Errorf("the pending branch of %q is not in the ledger: %w", step.Op, ErrNotFound)
@@ -1412,7 +1478,11 @@ func (w *Workspace) recoverStagedImport(ctx context.Context, step RecoveryStep, 
 			return ErrNotFound
 		}
 		prepared = *stored
-		if err := decodeCanonicalShape(idx.receipts[receiptKey{step.Op + ":writeplan", "write_plan"}].ask, &plan); err != nil {
+		info, ok := idx.writePlanOf(step.Op)
+		if !ok {
+			return ErrNotFound
+		}
+		if err := decodeCanonicalShape(idx.receipts[receiptKey{info.Op, info.Step}].ask, &plan); err != nil {
 			return err
 		}
 		var found bool
@@ -1574,7 +1644,7 @@ func (w *Workspace) RecordRestoreDirection(ctx context.Context, req RestoreDirec
 			ref = RecordRef{Seq: info.Seq, Op: string(op), Step: "restore_direction"}
 			return nil
 		}
-		if _, pending := idx.ext.holders[site.preparedOp]; !pending {
+		if _, pending := idx.ext.holders[holderKey{Op: site.preparedOp, Kind: "restore_prepared"}]; !pending {
 			return fmt.Errorf("fileversion: the preparation %q is not pending: %w", site.preparedOp, ErrDirectionUnknown)
 		}
 		// The site is the one the decision named: the digest of the
@@ -1763,11 +1833,8 @@ func (w *Workspace) recordRestoreObservations(ctx context.Context, site *restore
 				continue
 			}
 			op := recordOp(key)
-			if !strings.HasPrefix(op, site.preparedOp+":observe:") {
-				continue
-			}
 			var ask RestoreObservedAsk
-			if idx.receiptInto(op, "restore_observed", &ask, nil) == nil && ask.Attempt >= attempt {
+			if idx.receiptInto(op, "restore_observed", &ask, nil) == nil && ask.OwnerRef.Op == site.preparedOp && ask.Attempt >= attempt {
 				attempt = ask.Attempt + 1
 			}
 		}
@@ -1976,7 +2043,7 @@ func (w *Workspace) ReleaseRetained(ctx context.Context, req RetainedReleaseRequ
 		if err != nil {
 			return err
 		}
-		holder, ok := idx.ext.holders[info.Op]
+		holder, ok := idx.ext.holders[holderKey{Op: info.Op, Kind: info.Kind}]
 		if !ok {
 			return fmt.Errorf("fileversion: the hold %q holds nothing to release: %w", info.Op, ErrNotFound)
 		}
@@ -2006,37 +2073,38 @@ func (idx *index) checkHoldDetached(holder *pendingHolder) error {
 	if stored, ok := idx.receipts[receiptKey{holder.Op, "restore_observed"}]; ok {
 		var ask RestoreObservedAsk
 		if err := decodeCanonicalShape(stored.ask, &ask); err == nil {
-			if _, pending := idx.ext.holders[ask.OwnerRef.Op]; pending {
+			if _, pending := idx.ext.holders[holderKey{Op: ask.OwnerRef.Op, Kind: "restore_prepared"}]; pending {
 				return fmt.Errorf("fileversion: the hold %q is required by the pending preparation %q: %w",
 					holder.Op, ask.OwnerRef.Op, ErrRetainedRequired)
 			}
 		}
 	}
-	unresolved := func(op string) bool {
-		other, live := idx.ext.holders[op]
+	self := holderKey{Op: holder.Op, Kind: holder.Kind}
+	unresolved := func(key holderKey) bool {
+		other, live := idx.ext.holders[key]
 		// A hold of an observation is retained state like this one: it
 		// waits for its own release and keeps nobody required.
 		return live && !terminalKindIsTerminal(other.Kind) && other.Kind != "restore_observed"
 	}
 	for node, pins := range idx.ext.pins {
-		if !pins[holder.Op] {
+		if !pins[self] {
 			continue
 		}
 		for other := range pins {
-			if other != holder.Op && unresolved(other) {
+			if other != self && unresolved(other) {
 				return fmt.Errorf("fileversion: the hold %q shares node %v with the unresolved holder %q: %w",
-					holder.Op, node, other, ErrRetainedRequired)
+					holder.Op, node, other.Op, ErrRetainedRequired)
 			}
 		}
 	}
 	for hash, roots := range idx.ext.roots {
-		if !roots[holder.Op] {
+		if !roots[self] {
 			continue
 		}
 		for other := range roots {
-			if other != holder.Op && unresolved(other) {
+			if other != self && unresolved(other) {
 				return fmt.Errorf("fileversion: the hold %q shares object %s with the unresolved holder %q: %w",
-					holder.Op, hash, other, ErrRetainedRequired)
+					holder.Op, hash, other.Op, ErrRetainedRequired)
 			}
 		}
 	}
@@ -2135,11 +2203,8 @@ func (idx *index) observationDigest(preparedOp string) string {
 			continue
 		}
 		op := recordOp(key)
-		if !strings.HasPrefix(op, preparedOp+":observe:") {
-			continue
-		}
 		var ask RestoreObservedAsk
-		if idx.receiptInto(op, "restore_observed", &ask, nil) != nil {
+		if idx.receiptInto(op, "restore_observed", &ask, nil) != nil || ask.OwnerRef.Op != preparedOp {
 			continue
 		}
 		if prior, ok := latest[ask.Row]; !ok || info.Seq >= prior.seq {

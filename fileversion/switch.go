@@ -901,19 +901,22 @@ func checkSwitchEarlierWork(idx *index, req SwitchRequest) error {
 	// A pending preparation of another switch on this copy holds the copy
 	// until its commit or its cancel: a second request on the same copy
 	// waits for it, whatever its own duty says.
-	for op, holder := range idx.ext.holders {
-		if holder.Kind != "restore_prepared" || op == string(switchPrepareOp(req.Operation)) {
+	for key, holder := range idx.ext.holders {
+		if holder.Kind != "restore_prepared" {
 			continue
 		}
-		if switchPreparedCopy(idx, op) == req.Copy.CopyID {
+		if owner, own := idx.preparedOwner(key.Op); own && owner == string(req.Operation) {
+			continue
+		}
+		if switchPreparedCopy(idx, key.Op) == req.Copy.CopyID {
 			return fmt.Errorf("fileversion: the switch %q of the copy %q is prepared and not committed: %w",
-				op, req.Copy.CopyID, ErrPendingWork)
+				key.Op, req.Copy.CopyID, ErrPendingWork)
 		}
 	}
-	for op, holder := range idx.ext.holders {
+	for key, holder := range idx.ext.holders {
 		switch holder.Kind {
 		case "save_intent":
-			ask, ok := idx.saveIntentAsk(op)
+			ask, ok := idx.saveIntentAsk(key.Op)
 			if !ok || ask.Copy.CopyID != req.Copy.CopyID {
 				continue
 			}
@@ -927,7 +930,10 @@ func checkSwitchEarlierWork(idx *index, req SwitchRequest) error {
 					ask.SaveOp, req.Copy.CopyID, ErrPendingWork)
 			}
 		case "write_intent":
-			if holder.Op != string(switchPrepareOp(req.Operation)) && switchIntentCopy(idx, op) == req.Copy.CopyID {
+			if owner, own := switchIntentRequest(idx, key.Op); own && owner == string(req.Operation) {
+				continue
+			}
+			if switchIntentCopy(idx, key.Op) == req.Copy.CopyID {
 				return fmt.Errorf("fileversion: the restore %q of the copy %q left a write without a receipt: %w",
 					holder.Op, req.Copy.CopyID, ErrRecoveryRequired)
 			}
@@ -959,19 +965,28 @@ func switchPreparedCopy(idx *index, holderOp string) string {
 	return ask.SourceC.CopyID
 }
 
-// switchIntentCopy returns the copy a write intent of a restore belongs
-// to, through the operation of the intent. A write intent of a restore is
-// owned by the preparation of a switch, whose operation names the switch.
-func switchIntentCopy(idx *index, holderOp string) string {
+// switchIntentRequest returns the request of the switch whose preparation
+// owns a write intent.
+func switchIntentRequest(idx *index, holderOp string) (string, bool) {
 	stored, ok := idx.receipts[receiptKey{holderOp, "write_intent"}]
 	if !ok {
-		return ""
+		return "", false
 	}
 	var ask WriteIntentAsk
 	if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
+		return "", false
+	}
+	return idx.preparedOwner(string(ask.OwnerOp))
+}
+
+// switchIntentCopy returns the copy a write intent of a restore belongs
+// to, through the operation of the intent. A write intent of a restore is
+// owned by the preparation of a switch, whose source names the request.
+func switchIntentCopy(idx *index, holderOp string) string {
+	requestOp, ok := switchIntentRequest(idx, holderOp)
+	if !ok {
 		return ""
 	}
-	requestOp := strings.TrimSuffix(string(ask.OwnerOp), ":prepare")
 	request, ok := idx.receipts[receiptKey{requestOp, "switch_request"}]
 	if !ok {
 		return ""
@@ -1427,10 +1442,7 @@ func (w *Workspace) lookupSwitchPlan(ctx context.Context, req SwitchRequest, sco
 		if err := decodeCanonicalShape(stored.ask, &ask); err != nil {
 			return err
 		}
-		if _, ok := idx.ext.records[recordKey(string(op)+":source", "boundary_saved")]; !ok {
-			return nil
-		}
-		savedReceipt, ok := idx.receipts[receiptKey{string(op) + ":source", "boundary_saved"}]
+		_, savedReceipt, ok := idx.savedSourceOf(string(op))
 		if !ok {
 			return nil
 		}

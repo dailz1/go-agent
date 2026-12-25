@@ -563,7 +563,7 @@ func (idx *index) checkDecisionClosure(duty ObligationID, finish *DecisionFinish
 // holder of the decision record.
 func (idx *index) close(c *decisionClosure) {
 	delete(idx.ext.conflicts, c.conflictID)
-	idx.releaseHolder(c.decisionRef.Op)
+	idx.releaseHolder(c.decisionRef.Op, "conflict_decision")
 }
 
 // sameConflictCopy refuses a copy that is not the one the conflict saw.
@@ -734,25 +734,6 @@ func childSettled(idx *index, op string) bool {
 		return idx.cancellationSettled(op)
 	}
 	return idx.committedFor(op) || idx.completedFor(op)
-}
-
-// cancellationSettled reports whether the cancellation of an operation
-// settled its lane for a replacement. A lane that never armed left no
-// work to reconcile; an armed one is settled once a recorded direction
-// disposes of one of its preparations.
-func (idx *index) cancellationSettled(op string) bool {
-	if !idx.armedFor(op) {
-		return true
-	}
-	for key, stored := range idx.receipts {
-		if stored.kind != "restore_direction" {
-			continue
-		}
-		if prepared, ok := idx.directionOwner(key.op); ok && idx.preparedIsChildOf(prepared, op) {
-			return true
-		}
-	}
-	return false
 }
 
 // ConflictHandoff is the request to carry a recorded decision into the

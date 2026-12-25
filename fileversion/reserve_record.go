@@ -26,6 +26,10 @@ func (idx *index) planReserve(r record, ask *ReserveAsk, out *ReserveOut) (recor
 		"obligation_open", "switch_request", "dir_intent", "rehome_prepared"); err != nil {
 		return recordRefs{}, nil, err
 	}
+	if err := idx.checkOwnerLive(string(ask.OwnerOp),
+		"obligation_open", "switch_request", "dir_intent", "rehome_prepared"); err != nil {
+		return recordRefs{}, nil, err
+	}
 	if ask.Limits.MaxPaths < 0 || ask.Limits.MaxWrites < 0 || ask.Limits.MaxFileBytes < 0 ||
 		ask.Limits.MaxStageBytes < 0 || ask.Limits.MaxPublishedBytes < 0 || ask.Limits.MaxRecoveryBytes < 0 {
 		return recordRefs{}, nil, fmt.Errorf("a limit is negative")
@@ -132,7 +136,7 @@ func (idx *index) planReserveRelease(_ record, ask *ReserveReleaseAsk, _ *Reserv
 	return recordRefs{}, func() {
 		for _, state := range released {
 			state.Released = true
-			idx.ext.releaseRefsUnder(reservationHolderKey(state.ID))
+			idx.ext.releaseRefsUnder(holderKey{Op: reservationHolderKey(state.ID)})
 		}
 	}, nil
 }
@@ -143,6 +147,11 @@ func (idx *index) planReserveRelease(_ record, ask *ReserveReleaseAsk, _ *Reserv
 // object has been published.
 func (idx *index) planPlanPart(_ record, ask *PlanPartAsk, out *PlanPartOut) (recordRefs, func(), error) {
 	if err := idx.requireOwnerKind(string(ask.OwnerOp),
+		"prepared", "restore_prepared", "save_prepared", "boundary_saved",
+		"switch_request", "dir_intent", "rehome_prepared"); err != nil {
+		return recordRefs{}, nil, err
+	}
+	if err := idx.checkOwnerLive(string(ask.OwnerOp),
 		"prepared", "restore_prepared", "save_prepared", "boundary_saved",
 		"switch_request", "dir_intent", "rehome_prepared"); err != nil {
 		return recordRefs{}, nil, err

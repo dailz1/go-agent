@@ -26,6 +26,9 @@ func (idx *index) planDirIntent(r record, ask *DirIntentAsk, out *DirIntentOut) 
 	if source.Kind != "switch_request" {
 		return recordRefs{}, nil, fmt.Errorf("the intent owner is a %s record", source.Kind)
 	}
+	if err := idx.checkOwnerRecordLive(source); err != nil {
+		return recordRefs{}, nil, err
+	}
 	if ask.Registration.RegistrationID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the intent names no registration")
 	}
@@ -55,7 +58,7 @@ func (idx *index) planDirIntent(r record, ask *DirIntentAsk, out *DirIntentOut) 
 		},
 	}
 	return refs, func() {
-		idx.ext.dirs[out.IntentID] = &stageState{Stage: "intent"}
+		idx.ext.dirs[r.Op] = &stageState{Stage: "intent"}
 		if len(out.NewCopyCodes) == 1 {
 			idx.ext.nextCopyCode++
 		}
@@ -72,6 +75,9 @@ func (idx *index) planDirHandoff(r record, ask *DirHandoffAsk, _ *DirHandoffOut)
 	}
 	if intent.Kind != "dir_intent" {
 		return recordRefs{}, nil, fmt.Errorf("the handoff owner is a %s record", intent.Kind)
+	}
+	if err := idx.checkOwnerRecordLive(intent); err != nil {
+		return recordRefs{}, nil, err
 	}
 	if err := idx.checkSourceFinished(intent); err != nil {
 		return recordRefs{}, nil, err
@@ -122,6 +128,9 @@ func (idx *index) planDirPrepare(r record, ask *DirPrepareAsk, _ *DirPrepareOut)
 	if intent.Kind != "dir_intent" {
 		return recordRefs{}, nil, fmt.Errorf("the preparation owner is a %s record", intent.Kind)
 	}
+	if err := idx.checkOwnerRecordLive(intent); err != nil {
+		return recordRefs{}, nil, err
+	}
 	handoff, err := idx.resolveRef(ask.HandoffRef)
 	if err != nil {
 		return recordRefs{}, nil, err
@@ -158,6 +167,9 @@ func (idx *index) planDirIdentity(r record, ask *DirIdentityAsk, _ *DirIdentityO
 	if prepare.Kind != "dir_prepare" {
 		return recordRefs{}, nil, fmt.Errorf("the identity owner is a %s record", prepare.Kind)
 	}
+	if err := idx.checkOwnerRecordLive(prepare); err != nil {
+		return recordRefs{}, nil, err
+	}
 	if ask.CanonicalPath == "" || ask.FsID == "" {
 		return recordRefs{}, nil, fmt.Errorf("the confirmed component has no identity")
 	}
@@ -188,6 +200,9 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 	}
 	if intent.Kind != "dir_intent" {
 		return recordRefs{}, nil, fmt.Errorf("the completion owner is a %s record", intent.Kind)
+	}
+	if err := idx.checkOwnerRecordLive(intent); err != nil {
+		return recordRefs{}, nil, err
 	}
 	prepare, err := idx.resolveRef(ask.PrepareRef)
 	if err != nil {
@@ -290,7 +305,7 @@ func (idx *index) planDirComplete(r record, ask *DirCompleteAsk, out *DirComplet
 		idx.releaseHolderOps("dir_complete", intent.Op)
 		if finished != nil {
 			idx.close(finished)
-			idx.releaseHolder(intent.Op + ":source-finished")
+			idx.releaseHolder(intent.Op+":source-finished", "source_finished_directory_pending")
 			if duty := idx.ext.obligations[finished.obligation]; duty != nil && duty.SourceDone && duty.Exited && !duty.Finished {
 				duty.Finished = true
 				if completes != nil {
@@ -373,7 +388,7 @@ func (idx *index) checkDirectoryReservations(ask *DirCompleteAsk, intent recordI
 		reservationTarget + "/" + named.Destination.CanonicalPath,
 		reservationThread + "/" + threadKey(named.NewT),
 	} {
-		if !idx.ext.resPins[held][intent.Op] {
+		if !idx.ext.resPins[held][holderKey{Op: intent.Op, Kind: "dir_intent"}] {
 			return fmt.Errorf("the intent %q no longer holds its reservation %s", intent.Op, held)
 		}
 	}

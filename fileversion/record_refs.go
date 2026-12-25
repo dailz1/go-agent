@@ -21,42 +21,23 @@ func (idx *index) requireKind(kind string) error {
 	return nil
 }
 
-// recordByOp returns the folded record of an operation ID.
-func (idx *index) recordByOp(op string) (recordInfo, bool) {
-	for _, info := range idx.ext.records {
-		if info.Op == op {
-			return info, true
-		}
-	}
-	return recordInfo{}, false
-}
-
-// requireOp fails when the operation did not happen yet or happened with
-// another kind.
+// requireOp fails when the operation holds no record of the kind yet.
 func (idx *index) requireOp(op, kind string) error {
-	info, ok := idx.recordByOp(op)
-	if !ok {
-		return fmt.Errorf("operation %q has no record yet", op)
-	}
-	if info.Kind != kind {
-		return fmt.Errorf("operation %q is a %s record, not %s", op, info.Kind, kind)
+	if _, ok := idx.ext.records[recordKey(op, kind)]; !ok {
+		return fmt.Errorf("operation %q has no %s record yet", op, kind)
 	}
 	return nil
 }
 
-// requireOwnerKind fails when the owner operation is not one of the kinds
-// that may hold the resource.
+// requireOwnerKind fails when the owner operation holds no record of the
+// kinds that may hold the resource.
 func (idx *index) requireOwnerKind(op string, kinds ...string) error {
-	info, ok := idx.recordByOp(op)
-	if !ok {
-		return fmt.Errorf("operation %q has no record yet", op)
-	}
 	for _, kind := range kinds {
-		if info.Kind == kind {
+		if _, ok := idx.ext.records[recordKey(op, kind)]; ok {
 			return nil
 		}
 	}
-	return fmt.Errorf("operation %q is a %s record, not one of %v", op, info.Kind, kinds)
+	return fmt.Errorf("operation %q holds no record of %v", op, kinds)
 }
 
 // terminalKinds are the records that end an operation.
@@ -105,23 +86,23 @@ func (idx *index) resolveRef(ref RecordRef) (recordInfo, error) {
 	return info, nil
 }
 
-// applyRefs registers the references of a record under its operation ID. A
-// reference several holders share is dropped only when the last holder
-// releases it.
-func (x *extIndex) applyRefs(op string, refs recordRefs) {
-	x.applyRefsUnder(op, refs)
+// applyRefs registers the references of a record under the holder it
+// stands for. A reference several holders share is dropped only when the
+// last holder releases it.
+func (x *extIndex) applyRefs(key holderKey, refs recordRefs) {
+	x.applyRefsUnder(key, refs)
 	for _, extra := range refs.Extra {
 		x.holderKeys[extra.Key] = true
-		x.applyRefsUnder(extra.Key, extra.Refs)
+		x.applyRefsUnder(holderKey{Op: extra.Key}, extra.Refs)
 	}
 }
 
 // applyRefsUnder registers a set of references under one holder key.
-func (x *extIndex) applyRefsUnder(key string, refs recordRefs) {
+func (x *extIndex) applyRefsUnder(key holderKey, refs recordRefs) {
 	for _, node := range refs.Nodes {
 		set := x.pins[node]
 		if set == nil {
-			set = make(map[string]bool)
+			set = make(map[holderKey]bool)
 			x.pins[node] = set
 		}
 		set[key] = true
@@ -129,7 +110,7 @@ func (x *extIndex) applyRefsUnder(key string, refs recordRefs) {
 	for _, hash := range refs.Objects {
 		set := x.roots[hash]
 		if set == nil {
-			set = make(map[string]bool)
+			set = make(map[holderKey]bool)
 			x.roots[hash] = set
 		}
 		set[key] = true
@@ -138,21 +119,21 @@ func (x *extIndex) applyRefsUnder(key string, refs recordRefs) {
 		resKey := res.Class + "/" + res.ID
 		set := x.resPins[resKey]
 		if set == nil {
-			set = make(map[string]bool)
+			set = make(map[holderKey]bool)
 			x.resPins[resKey] = set
 		}
 		set[key] = true
 	}
 }
 
-// releaseRefs drops the references one operation held.
-func (x *extIndex) releaseRefs(op string) { x.releaseRefsUnder(op) }
+// releaseRefs drops the references one holder held.
+func (x *extIndex) releaseRefs(key holderKey) { x.releaseRefsUnder(key) }
 
 // reservationHolderKey is the holder key of the pin of one reservation.
 func reservationHolderKey(id string) string { return "reservation:" + id }
 
 // releaseRefsUnder drops the references one holder key held.
-func (x *extIndex) releaseRefsUnder(key string) {
+func (x *extIndex) releaseRefsUnder(key holderKey) {
 	for node, set := range x.pins {
 		delete(set, key)
 		if len(set) == 0 {
@@ -189,11 +170,11 @@ func (x *extIndex) pinnedDeleteReasons(ids []NodeID) map[NodeID]error {
 
 // pinnedNodes lists the nodes a pin holds, with the reason of the first
 // holder.
-func (x *extIndex) pinnedNodes() map[NodeID]string {
-	pins := make(map[NodeID]string, len(x.pins))
+func (x *extIndex) pinnedNodes() map[NodeID]holderKey {
+	pins := make(map[NodeID]holderKey, len(x.pins))
 	for node, set := range x.pins {
-		for op := range set {
-			pins[node] = op
+		for key := range set {
+			pins[node] = key
 			break
 		}
 	}
@@ -215,13 +196,9 @@ var holderReleases = map[string][]string{
 
 // releaseHolders releases the pending holders a terminal record ends.
 func (idx *index) releaseHolders(kind string) {
-	for _, holderKind := range holderReleases[kind] {
-		for op, holder := range idx.ext.holders {
-			if holder.Kind != holderKind {
-				continue
-			}
-			delete(idx.ext.holders, op)
-			idx.ext.releaseRefs(op)
+	for key, holder := range idx.ext.holders {
+		if slices.Contains(holderReleases[kind], holder.Kind) {
+			idx.releaseHolderOf(key)
 		}
 	}
 }
@@ -232,23 +209,24 @@ func (idx *index) releaseHolders(kind string) {
 // the same kind still holds.
 func (idx *index) releaseHolderOps(kind string, ops ...string) {
 	for _, op := range ops {
-		holder, pending := idx.ext.holders[op]
-		if !pending || !slices.Contains(holderReleases[kind], holder.Kind) {
-			continue
+		for _, holderKind := range holderReleases[kind] {
+			idx.releaseHolder(op, holderKind)
 		}
-		idx.releaseHolder(op)
 	}
 }
 
-// releaseHolder releases the pending holder of one operation, whatever
-// its kind, together with the references it declares. An operation that
-// holds nothing is left alone.
-func (idx *index) releaseHolder(op string) {
-	if _, pending := idx.ext.holders[op]; !pending {
+// releaseHolder releases the pending holder of one record, together with
+// the references it declares. A record that holds nothing is left alone.
+func (idx *index) releaseHolder(op, kind string) {
+	idx.releaseHolderOf(holderKey{Op: op, Kind: kind})
+}
+
+func (idx *index) releaseHolderOf(key holderKey) {
+	if _, pending := idx.ext.holders[key]; !pending {
 		return
 	}
-	delete(idx.ext.holders, op)
-	idx.ext.releaseRefs(op)
+	delete(idx.ext.holders, key)
+	idx.ext.releaseRefs(key)
 }
 
 // pendingHolders lists the operations that still hold references.
@@ -262,35 +240,35 @@ func (idx *index) pendingHolders() []pendingHolder {
 
 // addHolder records a pending holder with the references it declares.
 func (idx *index) addHolder(op, kind string, seq uint64, refs recordRefs, reason string) {
-	idx.ext.holders[op] = &pendingHolder{Kind: kind, Op: op, Seq: seq, Refs: refs, Reason: reason}
+	idx.ext.holders[holderKey{Op: op, Kind: kind}] = &pendingHolder{Kind: kind, Op: op, Seq: seq, Refs: refs, Reason: reason}
 }
 
 // checkExtInvariants checks the projection of the typed operation records:
 // every holder, pin, root and reservation must belong to a folded record.
 func (idx *index) checkExtInvariants() error {
-	for op, holder := range idx.ext.holders {
-		if !idx.ext.ops[op] {
-			return fmt.Errorf("pending holder %q (%s) has no record", op, holder.Kind)
+	for key, holder := range idx.ext.holders {
+		if !idx.ext.ops[key.Op] {
+			return fmt.Errorf("pending holder %q (%s) has no record", key.Op, holder.Kind)
 		}
 	}
 	for node, set := range idx.ext.pins {
-		for op := range set {
-			if !idx.ext.ops[op] && !idx.ext.holderKeys[op] {
-				return fmt.Errorf("node %v is pinned by an unknown operation %q", node, op)
+		for key := range set {
+			if !idx.ext.ops[key.Op] && !idx.ext.holderKeys[key.Op] {
+				return fmt.Errorf("node %v is pinned by an unknown operation %q", node, key.Op)
 			}
 		}
 	}
 	for hash, set := range idx.ext.roots {
-		for op := range set {
-			if !idx.ext.ops[op] && !idx.ext.holderKeys[op] {
-				return fmt.Errorf("object %s is rooted by an unknown operation %q", hash, op)
+		for key := range set {
+			if !idx.ext.ops[key.Op] && !idx.ext.holderKeys[key.Op] {
+				return fmt.Errorf("object %s is rooted by an unknown operation %q", hash, key.Op)
 			}
 		}
 	}
 	for key, set := range idx.ext.resPins {
-		for op := range set {
-			if !idx.ext.ops[op] && !idx.ext.holderKeys[op] {
-				return fmt.Errorf("reservation %s is held by an unknown operation %q", key, op)
+		for holder := range set {
+			if !idx.ext.ops[holder.Op] && !idx.ext.holderKeys[holder.Op] {
+				return fmt.Errorf("reservation %s is held by an unknown operation %q", key, holder.Op)
 			}
 		}
 	}

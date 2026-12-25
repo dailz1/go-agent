@@ -120,7 +120,7 @@ func TestIssue48HolderOwner(t *testing.T) {
 			Owner: f.owner, Reason: "an older version cancelled an armed lane",
 		}, &OperationCancelOut{AtUTCns: 40})
 		requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
-			if _, pending := idx.ext.holders[string(switchPrepareOp(op))]; pending {
+			if holderPending(idx, string(switchPrepareOp(op)), "restore_prepared") {
 				return errors.New("the cancellation left the preparation of the long operation pending")
 			}
 			return nil
@@ -145,7 +145,7 @@ func TestIssue48HolderOwner(t *testing.T) {
 		_, err = f.workspace.CancelBranch(ctx, BranchCancel{Intent: "op:a", Owner: f.owner, DecisionID: "cancel"})
 		requireOK(t, err)
 		requireOK(t, f.store.withReadIndex(ctx, func(idx *index) error {
-			if _, pending := idx.ext.holders["op:a:prepare"]; !pending {
+			if !holderPending(idx, "op:a:prepare", "dir_prepare") {
 				return errors.New("the cancellation released the preparation of another operation")
 			}
 			return nil

@@ -424,7 +424,7 @@ func (w *Workspace) rollbackApply(ctx context.Context, apply SwitchApplyRequest,
 	if err != nil {
 		return SwitchApplyOutcome{}, false, err
 	}
-	writes, err := w.rollbackResume(ctx, apply, rows, sourceEntry, sourceKind)
+	writes, err := w.rollbackResume(ctx, apply, prepared, rows, sourceEntry, sourceKind)
 	if err != nil {
 		return SwitchApplyOutcome{}, false, err
 	}
@@ -446,7 +446,7 @@ func (w *Workspace) rollbackApply(ctx context.Context, apply SwitchApplyRequest,
 func (w *Workspace) rollbackCommitted(ctx context.Context, op OperationID) (bool, error) {
 	committed := false
 	err := w.store.withReadIndex(ctx, func(idx *index) error {
-		_, committed = idx.ext.records[recordKey(string(switchCommitOp(op)), "switch_commit")]
+		committed = idx.committedFor(string(op))
 		return nil
 	})
 	return committed, err
@@ -459,9 +459,9 @@ func (w *Workspace) rollbackCommitted(ctx context.Context, op OperationID) (bool
 // state the plan expects, and the write runs now with the bytes and the
 // mode the row names. A receipt that is not verified stops the resume: the
 // write needs the recovery of its own.
-func (w *Workspace) rollbackResume(ctx context.Context, apply SwitchApplyRequest, rows []switchRow,
+func (w *Workspace) rollbackResume(ctx context.Context, apply SwitchApplyRequest, prepared RecordRef, rows []switchRow,
 	sourceEntry Entry, sourceKind string) ([]WriteReceipt, error) {
-	op := switchPrepareOp(apply.Plan.Operation)
+	op := OperationID(prepared.Op)
 	var writes []WriteReceipt
 	for i, row := range rows {
 		if row.action == "" {
@@ -524,7 +524,7 @@ func (w *Workspace) rollbackLoad(ctx context.Context, apply SwitchApplyRequest, 
 	}
 	load := *apply.Load
 	load.RestoreRef = outcome.PreparedRef
-	load.Writes = writeReceiptRefs(switchPrepareOp(apply.Plan.Operation), outcome.Writes)
+	load.Writes = writeReceiptRefs(OperationID(outcome.PreparedRef.Op), outcome.Writes)
 	if apply.Proof != nil {
 		proof, err := w.commitSwitchStop(ctx, apply, *apply.Proof)
 		if err != nil {
@@ -549,11 +549,10 @@ func (w *Workspace) rollbackLoad(ctx context.Context, apply SwitchApplyRequest, 
 // its origin. The candidate is read as it was pinned; it is never derived
 // again.
 func (w *Workspace) rollbackPrepared(ctx context.Context, plan SwitchPlan) (RecordRef, bool, error) {
-	op := switchPrepareOp(plan.Operation)
 	var ref RecordRef
 	found := false
 	err := w.store.withReadIndex(ctx, func(idx *index) error {
-		info, ok := idx.ext.records[recordKey(string(op), "restore_prepared")]
+		info, ok := idx.preparationOf(string(plan.Operation))
 		if !ok {
 			return nil
 		}
@@ -641,7 +640,7 @@ func (w *Workspace) rollbackLateFork(ctx context.Context, s *Seat, plan SwitchPl
 	if result, published, err := w.rollbackForkResult(ctx, plan); published || err != nil {
 		return result, err
 	}
-	op := switchPrepareOp(plan.Operation)
+	op := OperationID(outcome.PreparedRef.Op)
 	pending, found, err := w.rollbackPendingBranch(ctx, op)
 	if err != nil {
 		return RollbackResult{}, err
@@ -710,11 +709,15 @@ func (w *Workspace) rollbackForkNotice(ctx context.Context, plan SwitchPlan, app
 // K or the boundary child that hangs on it, on the reserved line at the
 // generation the frame grew.
 func (w *Workspace) rollbackForkResult(ctx context.Context, plan SwitchPlan) (RollbackResult, bool, error) {
-	op := switchPrepareOp(plan.Operation)
 	var result RollbackResult
 	found := false
 	err := w.store.withReadIndex(ctx, func(idx *index) error {
-		info, ok := idx.ext.records[recordKey(string(op)+":applied", "applied")]
+		prepared, ok := idx.preparationOf(string(plan.Operation))
+		if !ok {
+			return nil
+		}
+		op := OperationID(prepared.Op)
+		info, ok := idx.appliedOf(prepared.Op)
 		if !ok {
 			return nil
 		}
@@ -769,13 +772,13 @@ func (w *Workspace) rollbackPendingBranch(ctx context.Context, op OperationID) (
 // under the operation of the preparation. Nothing is derived from the p
 // of today.
 func (w *Workspace) rollbackPinCandidate(ctx context.Context, plan SwitchPlan) (pendingFork, error) {
-	op := switchPrepareOp(plan.Operation)
 	var pending pendingFork
 	err := w.withProject(ctx, func(idx *index) error {
-		info, ok := idx.ext.records[recordKey(string(op), "restore_prepared")]
+		info, ok := idx.preparationOf(string(plan.Operation))
 		if !ok {
 			return fmt.Errorf("fileversion: the rollback %q has no preparation: %w", plan.Operation, ErrNotFound)
 		}
+		op := OperationID(info.Op)
 		var prepared RestorePreparedAsk
 		var reserved RestorePreparedOut
 		if err := idx.receiptInto(info.Op, info.Step, &prepared, &reserved); err != nil {

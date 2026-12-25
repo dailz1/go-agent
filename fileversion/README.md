@@ -97,6 +97,8 @@ The sections below document the layers above the storage core. They live in this
 
 - **Binding transfer.** `TransferBinding` moves the binding of a copy — the line it shows, the root it belongs to and the expectation of the thread that drives it — in one frame together with every effect of the move, so a reader never sees half of it. The generation grows exactly once for a line switch, a root switch and a migration; adopting the generation the copy is already at updates the expectation without growing it.
 
+- **Cancellation closes the lane.** A cancellation marks the request and every directory intent that answers it. From that record on, the fold refuses every record whose owner belongs to the cancelled request — a write intent, a write receipt, a stop proof, a reservation, a plan part, a preparation, a directory handoff, preparation, identity or completion, a switch commit, a load intent and a program start — whoever appends it, and the ownership is read from the references of the owner record, never from the ID it was filed under. A log that already holds such a record after the cancellation does not open: the refusal is `ErrCorruptLog`, like any other record the fold cannot accept.
+
 ### The notification outbox
 
 A notice is queued inside the binding frame that caused it and never on its own: the pending queue of a copy is the set of notices whose frames are in the log and whose acknowledgement is not, ordered by generation, with at most one notice per generation. `Notifications` lists that durable pending state. The listing states what the log holds and never that the model received anything; consumption into the history of the thread is a fact of the session store, which the host confirms and reports.

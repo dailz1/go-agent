@@ -147,7 +147,7 @@ func (idx *index) prepareOperation(r record) (operationPlan, error) {
 	apply := plan.apply
 	plan.apply = func() {
 		apply()
-		idx.ext.applyRefs(r.Op, plan.refs)
+		idx.ext.applyRefs(holderKey{Op: r.Op, Kind: r.Kind}, plan.refs)
 		idx.ext.kinds[r.Kind]++
 		idx.ext.ops[r.Op] = true
 		idx.ext.records[recordKey(r.Op, r.Step)] = recordInfo{Kind: r.Kind, Seq: r.Seq, Op: r.Op, Step: r.Step}
