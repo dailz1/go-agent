@@ -215,10 +215,10 @@ func (m *CodeMode) assembleDiscoveryDescription(version string, p ExecutorProfil
 	used := fixed + utf8.RuneCountInString(line)
 	limit := m.cfg.descriptionBudget
 	if used > limit {
-		return "", "", &descriptionBudgetError{needed: used, limit: limit, headOnly: true}
+		return "", "", &descriptionBudgetError{needed: int64(used), limit: int64(limit), headOnly: true}
 	}
 	if need, ok := m.residentNeed(version, catalog, fixed, limit); !ok {
-		return "", "", &descriptionBudgetError{needed: need, limit: limit, resident: true}
+		return "", "", &descriptionBudgetError{needed: need, limit: int64(limit), resident: true}
 	}
 	listed, unitRunes := 0, 0
 	for _, t := range catalog {
@@ -238,28 +238,31 @@ func (m *CodeMode) assembleDiscoveryDescription(version string, p ExecutorProfil
 }
 
 // residentNeed returns the runes the description needs to inline every
-// resident catalog entry, and whether that fits the budget. Resident entries
+// resident catalog entry, and whether that fits the budget. The sum is int64:
+// many large resident units overflow a 32-bit int, and a wrapped total would
+// pass this check and publish a catalog without its residents. Resident entries
 // are placed first, and the running total grows with every entry — each unit
 // is at least two runes while the catalog line moves by at most one digit — so
 // this total bounds every resident placement. A catalog with no resident entry
 // needs nothing extra.
-func (m *CodeMode) residentNeed(version string, catalog []DiscoveryTool, fixed, limit int) (int, bool) {
+func (m *CodeMode) residentNeed(version string, catalog []DiscoveryTool, fixed, limit int) (int64, bool) {
 	if len(m.residentRank) == 0 {
 		return 0, true
 	}
-	count, units := 0, 0
+	count := 0
+	var units int64
 	for _, t := range catalog {
 		if _, resident := m.residentRank[t.Name]; !resident {
 			continue
 		}
 		count++
-		units += utf8.RuneCountInString(discoveryDeclaration(t))
+		units += int64(utf8.RuneCountInString(discoveryDeclaration(t)))
 	}
 	if count == 0 {
 		return 0, true
 	}
-	need := fixed + utf8.RuneCountInString(discoveryCatalogLine(version, len(catalog), count)) + units
-	return need, need <= limit
+	need := int64(fixed) + int64(utf8.RuneCountInString(discoveryCatalogLine(version, len(catalog), count))) + units
+	return need, need <= int64(limit)
 }
 
 func verifyDiscoveryDescription(description, declarations string, wait, used int) (string, string, error) {

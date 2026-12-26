@@ -257,15 +257,17 @@ func WithToolFilter(names ...string) Option {
 // dropped one. A name the source registry does not hold, a name WithToolFilter
 // removed and a name the wrapper guards exclude are reported by
 // ResidentMisses rather than failing Connect. Calling it with no names clears
-// the resident list. Discovery executors only; a legacy executor keeps the
-// full catalog.
+// the resident list, and the names are copied when the option is created, so a
+// caller that reuses or edits its slice afterwards cannot change what must fit.
+// Discovery executors only; a legacy executor keeps the full catalog.
 func WithResidentTools(names ...string) Option {
+	saved := slices.Clone(names)
 	return func(o *option) {
-		if len(names) == 0 {
+		if len(saved) == 0 {
 			o.resident = nil
 			return
 		}
-		o.resident = slices.Clone(names)
+		o.resident = saved
 	}
 }
 
@@ -772,7 +774,7 @@ func (m *CodeMode) assembleDescription(version string, p ExecutorProfile, docs A
 	out := b.String()
 	total := utf8.RuneCountInString(out) + m.waitDescriptionRunes()
 	if total > m.cfg.descriptionBudget {
-		return "", &descriptionBudgetError{needed: total, limit: m.cfg.descriptionBudget}
+		return "", &descriptionBudgetError{needed: int64(total), limit: int64(m.cfg.descriptionBudget)}
 	}
 	return out, nil
 }
@@ -794,8 +796,8 @@ func (m *CodeMode) waitDescriptionRunes() int {
 }
 
 type descriptionBudgetError struct {
-	needed   int
-	limit    int
+	needed   int64
+	limit    int64
 	headOnly bool
 	resident bool
 }

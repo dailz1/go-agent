@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -23,24 +24,6 @@ func residentNames(gen *generation) []string {
 	return out
 }
 
-func residentExactBudget(t *testing.T, m *CodeMode, resident int) int {
-	t.Helper()
-	gen := m.owned.gen
-	units := 0
-	for _, entry := range gen.discovery {
-		if _, ok := m.residentRank[entry.Name]; !ok {
-			continue
-		}
-		units += utf8.RuneCountInString(discoveryDeclaration(entry))
-	}
-	var preamble, tail strings.Builder
-	m.writeDescriptionPreamble(&preamble, gen.profile)
-	tail.WriteString(gen.docs.Instructions)
-	tail.WriteByte('\n')
-	fixed := utf8.RuneCountInString(preamble.String()) + utf8.RuneCountInString(tail.String()) + m.waitDescriptionRunes()
-	return fixed + utf8.RuneCountInString(discoveryCatalogLine(gen.version, len(gen.discovery), resident)) + units
-}
-
 func TestResidentToolsFillFirst(t *testing.T) {
 	src := tool.NewRegistry()
 	for _, name := range []string{"alpha", "beta", "gamma"} {
@@ -48,7 +31,15 @@ func TestResidentToolsFillFirst(t *testing.T) {
 	}
 	resident := []string{"gamma", "alpha"}
 	probe := discoveryFixture(t, src, Config{DescriptionBudget: 1 << 20}, WithResidentTools(resident...))
-	m := discoveryFixture(t, src, Config{DescriptionBudget: residentExactBudget(t, probe, len(resident))}, WithResidentTools(resident...))
+	gen := probe.owned.gen
+	tailUnit := 0
+	for _, entry := range gen.discovery {
+		if entry.Name == "beta" {
+			tailUnit = utf8.RuneCountInString(discoveryDeclaration(entry))
+		}
+	}
+	budget := utf8.RuneCountInString(gen.description) - tailUnit
+	m := discoveryFixture(t, src, Config{DescriptionBudget: budget}, WithResidentTools(resident...))
 	desc := m.ToolInfo().Description
 	if !strings.Contains(desc, "2 listed, 1 omitted") {
 		t.Fatalf("an exact-fit budget must list only the resident set: %q", desc)
@@ -57,6 +48,51 @@ func TestResidentToolsFillFirst(t *testing.T) {
 	gamma, alpha := strings.Index(decls, `tools["gamma"]`), strings.Index(decls, `tools["alpha"]`)
 	if gamma < 0 || alpha < 0 || gamma > alpha || strings.Contains(decls, `tools["beta"]`) {
 		t.Fatalf("resident declarations must lead in the given order: %q", decls)
+	}
+	_, err := Connect(t.Context(), src, tool.NewRegistry(), Config{DescriptionBudget: budget - 1}, WithResidentTools(resident...))
+	var budgetErr *descriptionBudgetError
+	if !errors.As(err, &budgetErr) || !budgetErr.resident {
+		t.Fatalf("one rune below the resident cost must fail Connect: %v", err)
+	}
+}
+
+func TestResidentNeedCountsWide(t *testing.T) {
+	const residents = 2048
+	unit := strings.Repeat("x", 1<<20)
+	catalog := make([]DiscoveryTool, residents)
+	rank := make(map[string]int, residents)
+	for i := range catalog {
+		name := fmt.Sprintf("tool%04d", i)
+		catalog[i] = DiscoveryTool{Name: name, Declaration: unit}
+		rank[name] = i
+	}
+	m := &CodeMode{residentRank: rank}
+	need, ok := m.residentNeed("gen-1", catalog, 0, DefaultDescriptionBudget)
+	perUnit := int64(utf8.RuneCountInString(discoveryDeclaration(DiscoveryTool{Name: "probe", Declaration: unit})))
+	want := int64(residents) * perUnit
+	if ok {
+		t.Fatalf("a resident set of %d runes must not fit an %d-rune budget", want, DefaultDescriptionBudget)
+	}
+	if need < want {
+		t.Fatalf("resident need = %d, want at least the unit total %d", need, want)
+	}
+}
+
+func TestResidentOptionCopiesNamesAtCreation(t *testing.T) {
+	src := tool.NewRegistry()
+	for _, name := range []string{"big", "small"} {
+		src.MustRegister(&refreshTestTool{name: name, description: "purpose " + name})
+	}
+	names := []string{"big"}
+	opt := WithResidentTools(names...)
+	names[0] = "small"
+	first := discoveryFixture(t, src, Config{DescriptionBudget: 1 << 20}, opt)
+	if got := residentNames(first.owned.gen); got[0] != "big" {
+		t.Fatalf("a saved option must keep the names it was created with: %v", got)
+	}
+	second := discoveryFixture(t, src, Config{DescriptionBudget: 1 << 20}, opt)
+	if got := residentNames(second.owned.gen); got[0] != "big" {
+		t.Fatalf("reusing the option must keep the same resident names: %v", got)
 	}
 }
 
@@ -100,6 +136,9 @@ func TestResidentMissesReportReasons(t *testing.T) {
 	}
 	if got := m.ResidentMisses(); !slices.Equal(got, want) {
 		t.Fatalf("misses after refresh = %+v, want %+v", got, want)
+	}
+	if !src.Unregister("ghost") {
+		t.Fatal("the registered name must be gone before the failing refresh")
 	}
 	if err := src.Replace(&refreshTestTool{name: "beta", description: strings.Repeat("长", 9000)}); err != nil {
 		t.Fatal(err)
@@ -156,9 +195,11 @@ func TestResidentOverBudgetFails(t *testing.T) {
 	if !strings.Contains(err.Error(), "codemode resident tools need") {
 		t.Fatalf("resident budget message = %v", err)
 	}
-	if _, err := Connect(t.Context(), src, tool.NewRegistry(), Config{}); err != nil {
+	control, err := Connect(t.Context(), src, tool.NewRegistry(), Config{})
+	if err != nil {
 		t.Fatalf("without the option the long declaration is omitted, not an error: %v", err)
 	}
+	control.Close()
 
 	src2 := tool.NewRegistry()
 	src2.MustRegister(&refreshTestTool{name: "core", description: "purpose core"})
@@ -201,15 +242,21 @@ func TestResidentOverBudgetFails(t *testing.T) {
 	}
 }
 
-func TestLongNonResidentStillOmittedAndCallable(t *testing.T) {
+func TestResidentKeepsOmittedTailCallable(t *testing.T) {
 	src := tool.NewRegistry()
 	long := &refreshTestTool{name: "long", description: strings.Repeat("needle ", 1300), result: "long-done", approval: true}
+	src.MustRegister(&refreshTestTool{name: "core", description: "purpose core", result: "core-done"})
 	src.MustRegister(long)
 	src.MustRegister(&refreshTestTool{name: "short", description: "purpose short", result: "short-done"})
 	m := discoveryFixture(t, src, Config{DescriptionBudget: 3000},
+		WithResidentTools("core"),
 		WithApproval(func(tool.ToolInfo, json.RawMessage) bool { return true }))
-	if !strings.Contains(m.ToolInfo().Description, "1 listed, 1 omitted") {
-		t.Fatalf("the long declaration must be omitted and the short one listed: %q", m.ToolInfo().Description)
+	if !strings.Contains(m.ToolInfo().Description, "2 listed, 1 omitted") {
+		t.Fatalf("the resident and the short tail must be listed, the long one omitted: %q", m.ToolInfo().Description)
+	}
+	decls := m.owned.gen.docs.Declarations
+	if !strings.Contains(decls, `tools["core"]`) || !strings.Contains(decls, `tools["short"]`) || strings.Contains(decls, `tools["long"]`) {
+		t.Fatalf("declarations = %q", decls)
 	}
 	res := runScript(t, m.owned, `const d = describeTool("long"); return [d.declaration.length > 0, (await tools.long({})).value];`)
 	if res.IsError() || res.Content != `[true,"long-done"]` || long.calls.Load() != 1 {
@@ -316,12 +363,13 @@ func TestResidentEmptyAndLegacyControls(t *testing.T) {
 	if got, want := residentNames(reset.owned.gen), []string{"alpha", "beta", "gamma"}; !slices.Equal(got, want) || len(reset.ResidentMisses()) != 0 {
 		t.Fatalf("a later empty list must clear the resident order: %v, %+v", got, reset.ResidentMisses())
 	}
-	legacy := &discoveryStaticEmbed{Executor: NewGojaExecutor()}
+	recorder := &discoveryBatchRecorder{Executor: NewGojaExecutor()}
+	legacy := &discoveryStaticEmbed{Executor: recorder}
 	lm := discoveryFixture(t, src, Config{}, WithExecutor(legacy), WithResidentTools("ghost", "gamma"))
 	if got, want := lm.ResidentMisses(), []ResidentMiss{{Name: "ghost", Reason: ResidentNotInSource}}; !slices.Equal(got, want) {
 		t.Fatalf("legacy misses = %+v, want %+v", got, want)
 	}
-	if got, want := residentNames(lm.owned.gen), []string{"alpha", "beta", "gamma"}; !slices.Equal(got, want) {
-		t.Fatalf("a legacy executor must keep name order: %v", got)
+	if got, want := recorder.batches, [][]string{{"alpha", "beta", "gamma"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("a legacy executor must render the source order in one batch: %v", got)
 	}
 }

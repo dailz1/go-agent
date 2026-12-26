@@ -138,7 +138,7 @@ func TestDiscoveryLongDeclarationDoesNotBlockShort(t *testing.T) {
 	}
 	_, err := Connect(t.Context(), src, tool.NewRegistry(), Config{DescriptionBudget: 4096}, WithExecutor(legacy))
 	var budget *descriptionBudgetError
-	if !errors.As(err, &budget) || budget.headOnly || budget.needed != n {
+	if !errors.As(err, &budget) || budget.headOnly || budget.needed != int64(n) {
 		t.Fatalf("legacy explicit budget should fail: %v", err)
 	}
 	if err := src.Replace(&refreshTestTool{name: "middle", description: strings.Repeat("甲", 9000)}); err != nil {

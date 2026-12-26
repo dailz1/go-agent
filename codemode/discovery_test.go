@@ -190,7 +190,7 @@ func TestRefreshDiagnosticHeadOverflowKeepsOldGeneration(t *testing.T) {
 	}
 	err := m.Refresh()
 	var budget *descriptionBudgetError
-	if !errors.As(err, &budget) || !budget.headOnly || budget.needed != head+1 || budget.limit != head {
+	if !errors.As(err, &budget) || !budget.headOnly || budget.needed != int64(head+1) || budget.limit != int64(head) {
 		t.Fatalf("9 to 10 diagnostics should need one more rune: %v", err)
 	}
 	gotRun, _ := m.exposed.Get(m.Name())
