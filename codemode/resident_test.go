@@ -58,7 +58,7 @@ func TestResidentToolsFillFirst(t *testing.T) {
 
 func TestResidentNeedCountsWide(t *testing.T) {
 	const residents = 2048
-	unit := strings.Repeat("x", 1<<20)
+	unit := strings.Repeat("x", 1<<20) + "\n"
 	catalog := make([]DiscoveryTool, residents)
 	rank := make(map[string]int, residents)
 	for i := range catalog {
@@ -83,15 +83,15 @@ func TestResidentOptionCopiesNamesAtCreation(t *testing.T) {
 	for _, name := range []string{"big", "small"} {
 		src.MustRegister(&refreshTestTool{name: name, description: "purpose " + name})
 	}
-	names := []string{"big"}
+	names := []string{"small"}
 	opt := WithResidentTools(names...)
-	names[0] = "small"
+	names[0] = "big"
 	first := discoveryFixture(t, src, Config{DescriptionBudget: 1 << 20}, opt)
-	if got := residentNames(first.owned.gen); got[0] != "big" {
+	if got := residentNames(first.owned.gen); got[0] != "small" {
 		t.Fatalf("a saved option must keep the names it was created with: %v", got)
 	}
 	second := discoveryFixture(t, src, Config{DescriptionBudget: 1 << 20}, opt)
-	if got := residentNames(second.owned.gen); got[0] != "big" {
+	if got := residentNames(second.owned.gen); got[0] != "small" {
 		t.Fatalf("reusing the option must keep the same resident names: %v", got)
 	}
 }
@@ -371,5 +371,16 @@ func TestResidentEmptyAndLegacyControls(t *testing.T) {
 	}
 	if got, want := recorder.batches, [][]string{{"alpha", "beta", "gamma"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("a legacy executor must render the source order in one batch: %v", got)
+	}
+	cost := utf8.RuneCountInString(lm.ToolInfo().Description)
+	exposed := tool.NewRegistry()
+	_, err := Connect(t.Context(), src, exposed, Config{DescriptionBudget: cost - 1},
+		WithExecutor(&discoveryStaticEmbed{Executor: NewGojaExecutor()}), WithResidentTools("ghost", "gamma"))
+	var budgetErr *descriptionBudgetError
+	if !errors.As(err, &budgetErr) || budgetErr.resident || budgetErr.headOnly {
+		t.Fatalf("a legacy executor must keep its full-catalog budget error with residents set: %v", err)
+	}
+	if len(exposed.List()) != 0 {
+		t.Fatal("a failed Connect must register nothing")
 	}
 }
