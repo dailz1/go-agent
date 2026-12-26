@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -197,6 +198,7 @@ type option struct {
 	approval          ApprovalFunc
 	approvalReq       bool
 	filter            map[string]bool
+	resident          []string
 	name              string
 	observer          CallObserver
 	executor          Executor
@@ -245,6 +247,25 @@ func WithToolFilter(names ...string) Option {
 		for _, n := range names {
 			o.filter[n] = true
 		}
+	}
+}
+
+// WithResidentTools lists the source tools whose declarations must stay
+// resident in the run_code description, in the given order, ahead of every
+// other tool. All of them must fit DescriptionBudget; otherwise Connect and
+// Refresh fail with the budget error instead of publishing a catalog that
+// dropped one. A name the source registry does not hold, a name WithToolFilter
+// removed and a name the wrapper guards exclude are reported by
+// ResidentMisses rather than failing Connect. Calling it with no names clears
+// the resident list. Discovery executors only; a legacy executor keeps the
+// full catalog.
+func WithResidentTools(names ...string) Option {
+	return func(o *option) {
+		if len(names) == 0 {
+			o.resident = nil
+			return
+		}
+		o.resident = slices.Clone(names)
 	}
 }
 
@@ -389,16 +410,17 @@ func resolveConfig(cfg Config) (resolvedConfig, error) {
 // to exactly one generation for its whole life; execution reads only the
 // generation it was started with, never the CodeMode's current pointer.
 type generation struct {
-	version      string
-	tools        []ToolDescriptor
-	allowSet     map[string]bool
-	paramsFP     map[string]string // name → marshaled Parameters (fingerprint bytes)
-	docs         APIDocument
-	description  string
-	profile      ExecutorProfile
-	discovery    []DiscoveryTool
-	searchIndex  *bm25.Index
-	searchCorpus []string
+	version        string
+	tools          []ToolDescriptor
+	allowSet       map[string]bool
+	paramsFP       map[string]string // name → marshaled Parameters (fingerprint bytes)
+	docs           APIDocument
+	description    string
+	profile        ExecutorProfile
+	discovery      []DiscoveryTool
+	searchIndex    *bm25.Index
+	searchCorpus   []string
+	residentMisses []ResidentMiss
 }
 
 const autoRefreshWindow = 500 * time.Millisecond
@@ -432,6 +454,7 @@ type CodeMode struct {
 	approval              ApprovalFunc
 	outerApprovalRequired bool
 	filter                map[string]bool
+	residentRank          map[string]int
 
 	lifecycleMu sync.Mutex
 	owned       *runCodeTool
@@ -524,6 +547,7 @@ func connectWithRuntime(_ context.Context, source, exposed *tool.Registry, cfg C
 		approval:              opt.approval,
 		outerApprovalRequired: opt.approvalReq,
 		filter:                opt.filter,
+		residentRank:          newResidentRank(opt.resident),
 		observer:              opt.observer,
 		live:                  make(map[*execution]struct{}),
 		approvalSlot:          make(chan struct{}, 1),
@@ -583,6 +607,22 @@ func connectWithRuntime(_ context.Context, source, exposed *tool.Registry, cfg C
 	return m, nil
 }
 
+// newResidentRank maps every WithResidentTools name to its position; the first
+// occurrence wins. Names absent from the source are kept, so a tool registered
+// later still takes its resident position on the next Refresh.
+func newResidentRank(names []string) map[string]int {
+	if len(names) == 0 {
+		return nil
+	}
+	rank := make(map[string]int, len(names))
+	for i, name := range names {
+		if _, dup := rank[name]; !dup {
+			rank[name] = i
+		}
+	}
+	return rank
+}
+
 // buildGeneration lists source, applies the filter, marshals each schema via
 // the public codec, renders the API document and assembles the bounded
 // description. It runs under lifecycleMu (Connect or Refresh).
@@ -620,8 +660,14 @@ func (m *CodeMode) buildGeneration() (*generation, error) {
 			candidates = append(candidates, info)
 		}
 	}
+	misses := m.residentMisses(infos, allow)
 	if discover {
-		return m.buildDiscoveryGeneration(descs, candidates, allow, fp, instructions)
+		gen, err := m.buildDiscoveryGeneration(descs, candidates, allow, fp, instructions)
+		if err != nil {
+			return nil, err
+		}
+		gen.residentMisses = misses
+		return gen, nil
 	}
 	docs, err := m.executor.RenderAPI(descs)
 	if err != nil {
@@ -635,14 +681,79 @@ func (m *CodeMode) buildGeneration() (*generation, error) {
 	}
 	sort.Slice(descs, func(i, j int) bool { return descs[i].Name < descs[j].Name })
 	return &generation{
-		version:     version,
-		tools:       descs,
-		allowSet:    allow,
-		paramsFP:    fp,
-		docs:        docs,
-		description: description,
-		profile:     profile,
+		version:        version,
+		tools:          descs,
+		allowSet:       allow,
+		paramsFP:       fp,
+		docs:           docs,
+		description:    description,
+		profile:        profile,
+		residentMisses: misses,
 	}, nil
+}
+
+// ResidentMissReason explains why a WithResidentTools name did not become
+// resident in a published generation.
+type ResidentMissReason string
+
+const (
+	// ResidentNotInSource marks a name the source registry does not hold.
+	ResidentNotInSource ResidentMissReason = "not_in_source"
+	// ResidentFiltered marks a name WithToolFilter removed.
+	ResidentFiltered ResidentMissReason = "filtered"
+	// ResidentWrapper marks a name the wrapper guards excluded: the outer
+	// tool's own name, the wait tool's name, or another codemode wrapper.
+	ResidentWrapper ResidentMissReason = "wrapper"
+)
+
+// ResidentMiss is one WithResidentTools name that is not resident, with the
+// reason it was left out.
+type ResidentMiss struct {
+	Name   string
+	Reason ResidentMissReason
+}
+
+// residentMisses lists the resident names that never reached the catalog,
+// sorted by name and deduplicated. It reads the infos snapshot and the allow
+// set the loop just built, never a second source.List(): a tool removed
+// between two reads would otherwise be reported as missing while inlined.
+func (m *CodeMode) residentMisses(infos []tool.ToolInfo, allow map[string]bool) []ResidentMiss {
+	if len(m.residentRank) == 0 {
+		return nil
+	}
+	inSource := make(map[string]bool, len(infos))
+	for _, info := range infos {
+		inSource[info.Name] = true
+	}
+	names := make([]string, 0, len(m.residentRank))
+	for name := range m.residentRank {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var out []ResidentMiss
+	for _, name := range names {
+		switch {
+		case !inSource[name]:
+			out = append(out, ResidentMiss{Name: name, Reason: ResidentNotInSource})
+		case allow[name]:
+			// In the catalog: either inlined, or the resident budget check
+			// refused the generation.
+		case m.filter != nil && !m.filter[name]:
+			out = append(out, ResidentMiss{Name: name, Reason: ResidentFiltered})
+		default:
+			out = append(out, ResidentMiss{Name: name, Reason: ResidentWrapper})
+		}
+	}
+	return out
+}
+
+// ResidentMisses returns the WithResidentTools names that did not become
+// resident in the published generation, with their reasons, sorted by name.
+// It is empty when the option is unset. Refresh recomputes it.
+func (m *CodeMode) ResidentMisses() []ResidentMiss {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	return slices.Clone(m.owned.gen.residentMisses)
 }
 
 // assembleDescription builds the run_code Description within
@@ -686,16 +797,24 @@ type descriptionBudgetError struct {
 	needed   int
 	limit    int
 	headOnly bool
+	resident bool
 }
 
 func (e *descriptionBudgetError) Error() string {
-	if e.headOnly {
+	switch {
+	case e.resident:
+		return fmt.Sprintf(
+			"codemode resident tools need %d runes, over the %d-rune budget (shrink WithResidentTools or raise DescriptionBudget)",
+			e.needed, e.limit,
+		)
+	case e.headOnly:
 		return fmt.Sprintf("codemode description head needs %d runes, over the %d-rune budget (increase DescriptionBudget)", e.needed, e.limit)
+	default:
+		return fmt.Sprintf(
+			"codemode description needs %d runes, over the %d-rune budget (WithToolFilter or a larger DescriptionBudget required)",
+			e.needed, e.limit,
+		)
 	}
-	return fmt.Sprintf(
-		"codemode description needs %d runes, over the %d-rune budget (WithToolFilter or a larger DescriptionBudget required)",
-		e.needed, e.limit,
-	)
 }
 
 // Name returns the outer tool name this instance owns.

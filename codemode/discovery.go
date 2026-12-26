@@ -125,12 +125,32 @@ func renderDiscovery(exec Executor, descs []ToolDescriptor, stop func() bool) ([
 	return catalog, docs, nil
 }
 
+// residentLess orders WithResidentTools names by their position in the list,
+// then every other name ascending. Descriptors and candidates come from one
+// loop with the same names in the same order, so one comparator keeps them
+// index-aligned: the catalog, the ranking index and the subprocess corpus all
+// map by position.
+func (m *CodeMode) residentLess(a, b string) bool {
+	ia, oka := m.residentRank[a]
+	ib, okb := m.residentRank[b]
+	switch {
+	case oka && okb:
+		return ia < ib
+	case oka:
+		return true
+	case okb:
+		return false
+	default:
+		return a < b
+	}
+}
+
 func (m *CodeMode) buildDiscoveryGeneration(descs []ToolDescriptor, candidates []tool.ToolInfo, allow map[string]bool, fp map[string]string, instructions string) (*generation, error) {
-	sort.Slice(descs, func(i, j int) bool { return descs[i].Name < descs[j].Name })
+	sort.Slice(descs, func(i, j int) bool { return m.residentLess(descs[i].Name, descs[j].Name) })
 	if err := validateDiscoveryNames(descs); err != nil {
 		return nil, err
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Name < candidates[j].Name })
+	sort.Slice(candidates, func(i, j int) bool { return m.residentLess(candidates[i].Name, candidates[j].Name) })
 	for i := range descs {
 		descs[i].Description = jsonText(descs[i].Description)
 	}
@@ -197,6 +217,9 @@ func (m *CodeMode) assembleDiscoveryDescription(version string, p ExecutorProfil
 	if used > limit {
 		return "", "", &descriptionBudgetError{needed: used, limit: limit, headOnly: true}
 	}
+	if need, ok := m.residentNeed(version, catalog, fixed, limit); !ok {
+		return "", "", &descriptionBudgetError{needed: need, limit: limit, resident: true}
+	}
 	listed, unitRunes := 0, 0
 	for _, t := range catalog {
 		unit := discoveryDeclaration(t)
@@ -212,6 +235,31 @@ func (m *CodeMode) assembleDiscoveryDescription(version string, p ExecutorProfil
 	}
 	out := preamble.String() + line + tail.String() + units.String()
 	return verifyDiscoveryDescription(out, units.String(), wait, used)
+}
+
+// residentNeed returns the runes the description needs to inline every
+// resident catalog entry, and whether that fits the budget. Resident entries
+// are placed first, and the running total grows with every entry — each unit
+// is at least two runes while the catalog line moves by at most one digit — so
+// this total bounds every resident placement. A catalog with no resident entry
+// needs nothing extra.
+func (m *CodeMode) residentNeed(version string, catalog []DiscoveryTool, fixed, limit int) (int, bool) {
+	if len(m.residentRank) == 0 {
+		return 0, true
+	}
+	count, units := 0, 0
+	for _, t := range catalog {
+		if _, resident := m.residentRank[t.Name]; !resident {
+			continue
+		}
+		count++
+		units += utf8.RuneCountInString(discoveryDeclaration(t))
+	}
+	if count == 0 {
+		return 0, true
+	}
+	need := fixed + utf8.RuneCountInString(discoveryCatalogLine(version, len(catalog), count)) + units
+	return need, need <= limit
 }
 
 func verifyDiscoveryDescription(description, declarations string, wait, used int) (string, string, error) {
