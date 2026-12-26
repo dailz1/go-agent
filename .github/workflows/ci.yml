@@ -50,3 +50,15 @@ jobs:
         run: bash scripts/kernel-closure-guard.sh
       - name: readme contract
         run: bash scripts/check-readme-contract.sh
+
+  codemode-386:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: codemode tests under GOARCH=386
+        env:
+          GOARCH: '386'
+        run: go test -count=1 ./codemode/...
